@@ -4,12 +4,13 @@
 
 ## 1. 任务输入规范
 
-当前版本 `send()` 只接受纯文本指令：
+`send()` 和 `run()` 都接收纯文本指令。
 
 ```ts
 import type { AgentSession } from '@loom/agent-sdk'
 
 type SendFn = AgentSession['send'] // (input: { text: string }) => Promise<{ runId: string }>
+type RunFn = AgentSession['run'] // (input: { text: string }) => Promise<RunResult>
 ```
 
 | 规则项 | 行为说明 |
@@ -23,7 +24,7 @@ type SendFn = AgentSession['send'] // (input: { text: string }) => Promise<{ run
 
 ## 2. 成果输出双通道与 `RunResult` 契约
 
-每条已接纳的 Run 结束后，都会通过 `run.completed` 事件（并同步存入 `session.getState().lastResult`）交付唯一的 `RunResult` 对象：
+每条已接纳轮次结束时通过 `run.completed` 交付 `RunResult`，并写入 `session.getState().lastResult`。直接等待 `run()` 可取得同一结果。
 
 ```ts
 export interface ArtifactFileRef {

@@ -390,6 +390,14 @@ function readSingleLineFromOffset(fd: number, startOffset: number, validEnd: num
   return Buffer.concat(chunks).toString('utf8')
 }
 
+export function validateHistoryLimitTurns(raw: unknown, label = 'getSessionMessages.limitTurns'): number {
+  const limitTurns = raw === undefined ? DEFAULT_GET_MESSAGES_LIMIT_TURNS : raw
+  if (typeof limitTurns !== 'number' || !Number.isInteger(limitTurns) || limitTurns < 1 || limitTurns > MAX_GET_MESSAGES_LIMIT_TURNS) {
+    throw new AgentSdkError('invalid_config', `${label} must be an integer between 1 and ${MAX_GET_MESSAGES_LIMIT_TURNS}`)
+  }
+  return limitTurns
+}
+
 export async function readSessionMessages(
   options: { sessionId: string; userId?: string; before?: string; limitTurns?: number },
   internalDeps?: InternalSdkDeps,
@@ -399,13 +407,7 @@ export async function readSessionMessages(
   }
   const sessionId = validateSessionIdInput(options.sessionId)
   const accountKey = resolveAccountKeyFromUserId(options.userId)
-  const limitTurns = options.limitTurns !== undefined ? options.limitTurns : DEFAULT_GET_MESSAGES_LIMIT_TURNS
-  if (typeof limitTurns !== 'number' || !Number.isInteger(limitTurns) || limitTurns < 1 || limitTurns > MAX_GET_MESSAGES_LIMIT_TURNS) {
-    throw new AgentSdkError(
-      'invalid_config',
-      `getSessionMessages.limitTurns must be an integer between 1 and ${MAX_GET_MESSAGES_LIMIT_TURNS}`,
-    )
-  }
+  const limitTurns = validateHistoryLimitTurns(options.limitTurns)
   const beforeCursor = options.before !== undefined ? decodeMessagesCursor(options.before) : undefined
 
   const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, true, 'session_recovery_failed')
@@ -413,6 +415,15 @@ export async function readSessionMessages(
     throw new AgentSdkError('session_not_found', `No persisted session "${sessionId}" found`)
   }
   const sdkPaths = deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
+  return readAccountSessionMessages(sdkPaths, sessionId, limitTurns, { beforeCursor })
+}
+
+export function readAccountSessionMessages(
+  sdkPaths: SdkStoragePaths,
+  sessionId: string,
+  limitTurns: number,
+  { beforeCursor, expectedLogId }: { beforeCursor?: MessagesCursorPayload; expectedLogId?: string },
+): { turns: PersistedTurn[]; nextCursor: string | null } {
   const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
   if (!match) {
     throw new AgentSdkError('session_not_found', `No persisted session "${sessionId}" found`)
@@ -425,6 +436,9 @@ export async function readSessionMessages(
     sdkPaths.accountKey,
   )
   try {
+    if (expectedLogId !== undefined && header.logId !== expectedLogId) {
+      throw makeStoreRecoveryError(`Session "${sessionId}" journal changed during restoration`)
+    }
     let scanEndOffset = validEnd
     let initialAnchorSeq: number | undefined
     if (beforeCursor !== undefined) {

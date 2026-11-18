@@ -6,6 +6,7 @@ import type {
   PersistedSessionSummary,
   PersistedTurn,
   ResponseReceipt,
+  RunResult,
   SessionPersistenceMode,
   SessionState,
 } from '@loom/agent-sdk'
@@ -34,6 +35,7 @@ contextBridge.exposeInMainWorld('agentChat', {
     maxOutputTokens?: number
   }): Promise<ConfiguredSessionState> => ipcRenderer.invoke('agent:configure', config),
   send: (text: string): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', text),
+  run: (text: string): Promise<RunResult> => ipcRenderer.invoke('agent:run', text),
   respond: (response: InteractionResponse): Promise<ResponseReceipt> =>
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
-  createAgentSession,
+  createSessionManager,
   deletePersistedSession,
   getSessionMessages,
   hasPersistedSession,
@@ -13,6 +13,8 @@ import {
   type AgentEvent,
   type AgentSession,
   type InteractionResponse,
+  type PersistedTurn,
+  type SessionOptions,
   type SessionPersistenceMode,
   type SessionState,
 } from '@loom/agent-sdk'
@@ -40,17 +42,28 @@ interface SessionStartInput {
   maxOutputTokens?: number
 }
 
-export type ConfiguredSessionState = SessionState & { savedApiKeyMask?: string }
+interface SessionView {
+  sessionState: SessionState | null
+  history: ChatRecord[]
+  nextCursor: string | null
+  userId?: string
+}
+
+export type ConfiguredSessionState = SessionView & { sessionState: SessionState; savedApiKeyMask?: string }
 
 let mainWindow: BrowserWindow | null = null
-let session: AgentSession | null = null
+const manager = createSessionManager()
+let liveChat: { session: AgentSession; sessionInstanceId: string; history: Map<string, ChatRecord>; nextCursor: string | null; userId?: string } | undefined
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
+let releaseSmokeStream: (() => void) | undefined
+let beforeSmokeBootstrapReply: (() => Promise<void>) | undefined
 let quitting = false
 let quitCode = 0
-let sessionCreation: Promise<ConfiguredSessionState> | null = null
-const chatHistory: ChatRecord[] = []
 const smokeMode = process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
+const smokeReloadPrompt = 'Reload an active Electron turn'
+const smokePartialText = 'The assistant is streaming before reload. '
+const smokeFullText = smokePartialText + 'Both questions should survive.'
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
 const smokeDirectory = smokeMode
   ? mkdtempSync(join(tmpdir(), 'loom-electron-smoke-')) : undefined
@@ -84,9 +97,19 @@ async function ensureMockSseServer(): Promise<string> {
               : JSON.stringify(lastMsg?.content ?? '').slice(0, 120)
 
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
-        const reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
-        const sendEvt = (ev: string, data: unknown) =>
-          res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+        const sendEvt = (ev: string, data: object) =>
+          res.write(`event: ${ev}\ndata: ${JSON.stringify({ type: ev, ...data })}\n\n`)
+        const finish = (stopReason: 'tool_use' | 'end_turn') => {
+          sendEvt('message_delta', {
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage: { output_tokens: 18 },
+          })
+          sendEvt('message_stop', {})
+          res.end()
+        }
+        const sendTextDelta = (text: string) => sendEvt('content_block_delta', {
+          index: 0, delta: { type: 'text_delta', text },
+        })
 
         sendEvt('message_start', {
           type: 'message_start',
@@ -106,26 +129,43 @@ async function ensureMockSseServer(): Promise<string> {
           index: 0,
           content_block: { type: 'text', text: '' },
         })
+        if (smokeMode && textPreview === smokeReloadPrompt) {
+          sendTextDelta(smokePartialText)
+          const release = () => {
+            releaseSmokeStream = undefined
+            if (res.destroyed) return
+            sendTextDelta(smokeFullText.slice(smokePartialText.length))
+            sendEvt('content_block_stop', { index: 0 })
+            for (const index of [1, 2]) {
+              sendEvt('content_block_start', {
+                index, content_block: { type: 'tool_use', id: `smoke_question_${index}`, name: 'AskUserQuestion', input: {} },
+              })
+              const input = { questions: [{
+                question: `Smoke question ${index}?`,
+                header: `Smoke ${index}`,
+                multiSelect: false,
+                options: [{ label: 'Continue', description: 'Continue the smoke run' }, { label: 'Stop', description: 'Stop here' }],
+              }] }
+              sendEvt('content_block_delta', {
+                index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) },
+              })
+              sendEvt('content_block_stop', { index })
+            }
+            finish('tool_use')
+          }
+          releaseSmokeStream = release
+          res.once('close', () => {
+            if (releaseSmokeStream === release) releaseSmokeStream = undefined
+          })
+          return
+        }
+        const reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
         const mid = Math.ceil(reply.length / 2)
-        sendEvt('content_block_delta', {
-          type: 'content_block_delta',
-          index: 0,
-          delta: { type: 'text_delta', text: reply.slice(0, mid) },
-        })
+        sendTextDelta(reply.slice(0, mid))
         setTimeout(() => {
-          sendEvt('content_block_delta', {
-            type: 'content_block_delta',
-            index: 0,
-            delta: { type: 'text_delta', text: reply.slice(mid) },
-          })
-          sendEvt('content_block_stop', { type: 'content_block_stop', index: 0 })
-          sendEvt('message_delta', {
-            type: 'message_delta',
-            delta: { stop_reason: 'end_turn', stop_sequence: null },
-            usage: { output_tokens: 18 },
-          })
-          sendEvt('message_stop', { type: 'message_stop' })
-          res.end()
+          sendTextDelta(reply.slice(mid))
+          sendEvt('content_block_stop', { index: 0 })
+          finish('end_turn')
         }, 60)
       })
       return
@@ -142,31 +182,66 @@ async function ensureMockSseServer(): Promise<string> {
 const trustedUiUrl = pathToFileURL(join(__dirname, 'index.html')).href
 
 function forwardEventToRenderer(event: AgentEvent): void {
-  if (event.type === 'message.completed') {
-    const existing = chatHistory.find((r) => r.id === event.messageId)
-    if (existing) {
-      existing.text = event.text
-    } else {
-      chatHistory.push({
-        id: event.messageId,
-        role: 'assistant',
-        text: event.text,
-        runId: event.runId,
-      })
-    }
+  if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
+  if (event.type === 'run.state' && event.status === 'started' && event.userMessage) {
+    const { messageId: id, text } = event.userMessage
+    liveChat.history.set(id, { id, role: 'user', text, runId: event.runId })
+  } else if (event.type === 'message.completed') {
+    liveChat.history.set(event.messageId, {
+      id: event.messageId,
+      role: 'assistant',
+      text: event.text,
+      runId: event.runId,
+    })
   } else if (event.type === 'run.completed' && event.result.status !== 'completed') {
-    chatHistory.push({
-      id: `sys-${event.runId}`,
+    liveChat.history.set(`status-${event.runId}`, {
+      id: `status-${event.runId}`,
       role: 'system',
       text: `Run ${event.result.status}${event.result.error ? `: [${event.result.error.code}] ${event.result.error.message}` : ''}`,
       runId: event.runId,
       status: event.result.status,
     })
+  } else if (event.type === 'session.state' && event.state === 'closed') {
+    liveChat = undefined
   }
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
     mainWindow.webContents.send('agent:event', event)
   }
+}
+
+function getSessionViewState(): SessionState | null {
+  const session = manager.getSession()
+  const state = (session ?? liveChat?.session)?.getState()
+  return state && (session || state.lifecycle === 'unavailable') ? state : null
+}
+
+function captureSessionView(): SessionView {
+  const sessionState = getSessionViewState()
+  if (!sessionState || !liveChat || liveChat.sessionInstanceId !== sessionState.sessionInstanceId) {
+    return { sessionState: null, history: [], nextCursor: null }
+  }
+  return { sessionState, history: [...liveChat.history.values()], nextCursor: liveChat.nextCursor, userId: liveChat.userId }
+}
+
+function historyRecords(turns: PersistedTurn[]): Map<string, ChatRecord> {
+  const records = new Map<string, ChatRecord>()
+  for (const { runId, status, messages } of turns) {
+    for (const { messageId: id, role, text } of messages) {
+      records.set(id, { id, role, text, runId })
+    }
+    if (status !== 'completed') {
+      const id = `status-${runId}`
+      records.set(id, { id, role: 'system', text: `历史轮次状态: ${status}`, runId, status })
+    }
+  }
+  return records
+}
+
+function requireSession() {
+  const session = manager.getSession()
+  if (!session) throw new Error('请先点击“启动会话”初始化 AgentSession')
+  return session
 }
 
 const ELECTRON_USER_ID_UNSAFE_PATTERN = /[\u0000-\u001f\u007f-\u009f\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/
@@ -196,92 +271,61 @@ function assertOptionalSessionIdInput(raw: unknown): void {
   }
 }
 
-function startOrResetSession(config: SessionStartInput, persistSettings: boolean): Promise<ConfiguredSessionState> {
-  if (quitting) return Promise.reject(new Error('Application is shutting down'))
-  if (sessionCreation) return Promise.reject(new Error('Session configuration is already in progress'))
-  const pending = (async () => {
-    assertOptionalUserIdInput(config.userId)
-    assertOptionalSessionIdInput(config.sessionId)
-    const previous = session
-    session = null
-    if (previous) await previous.dispose()
-    if (quitting) throw new Error('Application is shutting down')
+async function configureSession(config: SessionStartInput, persistSettings: boolean): Promise<ConfiguredSessionState> {
+  assertOptionalUserIdInput(config.userId)
+  assertOptionalSessionIdInput(config.sessionId)
+  const { sessionId, userId } = config
+  const options: SessionOptions = {
+    workspaceRoot: config.workspaceRoot,
+    domainKnowledgeDir: config.domainKnowledgeDir?.trim() || undefined,
+    instructions: config.instructions?.trim() || undefined,
+    sessionId,
+    userId,
+    model: {
+      protocol: 'anthropic-messages',
+      baseUrl: config.baseUrl,
+      model: config.model,
+      apiKey: config.apiKey,
+      maxContextTokens: config.maxContextTokens ?? 64_000,
+      maxOutputTokens: config.maxOutputTokens ?? 8_192,
+      requestTimeoutMs: 120_000,
+    },
+    onEvent: forwardEventToRenderer,
+  }
+  const persistence = config.persistence ?? (smokeMode ? 'disabled' : 'create_or_resume')
+  if (persistence === 'resume_only' && sessionId === undefined) {
+    throw new Error('持久化续聊须提供 sessionId')
+  }
+  const resumed = persistence === 'resume_only'
+    ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
+    : undefined
+  const session = resumed?.session ?? await manager.replaceSession({ ...options, persistence })
 
-    chatHistory.length = 0
-
-    const created = await createAgentSession({
+  try {
+    // A normal create_or_resume call can also open an existing journal. Explicit resume
+    // already supplied this page while holding the journal lock.
+    const page = resumed ?? (session.getState().persistence?.restored
+      ? await getSessionMessages({ sessionId: session.sessionId, userId, limitTurns: 50 }).catch(() => ({ turns: [], nextCursor: null }))
+      : { turns: [], nextCursor: null })
+    if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
+    const sessionState = session.getState()
+    const history = historyRecords(page.turns)
+    const saved = persistSettings && saveSettings({
+      baseUrl: config.baseUrl,
+      model: config.model,
+      apiKey: config.apiKey,
       workspaceRoot: config.workspaceRoot,
-      domainKnowledgeDir: config.domainKnowledgeDir?.trim() || undefined,
-      instructions: config.instructions?.trim() || undefined,
-      ...(config.sessionId !== undefined ? { sessionId: config.sessionId } : {}),
-      ...(config.userId !== undefined ? { userId: config.userId } : {}),
-      persistence: config.persistence ?? (smokeMode ? 'disabled' : 'create_or_resume'),
-      model: {
-        protocol: 'anthropic-messages',
-        baseUrl: config.baseUrl,
-        model: config.model,
-        apiKey: config.apiKey,
-        maxContextTokens: config.maxContextTokens ?? 64_000,
-        maxOutputTokens: config.maxOutputTokens ?? 8_192,
-        requestTimeoutMs: 120_000,
-      },
-      onEvent: forwardEventToRenderer,
-    })
-
-    try {
-      if (quitting) throw new Error('Application is shutting down')
-      const state = created.getState()
-      if (state.persistence?.mode !== 'disabled' && state.persistence?.restored) {
-        const page = await getSessionMessages({
-          sessionId: state.sessionId,
-          ...(config.userId !== undefined ? { userId: config.userId } : {}),
-          limitTurns: 50,
-        }).catch(() => ({
-          turns: [],
-          nextCursor: null,
-        }))
-        for (const turn of page.turns) {
-          for (const msg of turn.messages) {
-            chatHistory.push({
-              id: msg.messageId,
-              role: msg.role,
-              text: msg.text,
-              runId: turn.runId,
-            })
-          }
-          if (turn.status !== 'completed') {
-            chatHistory.push({
-              id: `status-${turn.runId}`,
-              role: 'system',
-              text: `历史轮次状态: ${turn.status}`,
-              runId: turn.runId,
-              status: turn.status,
-            })
-          }
-        }
-      }
-      let savedApiKeyMask: string | undefined
-      if (persistSettings) {
-        const saved = saveSettings({
-          baseUrl: config.baseUrl,
-          model: config.model,
-          apiKey: config.apiKey,
-          workspaceRoot: config.workspaceRoot,
-          domainKnowledgeDir: config.domainKnowledgeDir,
-        }, { allowEphemeralKey: true })
-        if (saved) savedApiKeyMask = maskApiKey(config.apiKey)
-      }
-      session = created
-      return savedApiKeyMask ? { ...state, savedApiKeyMask } : state
-    } catch (err) {
-      await created.dispose()
-      throw err
+      domainKnowledgeDir: config.domainKnowledgeDir,
+    }, { allowEphemeralKey: true })
+    liveChat = { session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId }
+    return {
+      sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId,
+      ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
-  })()
-  sessionCreation = pending
-  const clear = () => { if (sessionCreation === pending) sessionCreation = null }
-  void pending.then(clear, clear)
-  return pending
+  } catch (err) {
+    if (!quitting && manager.getSession() === session) await manager.closeSession()
+    throw err
+  }
 }
 
 function getSettingsPath(): string {
@@ -384,7 +428,7 @@ function registerIpc(): void {
       : saved.baseUrl || process.env.DEEPSEEK_ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic'
     const presetKey = saved.apiKey || process.env.DEEPSEEK_API_KEY || ''
 
-    return {
+    const view = {
       defaults: {
         baseUrl,
         model: saved.model || process.env.DEEPSEEK_MODEL || 'deepseek-chat',
@@ -395,9 +439,14 @@ function registerIpc(): void {
         domainKnowledgeDir: saved.domainKnowledgeDir ?? process.env.LOOM_DOMAIN_KNOWLEDGE_DIR ?? '',
         mockMode: useMock,
       },
-      sessionState: session ? session.getState() : null,
-      history: [...chatHistory],
+      ...captureSessionView(),
     }
+    if (beforeSmokeBootstrapReply) {
+      const action = beforeSmokeBootstrapReply
+      beforeSmokeBootstrapReply = undefined
+      await action()
+    }
+    return view
   })
 
   ipcMain.handle('agent:saveSettings', async (evt, input: Partial<SessionStartInput>) => {
@@ -437,7 +486,7 @@ function registerIpc(): void {
     if (!resolvedKey) {
       throw new Error('请填写 API Key 或设置 DEEPSEEK_API_KEY')
     }
-    return startOrResetSession({
+    return configureSession({
       ...typedInput,
       baseUrl: resolvedBaseUrl,
       apiKey: resolvedKey,
@@ -446,29 +495,12 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:send', async (evt, text: string) => {
     assertTrustedIpcSender(evt)
-    if (!session) {
-      throw new Error('请先点击“启动会话”初始化 AgentSession')
-    }
-    if (typeof text !== 'string' || !text.trim()) {
-      throw new Error('消息内容不能为空')
-    }
-    const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    const record: ChatRecord = {
-      id: pendingId,
-      role: 'user',
-      text,
-    }
-    chatHistory.push(record)
-    try {
-      const res = await session.send({ text })
-      record.id = res.runId
-      record.runId = res.runId
-      return res
-    } catch (err) {
-      const idx = chatHistory.indexOf(record)
-      if (idx !== -1) chatHistory.splice(idx, 1)
-      throw err
-    }
+    return requireSession().send({ text })
+  })
+
+  ipcMain.handle('agent:run', async (evt, text: string) => {
+    assertTrustedIpcSender(evt)
+    return requireSession().run({ text })
   })
 
   ipcMain.handle('agent:respond', async (evt, response: InteractionResponse) => {
@@ -477,19 +509,17 @@ function registerIpc(): void {
     if (typeof raw.interactionId !== 'string' || (raw.kind !== 'approval' && raw.kind !== 'question')) {
       throw new Error('Invalid interaction response payload')
     }
-    if (!session) throw new Error('Agent session is not active')
-    return session.respond(response)
+    return requireSession().respond(response)
   })
 
   ipcMain.handle('agent:cancel', async (evt) => {
     assertTrustedIpcSender(evt)
-    if (!session) return { confirmed: true }
-    return session.cancel()
+    return manager.getSession()?.cancel() ?? { confirmed: true }
   })
 
   ipcMain.handle('agent:getState', async (evt) => {
     assertTrustedIpcSender(evt)
-    return session ? session.getState() : null
+    return getSessionViewState()
   })
 
   ipcMain.handle('agent:listSessions', async (evt, options?: { limit?: number; cursor?: string; userId?: string }) => {
@@ -529,6 +559,100 @@ function registerIpc(): void {
   })
 }
 
+async function waitForSmokeUi(window: BrowserWindow, condition: string, label: string): Promise<void> {
+  await window.webContents.executeJavaScript(`
+    (async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (${condition}) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(${JSON.stringify('Timed out waiting for UI: ' + label)});
+    })()
+  `)
+}
+
+async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string, baseUrl: string): Promise<void> {
+  const options: SessionStartInput = {
+    baseUrl, workspaceRoot,
+    model: 'deepseek-chat',
+    apiKey: 'sk-electron-smoke',
+    sessionId: 'smoke-reload',
+    persistence: 'disabled',
+  }
+  const reload = () => window.loadFile(join(__dirname, 'index.html'))
+  const countText = (selector: string, text: string) =>
+    `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).filter(node => node.textContent === ${JSON.stringify(text)}).length`
+  const singleUser = countText('#messages .msg.user', smokeReloadPrompt) + ' === 1'
+  const partialAssistant = countText('#messages .msg.assistant', smokePartialText) + ' === 1'
+  const fullAssistant = countText('#messages .msg.assistant', smokeFullText) + ' === 1'
+  const running = '!document.getElementById("cancelBtn").disabled'
+  const pendingTwo = 'document.querySelectorAll("#messages [data-interaction-id]").length === 2'
+
+  const first = await configureSession(options, false)
+  await reload()
+  await waitForSmokeUi(window, '!document.getElementById("sendBtn").disabled', 'live session attached')
+  const session = requireSession()
+  const runResult = session.run({ text: smokeReloadPrompt })
+  void runResult.catch(() => {}) // The renderer may fail before reaching the result await below.
+  try {
+    await waitForSmokeUi(window, [singleUser, partialAssistant, running].join(' && '), 'first in-flight delta')
+    const runId = session.getState().activeRun?.runId
+    if (!releaseSmokeStream || !runId) throw new Error('Stream never reached the reload checkpoint')
+    await reload()
+    await waitForSmokeUi(window, [singleUser, partialAssistant, running].join(' && '), 'partial text restored after reload')
+    releaseSmokeStream()
+    await waitForSmokeUi(window, [fullAssistant, pendingTwo].join(' && '), 'two concurrent questions')
+    await reload()
+    const twoTools = countText('#messages .msg.system', '执行工具: AskUserQuestion') + ' === 2'
+    await waitForSmokeUi(window, [singleUser, fullAssistant, pendingTwo, twoTools, running].join(' && '), 'questions and tools restored after reload')
+    const question = session.getState().activeRun?.pendingInteractions[0]
+    if (question?.kind !== 'question') throw new Error('The first pending interaction was not a question')
+    beforeSmokeBootstrapReply = async () => {
+      const receipt = await session.respond({
+        kind: 'question', interactionId: question.interactionId,
+        answers: Object.fromEntries(question.questions.map(({ id }) => [id, 'Continue'])),
+      })
+      if (receipt.status !== 'applied') throw new Error('Buffered resolution was not applied')
+    }
+    await reload()
+    await waitForSmokeUi(window, 'document.querySelectorAll("#messages [data-interaction-id]").length === 1', 'resolution newer than the outstanding snapshot')
+    await window.webContents.executeJavaScript(`
+      Array.from(document.querySelectorAll('#messages [data-interaction-id] button'))
+        .find(button => button.textContent === 'Continue').click()
+    `)
+    const result = await runResult
+    if (result.status !== 'completed' || result.runId !== runId) throw new Error('Reload interrupted the original run')
+    await reload()
+    await waitForSmokeUi(window, [singleUser, fullAssistant, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history visible after reload')
+
+    const replacement = await configureSession(options, false)
+    if (replacement.sessionState.sessionInstanceId === first.sessionState.sessionInstanceId) {
+      throw new Error('Replacing the same sessionId reused the previous instance identity')
+    }
+    await reload()
+    await waitForSmokeUi(window, '!document.getElementById("sendBtn").disabled', 'replacement attached')
+    window.webContents.send('agent:event', {
+      type: 'message.delta', sessionId: first.sessionState.sessionId,
+      sessionInstanceId: first.sessionState.sessionInstanceId, sequence: session.getState().sequence + 1,
+      runId, timestamp: Date.now(), messageId: 'stale-only', delta: 'Stale instance event',
+    } satisfies AgentEvent)
+    const replacementText = 'Text from the replacement instance'
+    const replacementRun = await requireSession().run({ text: replacementText })
+    if (replacementRun.status !== 'completed') throw new Error('Replacement run could not complete')
+    await waitForSmokeUi(window, [
+      countText('#messages .msg.user', replacementText) + ' === 1',
+      countText('#messages .msg.assistant', replacementRun.text) + ' === 1',
+    ].join(' && '), 'replacement events delivered')
+    const staleShown = await window.webContents.executeJavaScript('document.getElementById("messages").textContent.includes("Stale instance event")')
+    if (staleShown) throw new Error('Renderer displayed an event from the previous session instance')
+    console.log('ELECTRON_RELOAD_RESULT:', JSON.stringify({ partialText: true, restoredInteractions: 2, bufferedResolution: true, staleEventRejected: true }))
+  } finally {
+    beforeSmokeBootstrapReply = undefined
+    releaseSmokeStream?.()
+  }
+}
+
 async function runAutomatedSmokeCheck(): Promise<void> {
   if (!mainWindow) return
   if (smokeDirectory) {
@@ -543,33 +667,30 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     (async () => {
       const boot = await window.agentChat.bootstrap();
       const events = [];
-      const unsub = window.agentChat.onEvent((ev) => events.push(ev));
-      const runTurn = async (text) => {
-        const { runId } = await window.agentChat.send(text);
-        const deadline = Date.now() + 15000;
-        while (Date.now() < deadline) {
-          const done = events.find((e) => e.type === 'run.completed' && e.runId === runId);
-          if (done) {
-            return {
-              runId,
-              status: done.result.status,
-              text: done.result.text,
-              deltaCount: events.filter((e) => e.type === 'message.delta' && e.runId === runId).length,
-            };
-          }
-          await new Promise((r) => setTimeout(r, 30));
-        }
-        throw new Error('Timed out waiting for run.completed in Electron renderer');
-      };
+      let observeDelta;
+      const firstDelta = new Promise((resolve) => { observeDelta = resolve; });
+      const unsub = window.agentChat.onEvent((ev) => {
+        events.push(ev);
+        if (ev.type === 'message.delta') observeDelta(ev);
+      });
+      const runTurn = (text) => window.agentChat.run(text);
 
       try {
-        const state = await window.agentChat.configure({
+        const { sessionState: state } = await window.agentChat.configure({
           baseUrl: boot.defaults.baseUrl,
           model: boot.defaults.model,
           apiKey: 'sk-electron-smoke',
           workspaceRoot: boot.defaults.workspaceRoot,
         });
         const firstRun = await runTurn('Hello from Electron Renderer');
+        let deltaTimeout;
+        const delta = await Promise.race([
+          firstDelta,
+          new Promise((_, reject) => { deltaTimeout = setTimeout(() => reject(new Error('No streaming IPC event')), 4000); }),
+        ]).finally(() => clearTimeout(deltaTimeout));
+        if (delta.runId !== firstRun.runId || delta.sessionInstanceId !== state.sessionInstanceId) {
+          throw new Error('Streaming IPC event belongs to a different run or session instance');
+        }
 
         await window.agentChat.configure({
           baseUrl: boot.defaults.baseUrl,
@@ -622,7 +743,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           persistence: 'disabled',
         });
 
-        const resumedState = await window.agentChat.configure({
+        const resumed = await window.agentChat.configure({
           baseUrl: boot.defaults.baseUrl,
           model: boot.defaults.model,
           apiKey: 'sk-electron-smoke',
@@ -698,7 +819,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           disabledMode: state.persistence?.mode,
           runStatus: firstRun.status,
           text: firstRun.text,
-          deltaCount: firstRun.deltaCount,
+          deltaCount: events.filter((e) => e.type === 'message.delta' && e.runId === firstRun.runId && e.sessionInstanceId === state.sessionInstanceId).length,
           uiCheck,
           historyCheck: {
             turn1Status: histTurn1.status,
@@ -715,10 +836,11 @@ async function runAutomatedSmokeCheck(): Promise<void> {
             latestHasNextCursor: Boolean(pageLatest.nextCursor),
             olderTurnTexts: pageOlder.turns.flatMap((t) => t.messages.map((m) => m.text)),
             olderNextCursor: pageOlder.nextCursor,
-            resumedLifecycle: resumedState.lifecycle,
-            resumedMode: resumedState.persistence?.mode,
-            restored: resumedState.persistence?.restored,
-            restoredMessageCount: resumedState.persistence?.restoredMessageCount,
+            resumedLifecycle: resumed.sessionState.lifecycle,
+            resumedMode: resumed.sessionState.persistence?.mode,
+            restored: resumed.sessionState.persistence?.restored,
+            restoredMessageCount: resumed.sessionState.persistence?.restoredMessageCount,
+            sameResumePage: JSON.stringify(resumed.history) === JSON.stringify(resumedBoot.history) && resumed.nextCursor === resumedBoot.nextCursor,
             bootstrapHistoryLength: resumedBoot.history.length,
             bobDeleted,
             aliceStillExists,
@@ -762,6 +884,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     hc.resumedMode !== 'resume_only' ||
     !hc.restored ||
     hc.restoredMessageCount !== 4 ||
+    !hc.sameResumePage ||
     hc.bootstrapHistoryLength !== 4 ||
     hc.bobDeleted !== false ||
     !hc.aliceStillExists ||
@@ -771,6 +894,9 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     throw new Error(`Electron smoke check failed: ${JSON.stringify(result)}`)
   }
   console.log('ELECTRON_SMOKE_RESULT:', JSON.stringify(result))
+  if (smokeDirectory && mockServerUrl) {
+    await checkInFlightReload(mainWindow, join(smokeDirectory, 'workspace'), mockServerUrl)
+  }
   app.quit()
 }
 
@@ -817,11 +943,7 @@ app.on('before-quit', async (event) => {
   if (quitting) return
   quitting = true
   try {
-    if (sessionCreation) await sessionCreation.catch(() => undefined)
-    if (session) {
-      await session.dispose()
-      session = null
-    }
+    await manager.dispose()
   } catch (err) {
     quitCode = 1
     console.error('ELECTRON_DISPOSE_FAILED:', err instanceof Error ? err.message : 'Unknown shutdown error')

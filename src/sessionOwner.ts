@@ -26,7 +26,12 @@ import {
   type ServerEvent,
 } from './protocol/v1.js'
 import { resolveRuntimePath, validateExecutableFile } from './runtimeResolver.js'
-import { inspectJournalRunForRecovery, resolvePersistedOpenPlan } from './sessionStore.js'
+import {
+  inspectJournalRunForRecovery,
+  readAccountSessionMessages,
+  resolvePersistedOpenPlan,
+  validateHistoryLimitTurns,
+} from './sessionStore.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 import type {
   AgentErrorCode,
@@ -38,6 +43,8 @@ import type {
   PendingInteraction,
   QuestionItem,
   ResponseReceipt,
+  ResumeAgentSessionOptions,
+  ResumedAgentSession,
   RunResult,
   SessionOptions,
   SessionPermissionMode,
@@ -60,12 +67,16 @@ interface TurnFinishedSnapshot {
   persistenceError?: string
 }
 
+type EventPayload<Event = AgentEvent> = Event extends AgentEvent ? Omit<Event, 'sessionInstanceId' | 'sequence'> : never
+type ActiveRunSnapshot = NonNullable<SessionState['activeRun']>
+
 interface ActiveRunState {
   runId: string
+  userMessage: NonNullable<ActiveRunSnapshot['userMessage']>
   admitted: boolean
   cancelRequested?: boolean
   status: 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
-  activeTools: Map<string, { toolUseId: string; toolName: string }>
+  activeTools: Map<string, ActiveRunSnapshot['activeTools'][number]>
   compacting: boolean
   accumulatedTextByMessage: Map<string, string>
   lastCompletedMessageText: string
@@ -84,14 +95,17 @@ interface ActiveRunState {
   admittedDonePromise?: Promise<void>
   settleResolve: () => void
   settledPromise: Promise<void>
+  resolveResult?: (result: RunResult) => void
   outcome?: { status: RunResult['status']; error?: { code: AgentErrorCode; message: string } }
   turnFinished?: TurnFinishedSnapshot
   cancelPromise?: Promise<{ confirmed: boolean }>
 }
 
+const TOOL_PREVIEW_LENGTH = 1000
 const activePersistedSessions = new Set<string>()
 const activeDeleteSessions = new Set<string>()
 const activeEphemeralDirs = new Map<string, number>()
+const pendingPersistedCleanups = new Map<string, SessionOwner>()
 
 function validateSessionPersistenceMode(raw: unknown): SessionPersistenceMode {
   if (raw === undefined) return 'create_or_resume'
@@ -109,6 +123,14 @@ function makeLeaseKey(realHomeDir: string, accountKey: string | undefined, sessi
   return `${normalizePathKey(realHomeDir)}\0${accountKey ?? ''}\0${sessionId}`
 }
 
+async function finishPendingCleanup(owner: SessionOwner): Promise<void> {
+  try {
+    await owner.dispose()
+  } catch (err) {
+    throw new AgentSdkError('session_busy', `Runtime cleanup is still pending for session "${owner.sessionId}"`, err)
+  }
+}
+
 export async function deletePersistedSessionState(
   options: { sessionId: string; userId?: string },
   internalDeps?: InternalSdkDeps,
@@ -123,6 +145,8 @@ export async function deletePersistedSessionState(
   const sdkPaths = deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
 
   const leaseKey = makeLeaseKey(sdkPaths.realHomeDir, sdkPaths.accountKey, sessionId)
+  const pendingCleanup = pendingPersistedCleanups.get(leaseKey)
+  if (pendingCleanup) await finishPendingCleanup(pendingCleanup)
   if (activePersistedSessions.has(leaseKey) || activeDeleteSessions.has(leaseKey)) {
     throw new AgentSdkError('session_busy', `Persisted session "${sessionId}" is currently active and cannot be deleted`)
   }
@@ -217,21 +241,91 @@ function validateDirectoryReadable(dirPath: string, errorCode: AgentErrorCode, l
   }
 }
 
-function ensureWritableDirectory(dirPath: string, label: string): string {
+function prepareOutputDirectory(dirPath: string, create = false): string | undefined {
   const abs = resolve(dirPath)
   try {
     const pathIssue = getWindowsLocalPathIssue(dirPath)
-    if (pathIssue) throw new AgentSdkError('invalid_config', `${label}: ${pathIssue}`)
-    mkdirSync(abs, { recursive: true })
+    if (pathIssue) throw new AgentSdkError('invalid_config', `outputDir: ${pathIssue}`)
+    if (create) mkdirSync(abs, { recursive: true })
     const st = lstatSync(abs)
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new AgentSdkError('invalid_config', `${label} is not a real directory: ${abs}`)
+      throw new AgentSdkError('invalid_config', `outputDir is not a real directory: ${abs}`)
     }
     accessSync(abs, constants.R_OK | constants.W_OK)
     return realpathCanonical(abs)
   } catch (err) {
+    if (!create && (err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     if (err instanceof AgentSdkError) throw err
-    throw new AgentSdkError('invalid_config', `${label} is not writable: ${abs}`, err)
+    throw new AgentSdkError('invalid_config', `outputDir is not writable: ${abs}`, err)
+  }
+}
+
+export function validateSessionOptions(options: SessionOptions) {
+  if (!options || typeof options.onEvent !== 'function') {
+    throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
+  }
+  const persistenceMode = validateSessionPersistenceMode(options.persistence)
+  const permissionMode = validateSessionPermissionMode(options.permissionMode)
+  if (options.sessionId === undefined && persistenceMode === 'resume_only') {
+    throw new AgentSdkError('invalid_config', 'sessionId is required when persistence is "resume_only"')
+  }
+  const sessionId = options.sessionId === undefined ? undefined : validateSessionIdInput(options.sessionId)
+  const accountKey = resolveAccountKeyFromUserId(options.userId)
+
+  const parsedModel = ModelConfigSchema.safeParse(options.model)
+  if (!parsedModel.success) {
+    throw new AgentSdkError('invalid_config', `Invalid model configuration: ${parsedModel.error.message}`)
+  }
+  for (const field of ['workspaceRoot', 'outputDir', 'domainKnowledgeDir'] as const) {
+    const value = options[field]
+    if (value === undefined && field !== 'workspaceRoot') continue
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new AgentSdkError('invalid_config', `${field} must be a non-empty path`)
+    }
+  }
+  if (options.instructions !== undefined && typeof options.instructions !== 'string') {
+    throw new AgentSdkError('invalid_config', 'instructions must be a string')
+  }
+
+  let baseUrl: string
+  try {
+    baseUrl = normalizeBaseUrl(parsedModel.data.baseUrl)
+  } catch (err) {
+    throw new AgentSdkError('invalid_config', errorMessage(err), err)
+  }
+  const workspaceRoot = validateDirectoryReadable(options.workspaceRoot, 'invalid_config', 'workspaceRoot')
+  if (options.outputDir) prepareOutputDirectory(options.outputDir)
+  const domainKnowledgeDir = options.domainKnowledgeDir
+    ? validateDirectoryReadable(options.domainKnowledgeDir, 'domain_knowledge_unavailable', 'domainKnowledgeDir')
+    : undefined
+  return {
+    persistenceMode, permissionMode, sessionId, accountKey,
+    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir,
+  }
+}
+
+export function normalizeResumeOptions(options: ResumeAgentSessionOptions) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new AgentSdkError('invalid_config', 'resumeAgentSession options with sessionId are required')
+  }
+  const { historyLimitTurns, ...rest } = options
+  const limitTurns = validateHistoryLimitTurns(historyLimitTurns, 'resumeAgentSession.historyLimitTurns')
+  const sessionOptions: SessionOptions = { ...rest, persistence: 'resume_only' }
+  return { sessionOptions, limitTurns }
+}
+
+export class SessionStartupCleanupError extends AgentSdkError {
+  readonly #session: SessionOwner
+
+  constructor(session: SessionOwner, startupError: unknown, cleanupError: unknown, apiKey: string) {
+    super('runtime_unavailable', scrubApiKey(
+      `Session startup failed: ${errorMessage(startupError)}; Runtime cleanup failed: ${errorMessage(cleanupError)}`, apiKey,
+    ))
+    this.#session = session
+  }
+
+  get session(): SessionOwner {
+    return this.#session
   }
 }
 
@@ -280,6 +374,8 @@ function normalizeQuestionAnswers(
 
 export class SessionOwner implements AgentSession {
   readonly sessionId: string
+  private readonly sessionInstanceId = randomUUID()
+  private sequence = 0
   private readonly threadId: string
   private lifecycle: 'ready' | 'closed' | 'unavailable' = 'ready'
   private activeRun: ActiveRunState | null = null
@@ -336,45 +432,39 @@ export class SessionOwner implements AgentSession {
     options: SessionOptions,
     internalDeps?: InternalSdkDeps,
   ): Promise<SessionOwner> {
-    if (!options || typeof options.onEvent !== 'function') {
-      throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
-    }
-    const persistenceMode = validateSessionPersistenceMode(options.persistence)
-    const permissionMode = validateSessionPermissionMode(options.permissionMode)
-    const sessionId = options.sessionId !== undefined
-      ? validateSessionIdInput(options.sessionId)
-      : persistenceMode === 'resume_only'
-        ? (() => { throw new AgentSdkError('invalid_config', 'sessionId is required when persistence is "resume_only"') })()
-        : randomUUID()
-    const accountKey = resolveAccountKeyFromUserId(options.userId)
+    return this.start(options, internalDeps, (owner) => owner)
+  }
 
-    const parsedModel = ModelConfigSchema.safeParse(options.model)
-    if (!parsedModel.success) {
-      throw new AgentSdkError('invalid_config', `Invalid model configuration: ${parsedModel.error.message}`)
-    }
-    for (const field of ['workspaceRoot', 'outputDir', 'domainKnowledgeDir'] as const) {
-      const value = options[field]
-      if (value === undefined && field !== 'workspaceRoot') continue
-      if (typeof value !== 'string' || !value.trim()) {
-        throw new AgentSdkError('invalid_config', `${field} must be a non-empty path`)
+  static async resume(
+    options: ResumeAgentSessionOptions,
+    internalDeps?: InternalSdkDeps,
+  ): Promise<ResumedAgentSession> {
+    const { sessionOptions, limitTurns } = normalizeResumeOptions(options)
+    return this.start(sessionOptions, internalDeps, (owner) => {
+      if (!owner.logId) {
+        throw new AgentSdkError('protocol_mismatch', 'Runtime did not identify the restored journal')
       }
-    }
-    if (options.instructions !== undefined && typeof options.instructions !== 'string') {
-      throw new AgentSdkError('invalid_config', 'instructions must be a string')
-    }
+      const page = readAccountSessionMessages(owner.sdkPaths, owner.sessionId, limitTurns, {
+        expectedLogId: owner.logId,
+      })
+      return { session: owner, ...page }
+    })
+  }
 
-    let normalizedBaseUrl: string
-    try {
-      normalizedBaseUrl = normalizeBaseUrl(options.model.baseUrl)
-    } catch (err) {
-      throw new AgentSdkError('invalid_config', errorMessage(err), err)
-    }
-
+  private static async start<Result>(
+    options: SessionOptions,
+    internalDeps: InternalSdkDeps | undefined,
+    finishStartup: (owner: SessionOwner) => Result,
+  ): Promise<Result> {
+    const {
+      persistenceMode, permissionMode, sessionId: requestedId, accountKey,
+      model: normalizedModel, workspaceRoot, domainKnowledgeDir,
+    } = validateSessionOptions(options)
+    const sessionId = requestedId ?? randomUUID()
     const runtimePath = resolveRuntimePath(internalDeps?.runtimePath)
     const ripgrepPath = internalDeps?.ripgrepPath
       ? validateExecutableFile(internalDeps.ripgrepPath, 'ripgrepPath')
       : undefined
-    const workspaceRoot = validateDirectoryReadable(options.workspaceRoot, 'invalid_config', 'workspaceRoot')
 
     const homeErrorCode = persistenceMode === 'disabled' ? 'invalid_config' : 'session_recovery_failed'
     const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, false, homeErrorCode)
@@ -386,6 +476,8 @@ export class SessionOwner implements AgentSession {
     const leaseKey = persistenceMode !== 'disabled'
       ? makeLeaseKey(sdkPaths.realHomeDir, sdkPaths.accountKey, sessionId)
       : undefined
+    const pendingCleanup = leaseKey ? pendingPersistedCleanups.get(leaseKey) : undefined
+    if (pendingCleanup) await finishPendingCleanup(pendingCleanup)
     if (leaseKey && (activePersistedSessions.has(leaseKey) || activeDeleteSessions.has(leaseKey))) {
       throw new AgentSdkError('session_busy', `Another active session or delete already holds persisted session "${sessionId}"`)
     }
@@ -409,14 +501,7 @@ export class SessionOwner implements AgentSession {
       }
     }
 
-    const outputDir = options.outputDir ? ensureWritableDirectory(options.outputDir, 'outputDir') : undefined
-    const domainKnowledgeDir = options.domainKnowledgeDir
-      ? validateDirectoryReadable(
-          options.domainKnowledgeDir,
-          'domain_knowledge_unavailable',
-          'domainKnowledgeDir',
-        )
-      : undefined
+    const outputDir = options.outputDir ? prepareOutputDirectory(options.outputDir, true) : undefined
 
     if (persistenceMode !== 'disabled') {
       ensureSdkDirectoryChain(sdkPaths.realHomeDir, sdkPaths.runtimeConfigSegments, 'session_recovery_failed')
@@ -466,7 +551,7 @@ export class SessionOwner implements AgentSession {
           sessionId,
           persistence: persistenceMode,
           permissionMode,
-          model: { ...parsedModel.data, baseUrl: normalizedBaseUrl },
+          model: normalizedModel,
         },
         sessionId,
         persistenceMode,
@@ -483,8 +568,8 @@ export class SessionOwner implements AgentSession {
     }
 
     let client: AppServerClient | undefined
+    let result: Result
     try {
-      const normalizedModel = { ...parsedModel.data, baseUrl: normalizedBaseUrl }
       const env = buildIsolatedRuntimeEnv({
         runtimeConfigDir: sdkPaths.runtimeConfigDir,
         sdkHomeDir: sdkPaths.realHomeDir,
@@ -548,13 +633,18 @@ export class SessionOwner implements AgentSession {
       }
       const effectivePermissionMode = started.permissionMode ?? permissionMode
       owner.permissionMode = effectivePermissionMode
+      result = finishStartup(owner)
       owner.startupSettled = true
     } catch (err) {
+      owner.lifecycle = 'closed'
       if (client) {
-        await client.dispose().catch(() => {})
+        try {
+          await owner.reclaimRuntime()
+        } catch (cleanupError) {
+          throw new SessionStartupCleanupError(owner, err, cleanupError, normalizedModel.apiKey)
+        }
       }
-      owner.cleanupEphemeralArtifacts()
-      owner.releasePersistenceLease()
+      owner.releaseResources()
       if (err instanceof AgentSdkError) throw err
       throw new AgentSdkError('runtime_unavailable', `Failed to start runtime thread: ${errorMessage(err)}`, err)
     }
@@ -577,10 +667,21 @@ export class SessionOwner implements AgentSession {
     }, 0)
     readyTimer.unref?.()
 
-    return owner
+    return result
   }
 
   async send(input: { text: string }): Promise<{ runId: string }> {
+    return this.startRun(input)
+  }
+
+  async run(input: { text: string }): Promise<RunResult> {
+    let resolveResult!: (result: RunResult) => void
+    const result = new Promise<RunResult>(resolve => { resolveResult = resolve })
+    await this.startRun(input, resolveResult)
+    return result
+  }
+
+  private startRun(input: { text: string }, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
     if (this.lifecycle === 'closed') {
       throw new AgentSdkError('session_closed', 'Session is closed')
     }
@@ -596,7 +697,8 @@ export class SessionOwner implements AgentSession {
     if (this.activeRun !== null) {
       throw new AgentSdkError('session_busy', 'Another run is currently active')
     }
-    if (!input || typeof input.text !== 'string' || input.text.trim().length === 0) {
+    const text = input?.text
+    if (typeof text !== 'string' || text.trim().length === 0) {
       throw new AgentSdkError('invalid_config', 'send({ text }) requires a non-empty string')
     }
 
@@ -625,7 +727,8 @@ export class SessionOwner implements AgentSession {
 
     const run: ActiveRunState = {
       runId,
-      admitted: !requiresAdmission,
+      userMessage: { messageId: runId, text: scrubApiKey(text, this.options.model.apiKey) },
+      admitted: false,
       status: 'running',
       activeTools: new Map(),
       compacting: false,
@@ -643,18 +746,13 @@ export class SessionOwner implements AgentSession {
       admittedDonePromise,
       settleResolve,
       settledPromise,
+      resolveResult,
     }
     this.activeRun = run
 
     if (!requiresAdmission) {
-      this.emit({
-        type: 'run.state',
-        sessionId: this.sessionId,
-        runId,
-        timestamp: Date.now(),
-        status: 'started',
-      })
-      if (this.lifecycle !== 'ready') return { runId }
+      this.markRunAdmitted(run)
+      if (this.lifecycle !== 'ready') return admissionPromise
     }
 
     // A terminal frame may precede the RPC drain. Do not release the run until
@@ -662,7 +760,7 @@ export class SessionOwner implements AgentSession {
     void this.client
       .sendTurn({
         threadId: this.threadId,
-        text: input.text,
+        text,
         messageId: runId,
       })
       .then(() => {
@@ -746,27 +844,31 @@ export class SessionOwner implements AgentSession {
   }
 
   getState(): SessionState {
-    let pendingInteraction: PendingInteraction | undefined
-    if (this.activeRun) {
+    const run = this.activeRun
+    const pendingInteractions: PendingInteraction[] = []
+    if (run) {
       for (const entry of this.pendingInteractions.values()) {
-        if (entry.interaction.runId === this.activeRun.runId) {
-          pendingInteraction = entry.interaction
-          break
-        }
+        if (entry.interaction.runId === run.runId) pendingInteractions.push(entry.interaction)
       }
     }
+    const pendingInteraction = pendingInteractions[0]
 
     return structuredClone({
       sessionId: this.sessionId,
+      sessionInstanceId: this.sessionInstanceId,
+      sequence: this.sequence,
       lifecycle: this.lifecycle,
       permissionMode: this.permissionMode,
-      activeRun: this.activeRun
+      activeRun: run
         ? {
-            runId: this.activeRun.runId,
-            status: this.activeRun.status,
-            activeTools: Array.from(this.activeRun.activeTools.values()),
+            runId: run.runId,
+            status: run.status,
+            ...(run.admitted ? { userMessage: run.userMessage } : {}),
+            assistantMessages: Array.from(run.accumulatedTextByMessage, ([messageId, text]) => ({ messageId, text })),
+            activeTools: Array.from(run.activeTools.values()),
             ...(pendingInteraction ? { pendingInteraction } : {}),
-            compacting: this.activeRun.compacting,
+            pendingInteractions,
+            compacting: run.compacting,
           }
         : null,
       persistence: { ...this.persistenceState },
@@ -872,26 +974,26 @@ export class SessionOwner implements AgentSession {
       return { confirmed: true }
     }
     if (run.cancelPromise) return run.cancelPromise
+    const admittedWhenCancelled = run.admitted
     run.status = 'cancelling'
     run.cancelRequested = true
-    run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run))
-    if (run.admitted) {
+    run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled))
+    if (admittedWhenCancelled) {
       this.expireInteractions(run.runId, 'run_cancelled')
     }
     return run.cancelPromise
   }
 
-  private async cancelRun(run: ActiveRunState): Promise<{ confirmed: boolean }> {
+  private async cancelRun(run: ActiveRunState, admittedWhenCancelled: boolean): Promise<{ confirmed: boolean }> {
     const deadline = Date.now() + this.cancelSettleTimeoutMs
     if (this.activeRun !== run) return { confirmed: true }
-    const alreadyAdmittedBeforeWait = run.admitted
     if (!run.admitted) {
       await Promise.race([run.admittedDonePromise ?? Promise.resolve(), run.settledPromise])
       if (this.activeRun !== run || !run.admitted) {
         return { confirmed: true }
       }
     }
-    if (alreadyAdmittedBeforeWait) {
+    if (admittedWhenCancelled) {
       this.emit({
         type: 'run.state',
         sessionId: this.sessionId,
@@ -946,16 +1048,12 @@ export class SessionOwner implements AgentSession {
     }
 
     try {
-      try {
-        await this.client.stopThread(this.threadId, 1_500)
-      } catch {
-        /* best-effort before process shutdown */
-      }
-      await this.client.dispose()
-    } finally {
-      this.cleanupEphemeralArtifacts()
-      this.releasePersistenceLease()
+      await this.client.stopThread(this.threadId, 1_500)
+    } catch {
+      /* best-effort before process shutdown */
     }
+    await this.reclaimRuntime()
+    this.releaseResources()
 
     this.emit({
       type: 'session.state',
@@ -967,6 +1065,7 @@ export class SessionOwner implements AgentSession {
 
   private markRunAdmitted(run: ActiveRunState): void {
     if (run.admitted) return
+    const cancelledBeforeAdmission = run.cancelRequested
     run.admitted = true
     this.emit({
       type: 'run.state',
@@ -974,9 +1073,10 @@ export class SessionOwner implements AgentSession {
       runId: run.runId,
       timestamp: Date.now(),
       status: 'started',
+      userMessage: run.userMessage,
     })
     run.resolveAdmission?.({ runId: run.runId })
-    if (run.cancelRequested) {
+    if (cancelledBeforeAdmission) {
       this.expireInteractions(run.runId, 'run_cancelled')
       this.emit({
         type: 'run.state',
@@ -1080,7 +1180,12 @@ export class SessionOwner implements AgentSession {
 
       case 'tool_use': {
         if (!run) break
-        run.activeTools.set(event.toolUseId, { toolUseId: event.toolUseId, toolName: event.name })
+        run.activeTools.set(event.toolUseId, {
+          toolUseId: event.toolUseId,
+          toolName: event.name,
+          input: event.input,
+          progressPreview: '',
+        })
         this.emit({
           type: 'tool.started',
           sessionId: this.sessionId,
@@ -1095,13 +1200,15 @@ export class SessionOwner implements AgentSession {
 
       case 'tool_progress': {
         if (!run) break
+        const tool = run.activeTools.get(event.toolUseId)
+        if (tool) tool.progressPreview = (tool.progressPreview + event.chunk).slice(-TOOL_PREVIEW_LENGTH)
         this.emit({
           type: 'tool.progress',
           sessionId: this.sessionId,
           runId: run.runId,
           timestamp: Date.now(),
           toolUseId: event.toolUseId,
-          toolName: event.toolName ?? run.activeTools.get(event.toolUseId)?.toolName ?? 'unknown',
+          toolName: event.toolName ?? tool?.toolName ?? 'unknown',
           outputDelta: event.chunk,
         })
         break
@@ -1119,7 +1226,7 @@ export class SessionOwner implements AgentSession {
           toolUseId: event.toolUseId,
           toolName: info?.toolName ?? 'unknown',
           isError: event.isError,
-          outputPreview: event.result.slice(0, 1000),
+          outputPreview: event.result.slice(0, TOOL_PREVIEW_LENGTH),
         })
         break
       }
@@ -1363,8 +1470,10 @@ export class SessionOwner implements AgentSession {
   }
 
   private async settleRuntimeExit(errMsg: string): Promise<void> {
+    let reclaimed = false
     try {
-      await this.client.dispose()
+      await this.reclaimRuntime()
+      reclaimed = true
     } catch (err) {
       this.emitDiagnostic('error', `Runtime exit cleanup failed: ${errorMessage(err)}`)
     }
@@ -1385,8 +1494,7 @@ export class SessionOwner implements AgentSession {
       }
     }
 
-    this.cleanupEphemeralArtifacts()
-    this.releasePersistenceLease()
+    if (reclaimed) this.releaseResources()
 
     if (this.lifecycle === 'unavailable' && this.startupSettled) {
       this.emit({
@@ -1447,7 +1555,6 @@ export class SessionOwner implements AgentSession {
   }): void {
     const run = this.activeRun
     if (!run) return
-    this.activeRun = null
 
     const fallbackDeltaText = Array.from(run.accumulatedTextByMessage.values()).join('')
     const text = run.lastCompletedMessageText || fallbackDeltaText
@@ -1462,9 +1569,12 @@ export class SessionOwner implements AgentSession {
       ...(outcome.error ? { error: outcome.error } : {}),
     }
 
+    // Interaction callbacks still belong to this run. Accept new work at its terminal event.
+    this.expireInteractions(run.runId, 'run_ended')
+    this.activeRun = null
     this.lastResult = result
     run.settleResolve()
-    this.expireInteractions(run.runId, 'run_ended')
+    run.resolveResult?.(structuredClone(result))
 
     this.emit({
       type: 'run.completed',
@@ -1506,12 +1616,10 @@ export class SessionOwner implements AgentSession {
     error: { code: 'protocol_mismatch'; message: string },
   ): Promise<void> {
     try {
-      await this.client.dispose()
+      await this.reclaimRuntime()
+      this.releaseResources()
     } catch (err) {
       this.emitDiagnostic('error', `${contextLabel}: ${errorMessage(err)}`)
-    } finally {
-      this.cleanupEphemeralArtifacts()
-      this.releasePersistenceLease()
     }
     if (emitUnavailable && this.lifecycle === 'unavailable') {
       this.emit({
@@ -1524,9 +1632,24 @@ export class SessionOwner implements AgentSession {
     }
   }
 
+  private async reclaimRuntime(): Promise<void> {
+    try {
+      await this.client.dispose()
+    } catch (err) {
+      if (this.leaseKey && !this.leaseReleased) pendingPersistedCleanups.set(this.leaseKey, this)
+      throw err
+    }
+  }
+
+  private releaseResources(): void {
+    this.cleanupEphemeralArtifacts()
+    this.releasePersistenceLease()
+  }
+
   private releasePersistenceLease(): void {
     if (this.leaseReleased || !this.leaseKey) return
     this.leaseReleased = true
+    if (pendingPersistedCleanups.get(this.leaseKey) === this) pendingPersistedCleanups.delete(this.leaseKey)
     activePersistedSessions.delete(this.leaseKey)
   }
 
@@ -1561,9 +1684,10 @@ export class SessionOwner implements AgentSession {
     })
   }
 
-  private emit(event: AgentEvent): void {
+  private emit(event: EventPayload): void {
+    const sequence = ++this.sequence
     try {
-      this.options.onEvent(structuredClone(event))
+      this.options.onEvent(structuredClone({ ...event, sessionInstanceId: this.sessionInstanceId, sequence }))
     } catch (err) {
       // Isolate host callback failures; never interrupt agent execution.
       try {

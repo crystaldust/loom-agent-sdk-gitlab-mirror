@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type AgentEvent, type AgentSession } from '../../src/index.js'
+import { type AgentEvent, type AgentSession, type SessionState } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 
 const dirs: string[] = []
@@ -19,7 +19,8 @@ import { createInterface } from 'node:readline';
 const mode = ${JSON.stringify(mode)};
 let threadId, replies = 0;
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
-const event = value => send({method:'event',params:{threadId,event:value}});
+const notification = value => ({method:'event',params:{threadId,event:value}});
+const event = value => send(notification(value));
 const result = () => event({type:'result',subtype:'success',durationMs:1,isError:false});
 const rl = createInterface({input:process.stdin});
 rl.on('close', () => process.exit(0));
@@ -29,18 +30,46 @@ rl.on('line', line => {
   const caps = mode==='no-thread-capability' ? [] : mode==='no-journal-capability' ? ['thread-api'] : ['thread-api','session-journal-v1'];
   return ack({protocolVersion:'v1',serverInfo:{name:'fake',version:'0.1.0'},capabilities:caps});
  }
- if(msg.method==='thread/start') {threadId=msg.params.threadId;return ack({threadId});}
+ if(msg.method==='thread/start') {threadId=msg.params.threadId;return ack({threadId,logId:'fixture-log'});}
  if(msg.method==='thread/stop') return ack({ok:true});
  if(msg.method==='turn/send') {
+  if(mode==='user-message-redaction' && msg.params.text!=='use abc') {
+   return send({id:msg.id,error:{code:'invalid_params',message:'Original turn text was changed'}});
+  }
   if(mode==='null-frame') {process.stdout.write('null\\n');return;}
   if(mode==='rpc-error') return send({id:msg.id,error:{code:'model_auth_error',message:'Authentication rejected'}});
+  if(mode==='quick-terminal') {result();return ack({ok:true});}
+  if(mode==='pre-admission-rejected') return send({id:msg.id,error:{code:'session_persistence_failed',message:'Admission rejected'}});
+  if(mode==='pre-admission-missing') return ack({ok:true});
+  if(mode==='pre-admission-exit') return process.exit(42);
+  if(mode==='pre-admission-blocked') return;
+  if(mode.startsWith('persistent-cancel-')) {
+   const accepted = {type:'turn_accepted',runId:msg.params.messageId,logId:'fixture-log'};
+   if(mode==='persistent-cancel-before-admission') {
+    const frames = [notification({type:'api_retry',attempt:1}),notification(accepted)];
+    process.stdout.write(frames.map(frame=>JSON.stringify(frame)+'\\n').join(''));
+   } else event(accepted);
+   return setTimeout(()=>{
+    event({type:'turn_finished',runId:msg.params.messageId,status:'cancelled'});
+    ack({ok:true});
+   },120);
+  }
   if(mode==='delayed-terminal' || mode==='cancel-terminal') {result();return setTimeout(()=>ack({ok:true}),120);}
   if(mode==='wrong-id') {result();return send({id:msg.id+999,result:{ok:true}});}
   if(mode==='coerced-id') {result();return send({id:String(msg.id)+'e0',result:{ok:true}});}
   if(mode==='stdout-eof') {process.stdout.end();return;}
   if(mode==='wrong-notification-version') {send({jsonrpc:'9.9',method:'event',params:{threadId,event:{type:'result',subtype:'success',durationMs:1,isError:false}}});return ack({ok:true});}
   if(mode==='malformed') {event({type:'result',isError:'no'});return;}
+  if(mode==='live-snapshot') {
+   event({type:'partial_assistant_text',messageId:'a1',blockIndex:0,delta:'partial',accumulated:'partial'});
+   event({type:'assistant_text',messageId:'a1',text:'complete'});
+   event({type:'partial_assistant_text',messageId:'a2',blockIndex:0,delta:'working',accumulated:'working'});
+   event({type:'tool_use',toolUseId:'t2',name:'Read',input:{file_path:'notes.md'}});
+   event({type:'tool_progress',toolUseId:'t2',chunk:'x'.repeat(1200)});
+   event({type:'tool_progress',toolUseId:'t2',chunk:' newest'});
+  }
   event({type:'permission_request',requestId:'q1',toolName:'AskUserQuestion',toolUseId:'t1',input:{questions:mode==='duplicate-headers'?[{header:'Same',question:'Choose'},{header:'Same',question:'Another'}]:[{id:'choice',question:'Choose'}]}});
+  if(mode==='live-snapshot') event({type:'permission_request',requestId:'p2',toolName:'Read',toolUseId:'t2',input:{file_path:'notes.md'}});
   if(mode==='terminal-pending') {result();ack({ok:true});}
   return;
  }
@@ -58,7 +87,7 @@ rl.on('line', line => {
   const events: AgentEvent[] = []
   const session = await SessionOwner.create({
     workspaceRoot: dir,
-    persistence: 'disabled',
+    persistence: /^(pre-admission|persistent)-/.test(mode) ? 'create_or_resume' : 'disabled',
     model: { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1/anthropic', model: 'test', apiKey: 'abc', maxContextTokens: 64000, maxOutputTokens: 8192 },
     onEvent: event => { events.push(event); onEvent?.(event) },
   }, { homeDir, runtimePath })
@@ -170,6 +199,132 @@ describe('session boundary regressions', () => {
     if (requested.type === 'interaction.requested' && requested.interaction.kind === 'question') requested.interaction.questions[0]!.question = 'also corrupted'
     const current = session.getState().activeRun!.pendingInteraction!
     expect(current.kind === 'question' && current.questions[0]!.question).toBe('Choose')
+  })
+
+  it('restores every live interaction, message and bounded tool preview at the event sequence', async () => {
+    const snapshots: SessionState[] = []
+    const { session, events } = await fixture('live-snapshot', event => {
+      if (event.type === 'tool.progress' || event.type === 'interaction.requested') {
+        const snapshot = session.getState()
+        if (snapshot.sequence !== event.sequence) throw new Error('Callback observed an inconsistent sequence')
+        snapshots.push(snapshot)
+      }
+    })
+    const initial = session.getState()
+    expect(initial.sequence).toBe(0)
+    expect(initial.sessionInstanceId).toEqual(expect.any(String))
+    const { runId } = await session.send({ text: 'show notes' })
+    await waitFor(() => events.some(event => event.type === 'interaction.requested' && event.interaction.interactionId === 'p2'))
+
+    const snapshot = session.getState()
+    expect(snapshot.sequence).toBe(events.length)
+    expect(events.map(event => event.sequence)).toEqual(events.map((_, index) => index + 1))
+    expect(events.every(event => event.sessionInstanceId === initial.sessionInstanceId)).toBe(true)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'run.state', status: 'started', userMessage: { messageId: runId, text: 'show notes' } }))
+    const requested = events.find(event => event.type === 'interaction.requested' && event.interaction.interactionId === 'p2')!
+    expect(snapshots.at(-1)).toMatchObject({ sequence: requested.sequence, activeRun: snapshot.activeRun })
+    const run = snapshot.activeRun!
+    expect(run.userMessage).toEqual({ messageId: runId, text: 'show notes' })
+    expect(run.assistantMessages).toEqual([{ messageId: 'a1', text: 'complete' }, { messageId: 'a2', text: 'working' }])
+    expect(run.activeTools).toEqual([{ toolUseId: 't2', toolName: 'Read', input: { file_path: 'notes.md' }, progressPreview: `${'x'.repeat(993)} newest` }])
+    expect(run.pendingInteractions.map(interaction => interaction.interactionId)).toEqual(['q1', 'p2'])
+    expect(run.pendingInteraction).toBe(run.pendingInteractions[0])
+    run.activeTools[0]!.input.file_path = 'corrupted'
+    run.assistantMessages[0]!.text = 'corrupted'
+    expect(session.getState().activeRun?.activeTools[0]?.input.file_path).toBe('notes.md')
+    expect(session.getState().activeRun?.assistantMessages[0]?.text).toBe('complete')
+
+    await session.respond({ interactionId: 'q1', kind: 'question', answers: {} })
+    expect(session.getState().activeRun?.pendingInteraction?.interactionId).toBe('p2')
+    await session.respond({ interactionId: 'p2', kind: 'approval', decision: 'deny' })
+    expect(session.getState().activeRun).toMatchObject({ pendingInteractions: [], status: 'running' })
+    expect(session.getState().activeRun?.pendingInteraction).toBeUndefined()
+    const other = await fixture('normal')
+    expect(other.session.getState().sessionInstanceId).not.toBe(initial.sessionInstanceId)
+  })
+
+  it('redacts credentials from the public user message while preserving the Runtime input', async () => {
+    const { session, events } = await fixture('user-message-redaction')
+    const { runId } = await session.send({ text: 'use abc' })
+    await waitFor(() => events.some(event => event.type === 'interaction.requested'))
+
+    const userMessage = { messageId: runId, text: 'use [REDACTED]' }
+    expect(session.getState().activeRun?.userMessage).toEqual(userMessage)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'run.state', status: 'started', userMessage }))
+  })
+
+  it.each([
+    ['quick-terminal', 'completed', undefined],
+    ['rpc-error', 'failed', 'model_auth_error'],
+    ['stdout-eof', 'interrupted', 'runtime_crashed'],
+  ])('resolves run from the unique terminal event for %s', async (mode, status, code) => {
+    const { session, events } = await fixture(mode)
+    const result = await session.run({ text: 'start' })
+    expect(result.status).toBe(status)
+    expect(result.error?.code).toBe(code)
+    expect(events.filter(event => event.type === 'run.completed')).toEqual([expect.objectContaining({ result })])
+    result.referenceFiles.push('external mutation')
+    expect(session.getState().lastResult?.referenceFiles).toEqual([])
+  })
+
+  it.each([
+    ['pre-admission-rejected', 'session_persistence_failed'],
+    ['pre-admission-missing', 'protocol_mismatch'],
+    ['pre-admission-exit', 'runtime_crashed'],
+  ])('rejects a run without publishing its user message or terminal event for %s', async (mode, code) => {
+    const { session, events } = await fixture(mode)
+    const pending = session.run({ text: 'must be admitted first' })
+    expect(session.getState().activeRun?.userMessage).toBeUndefined()
+    await expect(pending).rejects.toMatchObject({ code })
+    expect(events.filter(event => event.type === 'run.state' || event.type === 'run.completed')).toEqual([])
+  })
+
+  it('rejects a run closed before admission and keeps send and run under one busy guard', async () => {
+    const { session, events } = await fixture('pre-admission-blocked')
+    const pending = expect(session.run({ text: 'blocking admission' })).rejects.toMatchObject({ code: 'session_closed' })
+    await expect(session.send({ text: 'competing send' })).rejects.toMatchObject({ code: 'session_busy' })
+    await expect(session.run({ text: 'competing run' })).rejects.toMatchObject({ code: 'session_busy' })
+    await session.dispose()
+    await pending
+    expect(events.filter(event => event.type === 'run.state' || event.type === 'run.completed')).toEqual([])
+  })
+
+  it('resolves an admitted run disposed from its started callback', async () => {
+    let closed: Promise<void> | undefined
+    const { session, events } = await fixture('normal', event => {
+      if (event.type === 'run.state' && event.status === 'started') closed = session.dispose()
+    })
+    const result = await session.run({ text: 'close during started' })
+    expect(result).toMatchObject({ status: 'interrupted', error: { code: 'session_closed' } })
+    expect(events.filter(event => event.type === 'run.completed')).toEqual([expect.objectContaining({ result })])
+    await closed
+  })
+
+  it.each(['persistent-cancel-before-admission', 'persistent-cancel-on-started'])(
+    'publishes cancellation once when the host calls cancel reentrantly for %s', async (mode) => {
+      let cancelled: Promise<{ confirmed: boolean }> | undefined
+      const { session, events } = await fixture(mode, event => {
+        if (mode === 'persistent-cancel-before-admission' ? event.type === 'diagnostic'
+          : event.type === 'run.state' && event.status === 'started') {
+          cancelled = session.cancel()
+        }
+      })
+      expect(await session.run({ text: 'cancel during admission' })).toMatchObject({ status: 'cancelled' })
+      expect(await cancelled).toEqual({ confirmed: true })
+      expect(events.filter(event => event.type === 'run.state' && event.status === 'cancelling')).toHaveLength(1)
+    },
+  )
+
+  it('keeps a run occupied during interaction expiry, then accepts reentrant work after the terminal event', async () => {
+    let beforeTerminal: Promise<unknown> | undefined
+    let afterTerminal: Promise<{ runId: string }> | undefined
+    const { session } = await fixture('terminal-pending', event => {
+      if (event.type === 'interaction.resolved') beforeTerminal ??= session.send({ text: 'too early' }).catch(error => error)
+      if (event.type === 'run.completed') afterTerminal ??= session.send({ text: 'next turn' })
+    })
+    const completed = await session.run({ text: 'first turn' })
+    expect(await beforeTerminal).toMatchObject({ code: 'session_busy' })
+    expect(await afterTerminal).toEqual({ runId: expect.not.stringMatching(completed.runId) })
   })
 
   it('keeps the session busy until the runtime has drained the previous turn RPC', async () => {

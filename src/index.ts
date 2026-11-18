@@ -4,6 +4,7 @@ export type {
   AgentErrorCode,
   AgentEvent,
   AgentSession,
+  AgentSessionManager,
   ArtifactFileRef,
   DomainKnowledgeStatus,
   EventBase,
@@ -17,6 +18,8 @@ export type {
   QuestionItem,
   QuestionOption,
   ResponseReceipt,
+  ResumeAgentSessionOptions,
+  ResumedAgentSession,
   RunResult,
   RunStatus,
   SessionOptions,
@@ -30,6 +33,7 @@ import {
   deletePersistedSessionState,
   SessionOwner,
 } from './sessionOwner.js'
+import { SessionManager } from './sessionManager.js'
 import {
   hasPersistedSessionState,
   listPersistedSessions,
@@ -37,13 +41,24 @@ import {
 } from './sessionStore.js'
 import type {
   AgentSession,
+  AgentSessionManager,
   PersistedSessionSummary,
   PersistedTurn,
+  ResumeAgentSessionOptions,
+  ResumedAgentSession,
   SessionOptions,
 } from './types.js'
 
 export async function createAgentSession(options: SessionOptions): Promise<AgentSession> {
   return SessionOwner.create(options)
+}
+
+export async function resumeAgentSession(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession> {
+  return SessionOwner.resume(options)
+}
+
+export function createSessionManager(): AgentSessionManager {
+  return new SessionManager()
 }
 
 export async function listSessions(options?: {

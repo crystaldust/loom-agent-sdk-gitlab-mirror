@@ -188,7 +188,7 @@ stateDiagram-v2
 
 - 在渲染层点击提交按钮后，立即将该卡片按钮设为禁用加载态，直到 `respond()` resolve 或 reject。
 - 当渲染层监听到 `interaction.resolved` 时，务必按 `event.interactionId` 从视图中移除对应卡片，防止用户在后台取消或任务结束后点击历史残留卡片。
-- **并发多审批场景的恢复注意**：`session.getState().activeRun.pendingInteraction` 为单数引用，当同一轮并行工具同时触发多条审批请求时，它只返回列表中的**第一条**；因此宿主主进程自身必须通过 `interaction.requested` / `interaction.resolved` 维护完整的 `pendingInteractions` 映射表，不能仅靠一次 `getState()` 恢复全部挂起卡片。
+- **并发交互恢复**：从 `session.getState().activeRun?.pendingInteractions` 恢复全部挂起的审批与提问，数组按请求到达顺序排列。`pendingInteraction` 保留首项兼容字段。快照之后按 `interactionId` 应用实时的 `interaction.requested` 与 `interaction.resolved`。
 
 ---
 

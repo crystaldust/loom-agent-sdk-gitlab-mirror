@@ -328,8 +328,12 @@ export class AppServerClient {
   async dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise
     this.disposed = true
-    this.disposePromise = this.doDispose()
-    return this.disposePromise
+    const pending = this.doDispose().catch((err) => {
+      if (this.disposePromise === pending) this.disposePromise = null
+      throw err
+    })
+    this.disposePromise = pending
+    return pending
   }
 
   private async doDispose(): Promise<void> {

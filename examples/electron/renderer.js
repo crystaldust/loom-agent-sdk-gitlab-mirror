@@ -34,11 +34,12 @@
   let sessionReady = false
   let running = false
   let switchingSession = false
-  let switchOpSeq = 0
   let historyListOpSeq = 0
-  let localMsgSeq = 0
   let statusHintText = ''
   let activeSessionId = null
+  let activeSessionInstanceId = null
+  let lastSequence = 0
+  let bufferedEvents = null
   let activeUserId = null
   let previewState = null
   let liveHistoryState = null
@@ -249,43 +250,69 @@
     }
   }
 
+  function bufferSessionEvents() {
+    bufferedEvents = []
+    return bufferedEvents
+  }
+
+  function replaySessionEvents(events) {
+    if (bufferedEvents !== events) return
+    bufferedEvents = null
+    for (const event of events.sort((a, b) => a.sequence - b.sequence)) applyLiveEvent(event)
+  }
+
+  function restoreLiveSession({ sessionState, history, nextCursor, userId }, events, keepPreview = false) {
+    activeSessionId = sessionState?.sessionId ?? null
+    activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
+    lastSequence = sessionState?.sequence ?? 0
+    activeUserId = userId ?? null
+    const run = sessionState?.activeRun
+    sessionReady = sessionState?.lifecycle === 'ready'
+    running = Boolean(run)
+    liveHistoryState = sessionState && nextCursor
+      ? { sessionId: sessionState.sessionId, userId, nextCursor, loadingOlder: false }
+      : null
+
+    if (!keepPreview || !previewState) {
+      previewState = null
+      messagesEl.replaceChildren()
+      messageNodes.clear()
+      for (const item of history) appendMessage(item.id, item.role, item.text)
+      if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
+      if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
+      for (const message of run?.assistantMessages ?? []) appendMessage(message.messageId, 'assistant', message.text)
+      for (const tool of run?.activeTools ?? []) renderActiveTool(tool.toolUseId, tool.toolName, tool.progressPreview)
+      for (const interaction of run?.pendingInteractions ?? []) appendInteractionCard(interaction)
+      if (sessionState) {
+        setStatus(
+          statusHintText || `当前会话 #${activeSessionId.slice(0, 8)}${activeUserId !== null ? ` (${activeUserId})` : ''}`,
+          running ? 'running' : sessionReady ? 'ready' : sessionState.lifecycle === 'unavailable' ? 'error' : 'idle',
+        )
+      }
+    }
+    replaySessionEvents(events)
+    updateControls()
+  }
+
   async function returnToLiveSession() {
-    previewState = null
-    renderSidebarHistory()
+    if (switchingSession) return
+    switchingSession = true
+    const events = bufferSessionEvents()
     try {
       const boot = await window.agentChat.bootstrap()
-      messagesEl.innerHTML = ''
-      messageNodes.clear()
-      if ((boot.history || []).length === 0) {
-        showEmptyState('当前会话就绪', '可直接输入消息开始与真实模型对话。')
-      } else {
-        for (const item of boot.history) {
-          appendMessage(item.id, item.role, item.text)
-        }
-      }
-      if (liveHistoryState && liveHistoryState.nextCursor) {
-        upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
-      }
-      if (boot.sessionState) {
-        activeSessionId = boot.sessionState.sessionId
-        sessionReady = boot.sessionState.lifecycle === 'ready'
-        running = Boolean(boot.sessionState.activeRun)
-        if (boot.sessionState.activeRun?.pendingInteraction) {
-          appendInteractionCard(boot.sessionState.activeRun.pendingInteraction)
-        }
-        setStatus(
-          `当前会话 #${boot.sessionState.sessionId.slice(0, 8)}${activeUserId !== null ? ` (${activeUserId})` : ''}`,
-          running ? 'running' : sessionReady ? 'ready' : 'idle',
-        )
-      } else {
-        sessionReady = false
-        running = false
+      restoreLiveSession(boot, events)
+      if (!boot.sessionState) {
         setStatus('当前无活跃会话', 'idle')
+      } else if (!messagesEl.hasChildNodes()) {
+        showEmptyState('当前会话就绪', '可直接输入消息开始与真实模型对话。')
       }
-      updateControls()
       renderSidebarHistory()
     } catch (err) {
       setStatus(`返回当前会话失败: ${err.message || err}`, 'error')
+    } finally {
+      switchingSession = false
+      replaySessionEvents(events)
+      updateControls()
     }
   }
 
@@ -301,6 +328,15 @@
     node.textContent = text
     scrollToBottom()
     return node
+  }
+
+  function renderActiveTool(toolUseId, toolName, progressPreview = '') {
+    const node = appendMessage(
+      `tool-${toolUseId}`,
+      'system',
+      `执行工具: ${toolName}${progressPreview ? `\n${progressPreview}` : ''}`,
+    )
+    node.dataset.progressPreview = progressPreview
   }
 
   function appendInteractionCard(interaction) {
@@ -479,13 +515,15 @@
   }
 
   function updateControls() {
-    sendBtn.disabled = !sessionReady || running || Boolean(previewState)
+    sendBtn.disabled = !sessionReady || switchingSession || running || Boolean(previewState)
     cancelBtn.disabled = !running
     if (newSessionBtn) newSessionBtn.disabled = switchingSession || running
     if (connectBtn) connectBtn.disabled = switchingSession || running
   }
 
-  window.agentChat.onEvent((ev) => {
+  function applyLiveEvent(ev) {
+    if (ev.sessionInstanceId !== activeSessionInstanceId || ev.sequence <= lastSequence) return
+    lastSequence = ev.sequence
     switch (ev.type) {
       case 'session.state':
         sessionReady = ev.state === 'ready'
@@ -509,6 +547,9 @@
         running = true
         statusHintText = ''
         if (!previewState) {
+          if (ev.status === 'started' && ev.userMessage) {
+            appendMessage(ev.userMessage.messageId, 'user', ev.userMessage.text)
+          }
           setStatus(`正在回复 (${ev.status}) · run #${ev.runId.slice(0, 8)}`, 'running')
         }
         updateControls()
@@ -525,8 +566,14 @@
         break
       case 'tool.started':
         if (previewState) break
-        appendMessage(`tool-${ev.toolUseId}`, 'system', `执行工具: ${ev.toolName}`)
+        renderActiveTool(ev.toolUseId, ev.toolName)
         break
+      case 'tool.progress': {
+        if (previewState) break
+        const previous = messageNodes.get(`tool-${ev.toolUseId}`)?.dataset.progressPreview ?? ''
+        renderActiveTool(ev.toolUseId, ev.toolName, (previous + ev.outputDelta).slice(-1000))
+        break
+      }
       case 'tool.completed':
         if (previewState) break
         appendMessage(
@@ -568,7 +615,7 @@
           )
           if (ev.result.status !== 'completed') {
             appendMessage(
-              `err-${ev.runId}`,
+              `status-${ev.runId}`,
               'system',
               `执行未完成 (${ev.result.status}): ${ev.result.error?.code ?? ''} ${ev.result.error?.message ?? ''}`,
             )
@@ -584,6 +631,11 @@
         void refreshHistoryBar()
         break
     }
+  }
+
+  window.agentChat.onEvent((ev) => {
+    if (bufferedEvents) bufferedEvents.push(ev)
+    else applyLiveEvent(ev)
   })
 
   if (toggleCfgBtn && settingsDrawer) {
@@ -615,65 +667,67 @@
     }
   }
 
-  async function startNewSession() {
+  async function configureLiveSession(sessionId, userId) {
     if (switchingSession || running) return
-    const opSeq = ++switchOpSeq
-    const scopeUserId = currentUserId()
-    const persistenceMode = ephemeralCheckbox?.checked ? 'disabled' : 'create_or_resume'
+    const resuming = sessionId !== undefined
+    const persistence = resuming ? 'resume_only' : ephemeralCheckbox?.checked ? 'disabled' : 'create_or_resume'
     switchingSession = true
+    const events = bufferSessionEvents()
     updateControls()
     statusHintText = ''
-    setStatus('正在启动新会话...', 'idle')
+    setStatus(resuming ? '正在恢复会话...' : '正在启动新会话...', 'idle')
     try {
-      const state = await window.agentChat.configure({
+      const view = await window.agentChat.configure({
         baseUrl: baseUrlInput.value,
         model: modelInput.value,
         apiKey: apiKeyInput.value,
         workspaceRoot: workspaceInput.value,
         domainKnowledgeDir: dkInput.value || undefined,
-        ...(scopeUserId !== undefined ? { userId: scopeUserId } : {}),
-        persistence: persistenceMode,
+        sessionId,
+        userId,
+        persistence,
       })
-      if (opSeq !== switchOpSeq) return
-      if (state.savedApiKeyMask) {
+      if (view.savedApiKeyMask) {
         apiKeyInput.value = ''
-        apiKeyInput.placeholder = `已保存 (${state.savedApiKeyMask})，留空即沿用`
+        apiKeyInput.placeholder = '已保存 (' + view.savedApiKeyMask + ')，留空即沿用'
       }
-      previewState = null
-      liveHistoryState = null
-      activeSessionId = state.sessionId
-      activeUserId = scopeUserId ?? null
-      sessionReady = state.lifecycle === 'ready'
-      running = Boolean(state.activeRun)
+      const state = view.sessionState
+      const shortId = state.sessionId.slice(0, 8)
+      const account = userId ?? '默认空间'
+      statusHintText = resuming
+        ? '已恢复会话 #' + shortId + ' (' + account + ') · 上下文 ' + state.persistence.restoredMessageCount + ' 条'
+        : '当前会话 #' + shortId + ' (' + account + ')' + (persistence === 'disabled' ? ' · 临时' : '')
+      restoreLiveSession(view, events)
       setDrawerOpen(false)
-      showEmptyState(
-        `新会话就绪 (#${state.sessionId.slice(0, 8)})`,
-        persistenceMode === 'disabled'
-          ? '本次为临时会话（不会写入左侧历史列表），可直接在下方输入消息。'
-          : `账户空间：${scopeUserId !== undefined ? scopeUserId : '默认空间'} · 对话将自动持久化到历史列表。`,
-      )
-      statusHintText = `当前会话 #${state.sessionId.slice(0, 8)}${scopeUserId !== undefined ? ` (${scopeUserId})` : ''}${persistenceMode === 'disabled' ? ' · 临时' : ''}`
-      setStatus(statusHintText, 'ready')
-      updateControls()
+      if (!messagesEl.hasChildNodes()) {
+        showEmptyState(
+          resuming ? '已恢复会话 #' + shortId : '新会话就绪 (#' + shortId + ')',
+          resuming ? '暂无历史消息，可直接在下方继续对话。'
+            : persistence === 'disabled' ? '本次为临时会话，可直接在下方输入消息。'
+              : '账户空间：' + account + ' · 对话将自动持久化到历史列表。',
+        )
+      }
       void refreshHistoryBar()
       promptInput.focus()
     } catch (err) {
-      if (opSeq === switchOpSeq) {
-        sessionReady = false
-        running = false
-        activeSessionId = null
-        activeUserId = null
-        liveHistoryState = null
-        setDrawerOpen(true)
-        setStatus(`启动失败: ${err.message || err}`, 'error')
-        updateControls()
+      try {
+        const view = await window.agentChat.bootstrap()
+        restoreLiveSession(view, events, true)
+      } catch {
+        replaySessionEvents(events)
       }
+      setDrawerOpen(true)
+      setStatus((resuming ? '恢复历史失败: ' : '启动失败: ') + (err.message || err), 'error')
+      renderSidebarHistory()
     } finally {
-      if (opSeq === switchOpSeq) {
-        switchingSession = false
-        updateControls()
-      }
+      switchingSession = false
+      replaySessionEvents(events)
+      updateControls()
     }
+  }
+
+  function startNewSession() {
+    return configureLiveSession(undefined, currentUserId())
   }
 
   connectBtn.onclick = () => { void startNewSession() }
@@ -839,17 +893,19 @@
   }
 
   async function previewHistoricalSession(sessionId, scopeUserId = currentUserId()) {
-    if (running) {
+    if (running || switchingSession) {
       setStatus('当前会话正在运行中，请等待回复完成后再预览其他历史', 'running')
       return
     }
     if (!window.agentChat.getSessionMessages) return
+    const instanceId = activeSessionInstanceId
     try {
       const page = await window.agentChat.getSessionMessages({
         sessionId,
         ...(scopeUserId !== undefined ? { userId: scopeUserId } : {}),
         limitTurns: PREVIEW_TURN_PAGE_SIZE,
       })
+      if (switchingSession || running || instanceId !== activeSessionInstanceId) return
       messagesEl.innerHTML = ''
       messageNodes.clear()
       previewState = {
@@ -875,96 +931,8 @@
     }
   }
 
-  async function resumeHistoricalSession(sessionId, scopeUserId = currentUserId()) {
-    if (switchingSession || running) return
-    const opSeq = ++switchOpSeq
-    switchingSession = true
-    updateControls()
-    statusHintText = ''
-    setStatus(`正在恢复会话 #${sessionId.slice(0, 8)}...`, 'idle')
-    let prefetchedPage = { turns: [], nextCursor: null }
-    try {
-      prefetchedPage = await window.agentChat.getSessionMessages({
-        sessionId,
-        ...(scopeUserId !== undefined ? { userId: scopeUserId } : {}),
-        limitTurns: 50,
-      })
-      const state = await window.agentChat.configure({
-        baseUrl: baseUrlInput.value,
-        model: modelInput.value,
-        apiKey: apiKeyInput.value,
-        workspaceRoot: workspaceInput.value,
-        domainKnowledgeDir: dkInput.value || undefined,
-        sessionId,
-        ...(scopeUserId !== undefined ? { userId: scopeUserId } : {}),
-        persistence: 'resume_only',
-      })
-      if (opSeq !== switchOpSeq) return
-      if (state.savedApiKeyMask) {
-        apiKeyInput.value = ''
-        apiKeyInput.placeholder = `已保存 (${state.savedApiKeyMask})，留空即沿用`
-      }
-      previewState = null
-      liveHistoryState = null
-      messagesEl.innerHTML = ''
-      messageNodes.clear()
-      if (prefetchedPage.nextCursor) {
-        liveHistoryState = {
-          sessionId,
-          userId: scopeUserId,
-          nextCursor: prefetchedPage.nextCursor,
-          restoredCount: state.persistence.restoredMessageCount,
-          loadingOlder: false,
-        }
-        upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
-      }
-      if (prefetchedPage.turns.length === 0) {
-        showEmptyState(`已恢复会话 #${sessionId.slice(0, 8)}`, '暂无历史消息，可直接在下方继续对话。')
-      } else {
-        renderPersistedTurns(prefetchedPage.turns)
-      }
-      activeSessionId = state.sessionId
-      activeUserId = scopeUserId ?? null
-      sessionReady = state.lifecycle === 'ready'
-      running = Boolean(state.activeRun)
-      setDrawerOpen(false)
-      statusHintText = `已恢复会话 #${state.sessionId.slice(0, 8)}${scopeUserId !== undefined ? ` (${scopeUserId})` : ''} · 上下文 ${state.persistence.restoredMessageCount} 条`
-      setStatus(statusHintText, 'ready')
-      updateControls()
-      void refreshHistoryBar()
-      promptInput.focus()
-    } catch (err) {
-      if (opSeq === switchOpSeq) {
-        sessionReady = false
-        running = false
-        activeSessionId = null
-        activeUserId = null
-        liveHistoryState = null
-        setDrawerOpen(true)
-        if (prefetchedPage.turns.length > 0) {
-          messagesEl.innerHTML = ''
-          messageNodes.clear()
-          previewState = {
-            sessionId,
-            userId: scopeUserId,
-            nextCursor: prefetchedPage.nextCursor,
-            loadingOlder: false,
-          }
-          upsertHistoryBanner({ ...previewState, mode: 'preview' })
-          renderPersistedTurns(prefetchedPage.turns)
-          setStatus(`续聊启动失败（${err.message || err}），已先为你预览历史消息`, 'error')
-        } else {
-          setStatus(`恢复历史失败: ${err.message || err}`, 'error')
-        }
-        updateControls()
-        renderSidebarHistory()
-      }
-    } finally {
-      if (opSeq === switchOpSeq) {
-        switchingSession = false
-        updateControls()
-      }
-    }
+  function resumeHistoricalSession(sessionId, scopeUserId = currentUserId()) {
+    return configureLiveSession(sessionId, scopeUserId)
   }
 
   if (historyBtn) {
@@ -985,24 +953,16 @@
 
   async function doSend() {
     const text = promptInput.value.trim()
-    if (!text || !sessionReady || running || previewState) return
+    if (!text || !sessionReady || switchingSession || running || previewState) return
+    const instanceId = activeSessionInstanceId
     promptInput.value = ''
     running = true
     updateControls()
-    const tempId = `pending-user-${++localMsgSeq}`
-    const userNode = appendMessage(tempId, 'user', text)
     try {
-      const { runId } = await window.agentChat.send(text)
-      if (messageNodes.get(tempId) === userNode) {
-        messageNodes.delete(tempId)
-        messageNodes.set(runId, userNode)
-      }
+      await window.agentChat.send(text)
     } catch (err) {
+      if (instanceId !== activeSessionInstanceId) return
       running = false
-      if (messageNodes.get(tempId) === userNode) {
-        messageNodes.delete(tempId)
-        userNode.remove()
-      }
       if (!promptInput.value) promptInput.value = text
       appendMessage(`send-err-${Date.now()}`, 'system', `发送失败: ${err.message || err}`)
       updateControls()
@@ -1027,6 +987,9 @@
     }
   })
 
+  switchingSession = true
+  const bootEvents = bufferSessionEvents()
+  updateControls()
   window.agentChat.bootstrap().then((boot) => {
     baseUrlInput.value = boot.defaults.baseUrl
     modelInput.value = boot.defaults.model
@@ -1055,29 +1018,13 @@
       setStatus('请先填写 API Key 后点击「启动会话」，或直接点击左侧历史进行预览', 'idle')
     }
 
-    if ((boot.history || []).length > 0) {
-      messagesEl.innerHTML = ''
-      messageNodes.clear()
-      for (const item of boot.history) {
-        appendMessage(item.id, item.role, item.text)
-      }
-    }
-
-    if (boot.sessionState) {
-      activeSessionId = boot.sessionState.sessionId
-      sessionReady = boot.sessionState.lifecycle === 'ready'
-      running = Boolean(boot.sessionState.activeRun)
-      if (boot.sessionState.activeRun?.pendingInteraction) {
-        appendInteractionCard(boot.sessionState.activeRun.pendingInteraction)
-      }
-      setStatus(
-        `当前会话 #${boot.sessionState.sessionId.slice(0, 8)}`,
-        running ? 'running' : sessionReady ? 'ready' : 'idle',
-      )
-      updateControls()
-    }
+    if (boot.sessionState) restoreLiveSession(boot, bootEvents)
     void refreshHistoryBar()
   }).catch((err) => {
     setStatus(`初始化失败: ${err.message || err}`, 'error')
+  }).finally(() => {
+    switchingSession = false
+    replaySessionEvents(bootEvents)
+    updateControls()
   })
 })()

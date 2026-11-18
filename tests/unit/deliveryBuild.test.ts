@@ -41,7 +41,7 @@ describe('self-contained delivery package', () => {
       const env = { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' }
       for (const format of ['cjs', 'esm']) {
         const load = format === 'cjs' ? "require('@loom/agent-sdk')" : "await import('@loom/agent-sdk')"
-        const code = `const sdk = ${load}; for (const fn of ['createAgentSession','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','AgentSdkError']) { if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn); }`
+        const code = `const sdk = ${load}; for (const fn of ['createAgentSession','resumeAgentSession','createSessionManager','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','AgentSdkError']) { if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn); }`
         execFileSync(process.execPath, [...(format === 'esm' ? ['--input-type=module'] : []), '-e', code], {
           cwd: dir, env, stdio: 'pipe', timeout: 10000,
         })
@@ -51,6 +51,8 @@ describe('self-contained delivery package', () => {
         expect(dts).not.toMatch(/\bconfigDir\b|\bruntimePath\b|\bripgrepPath\b|\bInternalSdkDeps\b/)
         expect(dts).toContain('listSessions')
         expect(dts).toContain('getSessionMessages')
+        expect(dts).toContain('resumeAgentSession')
+        expect(dts).toContain('createSessionManager')
       }
       const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
       expect(Object.keys(manifest.dependencies ?? {})).toEqual([])

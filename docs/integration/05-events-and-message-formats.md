@@ -1,6 +1,6 @@
 # 05. 事件流、消息格式与流式协议
 
-本章定义 `SessionOptions.onEvent` 的事件投递契约、14 种 `AgentEvent` 速查矩阵、典型 Run 时序、含历史消息水合的完整前端归并参考，以及全量事件 Schema 与 JSON 示例参考。
+本章说明 `SessionOptions.onEvent` 的投递契约、14 种事件、轮次时序，以及历史、快照和实时增量的衔接。
 
 ## 1. 事件投递契约与基础结构
 
@@ -9,24 +9,27 @@
 ```ts
 export interface EventBase {
   sessionId: string
+  sessionInstanceId: string
+  sequence: number
   runId?: string
   timestamp: number // Unix 毫秒时间戳 (Date.now())
 }
 ```
 
-事件投递满足以下 4 条不变式：
+事件按以下规则投递。
 
 1. **先更新权威状态，再触发回调**：`SessionOwner` 先更新内存状态（确保回调内调用 `session.getState()` 即看到新值），再通过 `structuredClone(event)` 投递隔离拷贝。
 2. **回调异常隔离**：`onEvent` 同步异常会被捕获并记录到 `console.error`，不会打断模型执行或重跑；若宿主发起异步写盘或 IPC 发送，需自行处理 Promise 异常避免阻塞。
-3. **唯一终态保证**：每条被 `send()` 接纳的 Run 有且仅有一次 `run.completed`。
-4. **消息 ID 稳定对齐**：流式文本 `message.delta` 与最终全文 `message.completed` 共享同一个 `messageId`，该 ID 与持久化读出的 `PersistedMessage.messageId` 完全一致。
+3. **唯一终态**：每条已接纳的轮次触发一次 `run.completed`。`run()` 返回该事件对应的结果。
+4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致。
+5. **实例内排序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增，`getState().sequence` 是该快照的事件衔接位置。
 
 ## 2. 14 种 `AgentEvent` 速查矩阵
 
 | 分组 | 事件 type | 触发时机 | 前端核心动作 |
 |---|---|---|---|
 | 生命周期 | session.state | 就绪（下一 tick）、崩溃或 dispose 完成 | 更新 ready/unavailable/closed 状态；unavailable 需弹窗提示重建 |
-| 生命周期 | run.state | 任务接纳（started）、挂起或进入取消 | 更新运行态指示；其中 started 映射为 running |
+| 生命周期 | run.state | 任务接纳（started）、挂起或进入取消 | 更新运行态，started 携带已接纳用户消息 |
 | 生命周期 | run.completed | 每条 Run 唯一终态（成功/失败/取消/中断） | 清理运行态与活跃工具；仅 status 为 completed 时交付 data/files |
 | 正文消息 | message.delta | 助手文本流式合并增量推送 | 按 messageId 追加或创建气泡；绝不能替代 message.completed |
 | 正文消息 | message.completed | 单条助手文本块结束时的权威全文 | 按 messageId 覆盖最终正文（兜底合帧尾片，防止字尾缺失） |
@@ -60,191 +63,16 @@ export interface EventBase {
 
 > 取消时的事件顺序提醒：若用户在 `waiting_approval` / `waiting_input` 阶段调用 `session.cancel()`，SDK 会先同步撤销挂起交互并发出 `interaction.resolved(reason='run_cancelled')`，然后在下一微任务发出 `run.state(status='cancelling')`，最后发出 `run.completed`。
 
-## 4. 前端与主进程状态归并器参考（含历史水合）
+## 4. 快照与实时事件衔接
 
-以下实现补齐了用户消息与持久化 `runId` 的绑定、非完成轮次展示、`toolUseId` 工具卡片与 `usage` 消费，且与 `SessionState.activeRun.status`（`'running'`）保持严格一致：
+主进程的展示缓存记录已接纳的用户消息和已完成的助手文本。主进程响应刷新或会话切换时，在同一个同步步骤采集展示缓存和 `session.getState()`，通过 IPC 一并返回。
 
-```ts
-import type {
-  AgentEvent,
-  DomainKnowledgeStatus,
-  PendingInteraction,
-  PersistedTurn,
-  RunResult,
-} from '@loom/agent-sdk'
+1. 渲染层先监听并缓冲 IPC 事件，再请求刷新或切换会话。
+2. 按 `messageId` 合并历史、`activeRun.userMessage` 和 `activeRun.assistantMessages`。按 `toolUseId` 恢复运行中的工具，按 `interactionId` 恢复全部 `pendingInteractions`。
+3. 以 IPC 响应的 `sessionInstanceId` 绑定当前视图。只应用该实例中 `sequence` 大于快照序号的已缓冲事件，成功处理后按同一规则接续实时事件。
+4. 用 `run.state` 在 `started` 时携带的 `userMessage` 展示已接纳的用户消息。助手增量按 ID 追加，`message.completed.text` 覆盖全文。完成后按 `run.completed` 更新状态和成果。
 
-export interface UiChatMessage {
-  id: string
-  role: 'user' | 'assistant' | 'system'
-  text: string
-  runId?: string
-}
-
-export interface UiToolCard {
-  toolUseId: string
-  toolName: string
-  input: Record<string, unknown>
-  progressText: string
-  status: 'running' | 'completed' | 'error'
-  outputPreview?: string
-}
-
-export interface UiSessionStore {
-  lifecycle: 'ready' | 'closed' | 'unavailable'
-  runStatus: 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling' | null
-  compacting: boolean
-  messages: UiChatMessage[]
-  toolsByUseId: Record<string, UiToolCard>
-  pendingInteractions: Record<string, PendingInteraction>
-  domainKnowledge?: DomainKnowledgeStatus
-  usage?: {
-    inputTokens: number
-    outputTokens: number
-    estimatedContextTokens: number
-    maxContextTokens: number
-  }
-  diagnostics: Array<{ level: 'info' | 'warn' | 'error'; code?: string; message: string }>
-  lastResult?: RunResult
-}
-
-/** 从 getSessionMessages() 加载历史轮次（可按 messageId 去重避免重复渲染） */
-export function hydratePersistedTurns(store: UiSessionStore, turns: PersistedTurn[]): void {
-  const seen = new Set(store.messages.map((m) => m.id))
-  for (const turn of turns) {
-    for (const msg of turn.messages) {
-      if (seen.has(msg.messageId)) continue
-      seen.add(msg.messageId)
-      store.messages.push({
-        id: msg.messageId,
-        role: msg.role,
-        text: msg.text,
-        runId: turn.runId,
-      })
-    }
-    if (turn.status !== 'completed') {
-      const sysId = `status-${turn.runId}`
-      if (!seen.has(sysId)) {
-        seen.add(sysId)
-        store.messages.push({
-          id: sysId,
-          role: 'system',
-          text: `历史轮次状态: ${turn.status}`,
-          runId: turn.runId,
-        })
-      }
-    }
-  }
-}
-
-/** 宿主发送消息前先插入占位，待 send() 返回 runId 后写回真实 id 以匹配持久化 messageId */
-export function registerSentUserMessage(store: UiSessionStore, tempId: string, text: string): UiChatMessage {
-  const item: UiChatMessage = { id: tempId, role: 'user', text }
-  store.messages.push(item)
-  return item
-}
-
-export function bindSentUserRunId(item: UiChatMessage, runId: string): void {
-  item.id = runId
-  item.runId = runId
-}
-
-export function applyAgentEvent(store: UiSessionStore, ev: AgentEvent): void {
-  switch (ev.type) {
-    case 'session.state':
-      store.lifecycle = ev.state
-      if (ev.state !== 'ready') {
-        store.runStatus = null
-        store.compacting = false
-      }
-      break
-
-    case 'run.state':
-      store.runStatus = ev.status === 'started' ? 'running' : ev.status
-      break
-
-    case 'message.delta': {
-      const existing = store.messages.find((m) => m.id === ev.messageId)
-      if (existing) existing.text += ev.delta
-      else store.messages.push({ id: ev.messageId, role: 'assistant', text: ev.delta, runId: ev.runId })
-      break
-    }
-
-    case 'message.completed': {
-      const existing = store.messages.find((m) => m.id === ev.messageId)
-      if (existing) existing.text = ev.text
-      else store.messages.push({ id: ev.messageId, role: 'assistant', text: ev.text, runId: ev.runId })
-      break
-    }
-
-    case 'tool.started':
-      store.toolsByUseId[ev.toolUseId] = {
-        toolUseId: ev.toolUseId,
-        toolName: ev.toolName,
-        input: ev.input,
-        progressText: '',
-        status: 'running',
-      }
-      break
-
-    case 'tool.progress': {
-      const card = store.toolsByUseId[ev.toolUseId]
-      if (card) card.progressText += ev.outputDelta
-      break
-    }
-
-    case 'tool.completed': {
-      const card = store.toolsByUseId[ev.toolUseId]
-      if (card) {
-        card.status = ev.isError ? 'error' : 'completed'
-        card.outputPreview = ev.outputPreview
-      }
-      break
-    }
-
-    case 'interaction.requested':
-      store.pendingInteractions[ev.interaction.interactionId] = ev.interaction
-      break
-
-    case 'interaction.resolved':
-      delete store.pendingInteractions[ev.interactionId]
-      if (
-        store.runStatus &&
-        store.runStatus !== 'cancelling' &&
-        Object.keys(store.pendingInteractions).length === 0
-      ) {
-        store.runStatus = 'running'
-      }
-      break
-
-    case 'context.domain_knowledge':
-      store.domainKnowledge = ev.knowledge
-      break
-
-    case 'context.compaction':
-      store.compacting = ev.compacting
-      break
-
-    case 'usage.updated':
-      store.usage = {
-        inputTokens: ev.inputTokens,
-        outputTokens: ev.outputTokens,
-        estimatedContextTokens: ev.estimatedContextTokens,
-        maxContextTokens: ev.maxContextTokens,
-      }
-      break
-
-    case 'diagnostic':
-      store.diagnostics.push({ level: ev.level, code: ev.code, message: ev.message })
-      break
-
-    case 'run.completed':
-      store.runStatus = null
-      store.compacting = false
-      store.lastResult = ev.result
-      break
-  }
-}
-```
+同一个 `sessionId` 可在续聊、重建或不同账户下使用，实例标识用于隔离各次打开的事件。序号用于快照衔接，历史游标仍由历史接口提供。Electron 示例的实际接线见 [10. Electron IPC 接线与目标环境验收](10-electron-ipc-and-deployment.md)。
 
 ## 5. 全量 `AgentEvent` 类型与 JSON 载荷参考
 
@@ -262,6 +90,8 @@ type SessionStateEvent = EventBase & {
 {
   "type": "session.state",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 1,
   "timestamp": 1795000000120,
   "state": "ready"
 }
@@ -271,6 +101,8 @@ type SessionStateEvent = EventBase & {
 {
   "type": "session.state",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 2,
   "timestamp": 1795000045210,
   "state": "unavailable",
   "error": {
@@ -286,15 +118,22 @@ type RunStateEvent = EventBase & {
   type: 'run.state'
   runId: string
   status: 'started' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+  userMessage?: { messageId: string; text: string } // Only carried by started
 }
 ```
 ```json
 {
   "type": "run.state",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 3,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001000,
-  "status": "started"
+  "status": "started",
+  "userMessage": {
+    "messageId": "d3b07384-d113-4ec6-aaab-112233445566",
+    "text": "说明当前工作区目录结构。"
+  }
 }
 ```
 
@@ -310,6 +149,8 @@ type RunCompletedEvent = EventBase & {
 {
   "type": "run.completed",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 4,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000012450,
   "result": {
@@ -348,6 +189,8 @@ type MessageDeltaEvent = EventBase & {
 {
   "type": "message.delta",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 5,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000002310,
   "messageId": "d3b07384-d113-4ec6-aaab-112233445566:a:1",
@@ -368,6 +211,8 @@ type MessageCompletedEvent = EventBase & {
 {
   "type": "message.completed",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 6,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000003890,
   "messageId": "d3b07384-d113-4ec6-aaab-112233445566:a:1",
@@ -391,6 +236,8 @@ type ToolStartedEvent = EventBase & {
 {
   "type": "tool.started",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 7,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000004100,
   "toolUseId": "toolu_01XYZ",
@@ -415,6 +262,8 @@ type ToolProgressEvent = EventBase & {
 {
   "type": "tool.progress",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 8,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000006200,
   "toolUseId": "toolu_02BASH",
@@ -440,6 +289,8 @@ type ToolCompletedEvent = EventBase & {
 {
   "type": "tool.completed",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 9,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000004220,
   "toolUseId": "toolu_01XYZ",
@@ -475,6 +326,8 @@ type InteractionResolvedEvent = EventBase & {
 {
   "type": "interaction.resolved",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 10,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000005900,
   "interactionId": "req-bash-1",
@@ -498,6 +351,8 @@ type DomainKnowledgeEvent = EventBase & {
 {
   "type": "context.domain_knowledge",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 11,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001050,
   "knowledge": {
@@ -522,6 +377,8 @@ type CompactionEvent = EventBase & {
 {
   "type": "context.compaction",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 12,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007200,
   "compacting": true
@@ -543,6 +400,8 @@ type UsageUpdatedEvent = EventBase & {
 {
   "type": "usage.updated",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 13,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007900,
   "inputTokens": 4280,
@@ -566,6 +425,8 @@ type DiagnosticEvent = EventBase & {
 {
   "type": "diagnostic",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 14,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000008400,
   "level": "warn",

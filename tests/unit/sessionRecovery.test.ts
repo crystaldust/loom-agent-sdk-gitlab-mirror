@@ -794,7 +794,7 @@ rl.on('line', (line) => {
     )
     await Promise.all([disabled1.dispose(), disabled2.dispose()])
 
-    // Protocol error releases lease before emitting session.state: 'unavailable' even when client.dispose throws
+    // A protocol error still reports unavailable, while failed Runtime cleanup retains the lease.
     let sawUnavailableResolve!: () => void
     const sawUnavailable = new Promise<void>((resolve) => {
       sawUnavailableResolve = resolve
@@ -824,14 +824,17 @@ rl.on('line', (line) => {
 `,
     )
     chmodSync(protoErrScript, 0o755)
-    const protoSid = 'proto-lease-release'
+    const protoOptions = {
+      workspaceRoot: ws,
+      model: BASE_MODEL,
+      sessionId: 'proto-lease-release',
+      userId: 'alice@corp.com',
+      persistence: 'create_or_resume' as const,
+      onEvent: () => {},
+    }
     const sProto = await SessionOwner.create(
       {
-        workspaceRoot: ws,
-        model: BASE_MODEL,
-        sessionId: protoSid,
-        userId: 'alice@corp.com',
-        persistence: 'create_or_resume',
+        ...protoOptions,
         onEvent: (ev) => {
           if (ev.type === 'session.state' && ev.state === 'unavailable') {
             sawUnavailableResolve()
@@ -840,18 +843,26 @@ rl.on('line', (line) => {
       },
       { homeDir, runtimePath: protoErrScript },
     )
-    ;(sProto as unknown as { client: { dispose: () => Promise<void> } }).client.dispose = async () => {
+    const client = (sProto as unknown as { client: { dispose: () => Promise<void> } }).client
+    const disposeClient = client.dispose
+    client.dispose = async () => {
       throw new Error('Simulated dispose failure')
     }
-    const pSend = sProto.send({ text: 'trigger protocol mismatch' }).catch((e) => e)
-    await sawUnavailable
-    await pSend
-    const reacquired = await SessionOwner.create(
-      { workspaceRoot: ws, model: BASE_MODEL, sessionId: protoSid, userId: 'alice@corp.com', persistence: 'create_or_resume', onEvent: () => {} },
-      { homeDir, runtimePath: recordingScript },
-    )
-    await reacquired.dispose()
-
-    await Promise.all([sDefault.dispose(), sAlice.dispose(), sBob.dispose()])
+    const reopen = () => SessionOwner.create(protoOptions, { homeDir, runtimePath: recordingScript })
+    try {
+      try {
+        const send = sProto.send({ text: 'trigger protocol mismatch' })
+        const rejection = expect(send).rejects.toMatchObject({ code: 'protocol_mismatch' })
+        await sawUnavailable
+        await rejection
+        await expect(reopen()).rejects.toMatchObject({ code: 'session_busy' })
+      } finally {
+        client.dispose = disposeClient
+      }
+      const reacquired = await reopen()
+      await reacquired.dispose()
+    } finally {
+      await Promise.all([sProto.dispose(), sDefault.dispose(), sAlice.dispose(), sBob.dispose()])
+    }
   })
 })
