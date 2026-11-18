@@ -1,0 +1,217 @@
+[
+  {
+    "type": "system_init",
+    "sessionId": "sess-golden-001",
+    "model": "loom-model-1",
+    "tools": [
+      "Bash",
+      "Read",
+      "Write"
+    ],
+    "slashCommands": [
+      {
+        "name": "compact",
+        "description": "Compact context",
+        "source": "builtin"
+      },
+      {
+        "name": "my-skill",
+        "description": "A user skill",
+        "source": "user-skill",
+        "argumentHint": "<task>",
+        "scope": "project"
+      }
+    ]
+  },
+  {
+    "type": "assistant_text",
+    "text": "Hello from the assistant.",
+    "messageId": "msg-a001"
+  },
+  {
+    "type": "assistant_thinking",
+    "text": "Let me think about this.",
+    "messageId": "msg-a002",
+    "blockIndex": 0
+  },
+  {
+    "type": "assistant_text",
+    "text": "Here is my answer.",
+    "messageId": "msg-a002"
+  },
+  {
+    "type": "tool_use",
+    "toolUseId": "tu-bash-001",
+    "name": "Bash",
+    "input": {
+      "command": "ls -la"
+    }
+  },
+  {
+    "type": "tool_result",
+    "toolUseId": "tu-bash-001",
+    "result": "file1.txt\nfile2.txt",
+    "isError": false
+  },
+  {
+    "type": "tool_progress",
+    "toolUseId": "tu-bash-001",
+    "chunk": "Running command...",
+    "toolName": "Bash",
+    "elapsedTimeSeconds": 1.5,
+    "totalBytes": 42,
+    "totalLines": 2
+  },
+  {
+    "type": "tool_progress",
+    "toolUseId": "tu-mcp-001",
+    "chunk": "mcp output chunk",
+    "toolName": "mcp__my-server__my-tool",
+    "totalBytes": 16
+  },
+  {
+    "type": "partial_assistant_text",
+    "messageId": "msg-stream-001",
+    "blockIndex": 0,
+    "delta": "Stream",
+    "accumulated": "Stream"
+  },
+  {
+    "type": "assistant_text",
+    "text": "Streamed text.",
+    "messageId": "msg-stream-001"
+  },
+  {
+    "type": "partial_assistant_thinking",
+    "messageId": "msg-stream-002",
+    "blockIndex": 0,
+    "delta": "Deep thought.",
+    "accumulated": "Deep thought."
+  },
+  {
+    "type": "assistant_thinking",
+    "text": "Deep thought.",
+    "messageId": "msg-stream-002",
+    "blockIndex": 0
+  },
+  {
+    "type": "result",
+    "subtype": "success",
+    "durationMs": 1234,
+    "isError": false,
+    "numTurns": 3
+  },
+  {
+    "type": "result",
+    "subtype": "error_during_execution",
+    "durationMs": 500,
+    "isError": true
+  },
+  {
+    "type": "error",
+    "code": "protocol",
+    "message": "Something went wrong",
+    "fatal": false
+  },
+  {
+    "type": "api_retry",
+    "attempt": 2,
+    "maxRetries": 5,
+    "retryDelayMs": 2000,
+    "errorStatus": 503,
+    "errorCategory": "server_overloaded"
+  },
+  {
+    "type": "api_retry",
+    "attempt": 1,
+    "errorStatus": null,
+    "errorCategory": "network_error"
+  },
+  {
+    "type": "error_notice",
+    "code": "auth_expired",
+    "severity": "error",
+    "message": "Your session has expired.",
+    "suggestedAction": "Re-login and try again.",
+    "messageId": "msg-a001"
+  },
+  {
+    "type": "session_status",
+    "status": "compacting"
+  },
+  {
+    "type": "session_status",
+    "status": null
+  },
+  {
+    "type": "session_status",
+    "status": null,
+    "permissionMode": "acceptEdits"
+  },
+  {
+    "type": "token_usage",
+    "data": {
+      "sessionId": "sess-golden-001",
+      "current": 12000,
+      "threshold": 80000,
+      "warning": "approaching",
+      "costUsd": 0.05,
+      "model": "loom-model-1"
+    }
+  },
+  {
+    "type": "task_notification",
+    "taskId": "bg-task-007",
+    "toolUseId": "tu-bg-001",
+    "status": "completed",
+    "outputFile": "/tmp/result.txt",
+    "summary": "Background task finished successfully."
+  },
+  {
+    "type": "kernel_trace",
+    "traceId": "tr-abc123",
+    "method": "POST",
+    "urlHost": "api.example.com",
+    "urlPath": "/v1/messages",
+    "statusCode": 200,
+    "latencyMs": 345,
+    "attempt": 1,
+    "startedAtMs": 1700000000000
+  },
+  {
+    "type": "kernel_trace",
+    "traceId": "tr-def456",
+    "method": "GET",
+    "urlHost": "lbs.example.com",
+    "urlPath": "/api/status",
+    "latencyMs": 5001,
+    "attempt": 3,
+    "errorKind": "timeout",
+    "errorDetail": "Connection timed out after 5s",
+    "startedAtMs": 1700000001000
+  },
+  {
+    "type": "result",
+    "subtype": "success",
+    "durationMs": 0,
+    "isError": false
+  },
+  {
+    "type": "subagent_update",
+    "rootToolUseId": "root-tool-001",
+    "entries": [
+      {
+        "kind": "text",
+        "text": "Subagent is working on the task.",
+        "timestamp": 0
+      },
+      {
+        "kind": "tool_result",
+        "toolUseId": "sub-tu-001",
+        "content": "Task done",
+        "isError": false,
+        "timestamp": 0
+      }
+    ]
+  }
+]

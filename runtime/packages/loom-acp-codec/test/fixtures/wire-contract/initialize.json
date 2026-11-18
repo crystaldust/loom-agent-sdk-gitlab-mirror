@@ -1,0 +1,9 @@
+{
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 2,
+    "info": { "name": "<client>", "version": "<version>" },
+    "capabilities": {},
+    "_meta": { "serviceMode": "Agent" }
+  }
+}

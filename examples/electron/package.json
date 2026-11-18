@@ -1,0 +1,21 @@
+{
+  "name": "loom-agent-sdk-electron-chat-example",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal Electron desktop chat app integrating @loom/agent-sdk",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('index.html','dist/index.html');fs.copyFileSync('renderer.js','dist/renderer.js')\"",
+    "start": "npm run build && electron dist/main.js",
+    "start:mock": "npm run start -- --mock",
+    "start:smoke": "npm run start -- --smoke"
+  },
+  "dependencies": {
+    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.1.0.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "electron": "^35.0.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,41 @@
+[
+  { "events": [], "effects": [] },
+  { "events": [], "effects": [] },
+  {
+    "events": [
+      {
+        "type": "partial_assistant_text",
+        "messageId": "acp-assistant-noid",
+        "blockIndex": 0,
+        "delta": "[image:image/png]",
+        "accumulated": "[image:image/png]"
+      }
+    ],
+    "effects": []
+  },
+  {
+    "events": [
+      {
+        "type": "tool_use",
+        "toolUseId": "acp-plan-default",
+        "name": "acp_plan",
+        "input": { "raw": { "type": "_custom/graph", "nodes": [] } }
+      },
+      {
+        "type": "tool_result",
+        "toolUseId": "acp-plan-default",
+        "result": "{\"type\":\"_custom/graph\",\"nodes\":[]}",
+        "isError": false
+      }
+    ],
+    "effects": []
+  },
+  { "events": [], "effects": [] },
+  {
+    "events": [
+      { "type": "assistant_text", "text": "[image:image/png]", "messageId": "acp-assistant-noid" },
+      { "type": "result", "subtype": "success", "isError": false, "durationMs": 100 }
+    ],
+    "effects": []
+  }
+]

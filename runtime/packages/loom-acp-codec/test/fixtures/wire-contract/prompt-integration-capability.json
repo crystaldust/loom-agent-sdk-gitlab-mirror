@@ -1,0 +1,20 @@
+{
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "session-1",
+    "prompt": [
+      {
+        "type": "text",
+        "text": "请使用已注册的 gitlab-subagent 子智能体处理以下任务；不要改用其他集成能力。\n\n任务：给 MR !123 添加评论\n\n目标：{\"project\":\"loom/loom-agent-client\",\"mergeRequestIid\":123}"
+      }
+    ],
+    "_meta": {
+      "aicoda.tech": {
+        "integrationCapability": {
+          "name": "gitlab-subagent",
+          "requestId": "integration-1"
+        }
+      }
+    }
+  }
+}

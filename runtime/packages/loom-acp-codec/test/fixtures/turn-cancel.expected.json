@@ -1,0 +1,22 @@
+[
+  { "events": [], "effects": [] },
+  {
+    "events": [
+      {
+        "type": "partial_assistant_text",
+        "messageId": "m1",
+        "blockIndex": 0,
+        "delta": "Working...",
+        "accumulated": "Working..."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "events": [
+      { "type": "assistant_text", "text": "Working...", "messageId": "m1" },
+      { "type": "result", "subtype": "cancelled", "isError": false, "durationMs": 100 }
+    ],
+    "effects": []
+  }
+]

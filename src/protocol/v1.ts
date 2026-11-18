@@ -1,0 +1,408 @@
+import { z } from 'zod'
+
+export const APP_SERVER_PROTOCOL_VERSION = 'v1' as const
+
+export const APP_SERVER_METHODS = {
+  initialize: 'initialize',
+  threadStart: 'thread/start',
+  threadStop: 'thread/stop',
+  turnSend: 'turn/send',
+  turnInterrupt: 'turn/interrupt',
+  permissionRespond: 'permission/respond',
+  sessionDelete: 'session/delete',
+} as const
+
+export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
+
+export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
+
+export const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000
+export const DEFAULT_CONTROL_RPC_TIMEOUT_MS = 10_000
+export const DEFAULT_TURN_INTERRUPT_TIMEOUT_MS = 5_000
+export const DEFAULT_CANCEL_SETTLE_TIMEOUT_MS = 15_000
+export const DEFAULT_GRACEFUL_SHUTDOWN_WAIT_MS = 5_000
+
+export const SDK_ALLOWED_TOOLS = [
+  'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion', 'submit_result',
+] as const
+
+const AbsolutePathSchema = z.string().min(1).refine(
+  value => !/^[\\/]{2}/.test(value) && (value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)),
+  'Expected an absolute local path',
+)
+
+export const ModelConfigSchema = z.object({
+  protocol: z.literal('anthropic-messages'),
+  baseUrl: z.string().trim().url().refine(value => {
+    try {
+      const url = new URL(value)
+      return (url.protocol === 'http:' || url.protocol === 'https:') &&
+        !url.username && !url.password && !url.search && !url.hash &&
+        !url.pathname.replace(/\/+$/, '').endsWith('/v1/messages')
+    } catch { return false }
+  }, 'Expected an http(s) API root without credentials, query, fragment, or /v1/messages'),
+  model: z.string().trim().min(1),
+  apiKey: z.string().trim().min(1),
+  maxContextTokens: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive(),
+  requestTimeoutMs: z.number().int().positive().optional(),
+}).strict()
+export type WireModelConfig = z.infer<typeof ModelConfigSchema>
+
+export const ClientInfoSchema = z.object({
+  name: z.string(),
+  version: z.string(),
+  host: z.string(),
+}).strict()
+export type ClientInfo = z.infer<typeof ClientInfoSchema>
+
+export const InitializeParamsSchema = z.object({
+  protocolVersion: z.literal(APP_SERVER_PROTOCOL_VERSION),
+  clientInfo: ClientInfoSchema,
+  capabilities: z.array(z.literal('thread-api')).length(1),
+}).strict()
+export type InitializeParams = z.infer<typeof InitializeParamsSchema>
+
+export const ServerInfoSchema = z.object({
+  name: z.string(),
+  version: z.string(),
+})
+export type ServerInfo = z.infer<typeof ServerInfoSchema>
+
+export const InitializeResultSchema = z.object({
+  protocolVersion: z.string(),
+  serverInfo: ServerInfoSchema,
+  capabilities: z.array(z.string()),
+})
+export type InitializeResult = z.infer<typeof InitializeResultSchema>
+
+export const ThreadStartParamsSchema = z.object({
+  cwd: AbsolutePathSchema,
+  threadId: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  modelConfig: ModelConfigSchema,
+  permissionMode: z.enum(['default', 'bypassPermissions']).default('default'),
+  instructions: z.string().optional(),
+  domainKnowledgeDir: AbsolutePathSchema.optional(),
+  outputDir: AbsolutePathSchema.optional(),
+  persistenceMode: z.enum(['disabled', 'create_or_resume', 'resume_only']).default('disabled'),
+  journalFile: AbsolutePathSchema.optional(),
+  lockFile: AbsolutePathSchema.optional(),
+  artifactsDir: AbsolutePathSchema.optional(),
+  projectKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  disablePersistence: z.boolean().default(true),
+  allowedTools: z.array(z.enum(SDK_ALLOWED_TOOLS)).length(SDK_ALLOWED_TOOLS.length)
+    .refine(tools => new Set(tools).size === SDK_ALLOWED_TOOLS.length, 'Expected each SDK tool exactly once')
+    .default([...SDK_ALLOWED_TOOLS]),
+}).strict().superRefine((params, ctx) => {
+  if (params.model !== undefined && params.model !== params.modelConfig.model) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'Must match modelConfig.model' })
+  }
+  if (params.disablePersistence) {
+    if (params.persistenceMode !== 'disabled') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['persistenceMode'],
+        message: 'persistenceMode must be "disabled" when disablePersistence is true',
+      })
+    }
+    if (params.journalFile !== undefined || params.lockFile !== undefined || params.projectKey !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['disablePersistence'],
+        message: 'journalFile, lockFile, and projectKey cannot be provided when persistence is disabled',
+      })
+    }
+  } else {
+    if (params.persistenceMode === 'disabled') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['persistenceMode'],
+        message: 'persistenceMode cannot be "disabled" when disablePersistence is false',
+      })
+    }
+    for (const requiredKey of ['sessionId', 'journalFile', 'lockFile', 'artifactsDir', 'projectKey'] as const) {
+      if (params[requiredKey] === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [requiredKey],
+          message: `${requiredKey} is required when persistence is enabled`,
+        })
+      }
+    }
+  }
+}).transform(params => ({ ...params, model: params.modelConfig.model }))
+export type ThreadStartParams = z.input<typeof ThreadStartParamsSchema>
+
+export const ThreadStartResultSchema = z.object({
+  threadId: z.string().min(1),
+  logId: z.string().min(1).optional(),
+  restored: z.boolean().optional(),
+  restoredMessageCount: z.number().int().nonnegative().optional(),
+  permissionMode: z.enum(['default', 'bypassPermissions']).optional(),
+}).strict()
+export type ThreadStartResult = z.infer<typeof ThreadStartResultSchema>
+
+export const ThreadStopParamsSchema = z.object({
+  threadId: z.string().min(1),
+}).strict()
+export type ThreadStopParams = z.infer<typeof ThreadStopParamsSchema>
+
+export const TurnSendParamsSchema = z.object({
+  threadId: z.string().min(1),
+  text: z.string().refine(value => value.trim().length > 0, 'Expected non-empty text'),
+  messageId: z.string().min(1),
+}).strict()
+export type TurnSendParams = z.infer<typeof TurnSendParamsSchema>
+
+export const TurnInterruptParamsSchema = z.object({
+  threadId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+}).strict()
+export type TurnInterruptParams = z.infer<typeof TurnInterruptParamsSchema>
+
+export const SessionDeleteParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+}).strict()
+export type SessionDeleteParams = z.infer<typeof SessionDeleteParamsSchema>
+
+export const SessionDeleteResultSchema = z.object({
+  deleted: z.boolean(),
+}).strict()
+export type SessionDeleteResult = z.infer<typeof SessionDeleteResultSchema>
+
+export const PermissionRespondParamsSchema = z.object({
+  threadId: z.string().min(1),
+  requestId: z.string().min(1),
+  decision: z.enum(['allow', 'deny']),
+  updatedInput: z.record(z.string(), z.unknown()).optional(),
+}).strict()
+export type PermissionRespondParams = z.infer<typeof PermissionRespondParamsSchema>
+
+export const OkResultSchema = z.object({
+  ok: z.boolean(),
+})
+export type OkResult = z.infer<typeof OkResultSchema>
+
+// ---------- ServerNotification Events ----------
+
+export const AssistantTextEventSchema = z.object({
+  type: z.literal('assistant_text'),
+  text: z.string(),
+  messageId: z.string(),
+})
+
+export const PartialAssistantTextEventSchema = z.object({
+  type: z.literal('partial_assistant_text'),
+  messageId: z.string(),
+  blockIndex: z.number(),
+  delta: z.string(),
+  accumulated: z.string(),
+})
+
+export const ToolUseEventSchema = z.object({
+  type: z.literal('tool_use'),
+  toolUseId: z.string(),
+  name: z.string(),
+  input: z.record(z.string(), z.unknown()),
+  parentToolUseId: z.string().optional(),
+})
+
+export const ToolResultEventSchema = z.object({
+  type: z.literal('tool_result'),
+  toolUseId: z.string(),
+  result: z.string(),
+  isError: z.boolean(),
+})
+
+export const ToolProgressEventSchema = z.object({
+  type: z.literal('tool_progress'),
+  toolUseId: z.string(),
+  chunk: z.string(),
+  toolName: z.string().optional(),
+  elapsedTimeSeconds: z.number().optional(),
+  totalBytes: z.number().optional(),
+  totalLines: z.number().optional(),
+  truncated: z.boolean().optional(),
+})
+
+export const ResultEventSchema = z.object({
+  type: z.literal('result'),
+  subtype: z.string(),
+  durationMs: z.number(),
+  isError: z.boolean(),
+  numTurns: z.number().optional(),
+  errorMessage: z.string().optional(),
+  errorCode: z.string().optional(),
+})
+
+export const ApiRetryEventSchema = z.object({
+  type: z.literal('api_retry'),
+  attempt: z.number().optional(),
+  maxRetries: z.number().optional(),
+  retryDelayMs: z.number().optional(),
+  errorStatus: z.number().nullable().optional(),
+  errorCategory: z.string().optional(),
+})
+
+export const TurnErrorEventSchema = z.object({
+  type: z.literal('error'),
+  code: z.string(),
+  message: z.string(),
+  fatal: z.boolean(),
+})
+
+export const PermissionRequestEventSchema = z.object({
+  type: z.literal('permission_request'),
+  requestId: z.string(),
+  toolName: z.string(),
+  toolUseId: z.string(),
+  input: z.record(z.string(), z.unknown()),
+  reason: z.string().optional(),
+})
+
+export const PermissionCancelEventSchema = z.object({
+  type: z.literal('permission_cancel'),
+  requestId: z.string(),
+  reason: z.string(),
+})
+
+export const SystemInitEventSchema = z.object({
+  type: z.literal('system_init'),
+  sessionId: z.string(),
+  model: z.string(),
+  tools: z.array(z.string()),
+  slashCommands: z.array(z.unknown()).optional(),
+})
+
+export const SessionStatusEventSchema = z.object({
+  type: z.literal('session_status'),
+  status: z.string().nullable(),
+  permissionMode: z.string().optional(),
+})
+
+export const ApiUsageEventSchema = z.object({
+  type: z.literal('api_usage'),
+  usage: z.object({
+    inputTokens: z.number(),
+    outputTokens: z.number(),
+    cacheReadInputTokens: z.number().optional(),
+    cacheCreationInputTokens: z.number().optional(),
+  }),
+  model: z.string().optional(),
+})
+
+export const TokenUsageEventSchema = z.object({
+  type: z.literal('token_usage'),
+  data: z.record(z.string(), z.unknown()),
+})
+
+export const DomainKnowledgeStatusEventSchema = z.object({
+  type: z.literal('domain_knowledge_status'),
+  directory: z.string(),
+  status: z.enum(['loaded', 'empty', 'error']),
+  entryFiles: z.array(z.string()),
+  totalMarkdownFiles: z.number(),
+  truncated: z.boolean(),
+  errorMessage: z.string().optional(),
+})
+
+export const DomainKnowledgeReadEventSchema = z.object({
+  type: z.literal('domain_knowledge_read'),
+  filePath: z.string(),
+})
+
+export const SubmitResultCandidateEventSchema = z.object({
+  type: z.literal('submit_result_candidate'),
+  data: z.unknown().optional(),
+  files: z.array(
+    z.object({
+      path: z.string(),
+      name: z.string(),
+      mimeType: z.string().optional(),
+    }),
+  ),
+})
+
+export const SubmitResultFailedEventSchema = z.object({
+  type: z.literal('submit_result_failed'),
+  reason: z.string(),
+})
+
+export const TurnAcceptedEventSchema = z.object({
+  type: z.literal('turn_accepted'),
+  logId: z.string().min(1),
+  runId: z.string().min(1),
+})
+
+export const TurnFinishedEventSchema = z.object({
+  type: z.literal('turn_finished'),
+  runId: z.string().min(1),
+  status: z.enum(['completed', 'failed', 'cancelled', 'interrupted']),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+  persistenceFailed: z.boolean().optional(),
+  persistenceError: z.string().optional(),
+})
+
+export const ServerEventSchema = z.discriminatedUnion('type', [
+  AssistantTextEventSchema,
+  PartialAssistantTextEventSchema,
+  ToolUseEventSchema,
+  ToolResultEventSchema,
+  ToolProgressEventSchema,
+  ResultEventSchema,
+  ApiRetryEventSchema,
+  TurnErrorEventSchema,
+  PermissionRequestEventSchema,
+  PermissionCancelEventSchema,
+  SystemInitEventSchema,
+  SessionStatusEventSchema,
+  ApiUsageEventSchema,
+  TokenUsageEventSchema,
+  DomainKnowledgeStatusEventSchema,
+  DomainKnowledgeReadEventSchema,
+  SubmitResultCandidateEventSchema,
+  SubmitResultFailedEventSchema,
+  TurnAcceptedEventSchema,
+  TurnFinishedEventSchema,
+])
+
+export type ServerEvent = z.infer<typeof ServerEventSchema>
+
+export const ServerNotificationSchema = z.object({
+  threadId: z.string(),
+  event: ServerEventSchema,
+})
+export type ServerNotification = z.infer<typeof ServerNotificationSchema>
+
+export const JsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.number().int().positive().safe(),
+  method: z.string(),
+  params: z.unknown().optional(),
+}).strict()
+
+export const JsonRpcNotificationSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  method: z.string(),
+  params: z.unknown().optional(),
+})
+
+export const JsonRpcResponseSchema = z.object({
+  jsonrpc: z.literal('2.0').optional(),
+  id: z.union([z.string(), z.number()]),
+  result: z.unknown().optional(),
+  error: z
+    .object({
+      code: z.union([z.string(), z.number()]),
+      message: z.string(),
+      data: z.unknown().optional(),
+    })
+    .optional(),
+}).refine(value => (value.result !== undefined) !== (value.error !== undefined), {
+  message: 'RPC response must contain exactly one of result or error',
+})

@@ -1,0 +1,52 @@
+[
+  { "events": [], "effects": [] },
+  { "events": [], "effects": [] },
+  {
+    "events": [
+      {
+        "type": "partial_assistant_text",
+        "messageId": "m1",
+        "blockIndex": 0,
+        "delta": "Let me check.",
+        "accumulated": "Let me check."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "events": [
+      {
+        "type": "tool_use",
+        "toolUseId": "t1",
+        "name": "Read",
+        "input": { "path": "/foo.ts" },
+        "presentation": { "title": "Read foo.ts", "kind": "read" }
+      }
+    ],
+    "effects": []
+  },
+  {
+    "events": [{ "type": "tool_progress", "toolUseId": "t1", "chunk": "file contents" }],
+    "effects": []
+  },
+  {
+    "events": [
+      { "type": "tool_result", "toolUseId": "t1", "result": "file contents", "isError": false }
+    ],
+    "effects": []
+  },
+  {
+    "events": [{ "type": "assistant_text", "text": "Done.", "messageId": "m1" }],
+    "effects": []
+  },
+  {
+    "events": [{ "type": "token_usage", "data": { "current": 500, "threshold": 100000 } }],
+    "effects": []
+  },
+  {
+    "events": [
+      { "type": "result", "subtype": "success", "isError": false, "durationMs": 100 }
+    ],
+    "effects": []
+  }
+]

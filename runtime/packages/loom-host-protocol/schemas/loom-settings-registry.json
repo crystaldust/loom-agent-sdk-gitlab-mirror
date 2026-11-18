@@ -1,0 +1,211 @@
+{
+  "assumeSandbox": {
+    "type": "bool",
+    "default": false,
+    "restartRequired": false
+  },
+  "cliMaxTurns": {
+    "type": "int",
+    "default": 0,
+    "restartRequired": true,
+    "min": 0
+  },
+  "sessionConcurrencyLimit": {
+    "type": "int",
+    "default": 5,
+    "restartRequired": false,
+    "min": 0
+  },
+  "subagentConcurrencyLimit": {
+    "type": "int",
+    "default": 5,
+    "restartRequired": true,
+    "min": 0,
+    "max": 8
+  },
+  "subsessionCreateMode": {
+    "type": "enum",
+    "default": "acp",
+    "restartRequired": true,
+    "values": [
+      "http",
+      "acp"
+    ]
+  },
+  "acpSubsessionEndpoint": {
+    "type": "string",
+    "default": "",
+    "restartRequired": true
+  },
+  "subsessionEnabled": {
+    "type": "bool",
+    "default": true,
+    "restartRequired": true
+  },
+  "expertMode": {
+    "type": "bool",
+    "default": false,
+    "restartRequired": true
+  },
+  "reuseClaudeSkills": {
+    "type": "bool",
+    "default": true,
+    "restartRequired": false
+  },
+  "enabledCommandSources": {
+    "type": "stringList",
+    "default": [
+      "builtin",
+      "loom-skill",
+      "user-skill",
+      "managed-skill",
+      "bundled",
+      "plugin",
+      "plugin-skill",
+      "skill"
+    ],
+    "restartRequired": false
+  },
+  "extraCaCerts": {
+    "type": "string",
+    "default": "",
+    "restartRequired": true
+  },
+  "httpsProxy": {
+    "type": "string",
+    "default": "",
+    "restartRequired": true
+  },
+  "insecureTlsSkipHostname": {
+    "type": "bool",
+    "default": false,
+    "restartRequired": true
+  },
+  "logLevel": {
+    "type": "enum",
+    "default": "info",
+    "restartRequired": false,
+    "values": [
+      "error",
+      "warn",
+      "info",
+      "debug"
+    ]
+  },
+  "log.enabled": {
+    "type": "bool",
+    "default": true,
+    "restartRequired": false
+  },
+  "log.capturePayload": {
+    "type": "enum",
+    "default": "debug",
+    "restartRequired": true,
+    "values": [
+      "off",
+      "summary",
+      "debug"
+    ]
+  },
+  "log.sessionFileMaxMb": {
+    "type": "int",
+    "default": 10,
+    "restartRequired": false,
+    "min": 1,
+    "max": 1024
+  },
+  "log.totalQuotaMb": {
+    "type": "int",
+    "default": 1024,
+    "restartRequired": false,
+    "min": 1,
+    "max": 102400
+  },
+  "log.retentionDays": {
+    "type": "int",
+    "default": 30,
+    "restartRequired": false,
+    "min": 1
+  },
+  "log.payloadMaxBytes": {
+    "type": "int",
+    "default": 8192,
+    "restartRequired": false,
+    "min": 1,
+    "max": 1048576
+  },
+  "log.payloadRetentionHours": {
+    "type": "int",
+    "default": 24,
+    "restartRequired": false,
+    "min": 1
+  },
+  "log.allowedPayloadHosts": {
+    "type": "stringList",
+    "default": [],
+    "restartRequired": false
+  },
+  "cliStartupSoftWarnMs": {
+    "type": "int",
+    "default": 10000,
+    "restartRequired": false,
+    "min": 1
+  },
+  "cliSoftWarnMs": {
+    "type": "int",
+    "default": 60000,
+    "restartRequired": false,
+    "min": 1
+  },
+  "cliIdleTimeoutMs": {
+    "type": "int",
+    "default": 600000,
+    "restartRequired": true,
+    "min": 1,
+    "max": 3600000
+  },
+  "cliStartupAbsoluteTimeoutMs": {
+    "type": "int",
+    "default": 600000,
+    "restartRequired": false,
+    "min": 60000
+  },
+  "subactivityTickMs": {
+    "type": "int",
+    "default": 5000,
+    "restartRequired": true,
+    "min": 1
+  },
+  "subactivityStaleMs": {
+    "type": "int",
+    "default": 60000,
+    "restartRequired": false,
+    "min": 1
+  },
+  "subactivityCriticalMs": {
+    "type": "int",
+    "default": 180000,
+    "restartRequired": false,
+    "min": 1
+  },
+  "acpEndpoint": {
+    "type": "string",
+    "default": "",
+    "restartRequired": true
+  },
+  "acpTurnStallWarnMs": {
+    "type": "int",
+    "default": 360000,
+    "restartRequired": true,
+    "min": 0
+  },
+  "acpDialect": {
+    "type": "enum",
+    "default": "v2",
+    "restartRequired": true,
+    "values": [
+      "v2",
+      "ade"
+    ]
+  }
+}

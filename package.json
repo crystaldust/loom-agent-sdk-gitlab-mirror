@@ -1,0 +1,53 @@
+{
+  "name": "@loom/agent-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lean local Agent SDK for Electron and Node.js hosts",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist/esm",
+    "dist/cjs",
+    "dist/THIRD_PARTY_NOTICES.txt",
+    "docs/integration.md",
+    "docs/integration",
+    "bin/linux-x64",
+    "bin/win32-x64",
+    "bin/darwin-arm64",
+    "README.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"for (const d of ['dist/esm', 'dist/cjs', 'dist/delivery', 'bin']) require('fs').rmSync(d, { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build-sdk.mjs",
+    "build:runtime:host": "bun --no-env-file scripts/build-runtime.mjs --host",
+    "build:runtime:linux-x64": "bun --no-env-file scripts/build-runtime.mjs --target linux-x64",
+    "pack:delivery": "node scripts/pack-delivery.mjs",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "zod": "^3.25.76"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "name": "@loom/host-protocol",
+  "version": "0.5.0",
+  "description": "Webview ↔ Host IPC contract (zod-driven, IDE-agnostic). Single source of truth shared by extension layer and webview-ui.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./auth-store/v1": "./src/auth-store/v1/index.ts",
+    "./auth-store/v1/transitions": "./src/auth-store/v1/transitions.ts",
+    "./auth-store/v1/wire": "./src/auth-store/v1/wire.ts",
+    "./data": "./src/data/index.ts",
+    "./data/modelRouting": "./src/data/modelRouting.ts",
+    "./runner/v1": "./src/runner/v1/index.ts"
+  },
+  "typesVersions": {
+    "*": {
+      "auth-store/v1": [
+        "dist/auth-store/v1/index.d.ts"
+      ],
+      "auth-store/v1/transitions": [
+        "dist/auth-store/v1/transitions.d.ts"
+      ],
+      "auth-store/v1/wire": [
+        "dist/auth-store/v1/wire.d.ts"
+      ],
+      "data": [
+        "dist/data/index.d.ts"
+      ],
+      "data/modelRouting": [
+        "dist/data/modelRouting.d.ts"
+      ],
+      "runner/v1": [
+        "dist/runner/v1/index.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "dist-cjs",
+    "schemas",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run clean && tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node ../../scripts/stage-dist-manifest.mjs",
+    "watch": "tsc -p tsconfig.json --watch",
+    "clean": "node ../../scripts/rmrf.mjs dist dist-cjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "gen:schema": "bun run scripts/gen-json-schema.ts",
+    "gen:doc": "bun run scripts/gen-spec-doc.ts",
+    "check:drift": "bun run scripts/check-drift.ts",
+    "export:schema": "tsx scripts/exportSchema.ts",
+    "check:schema": "tsx scripts/exportSchema.ts --check"
+  },
+  "keywords": [
+    "loom",
+    "protocol",
+    "webview",
+    "host",
+    "schema"
+  ],
+  "license": "UNLICENSED",
+  "dependencies": {
+    "zod": "3.25.76",
+    "zod-to-json-schema": "3.25.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0",
+    "vitest": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

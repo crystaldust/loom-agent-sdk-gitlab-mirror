@@ -1,0 +1,30 @@
+{
+  "ts": 1717900000000,
+  "type": "network_detail",
+  "sessionId": "s-1",
+  "turnId": "t-3",
+  "agentScope": "subagent",
+  "parentToolUseId": "tool-use-42",
+  "traceId": "tr-abc",
+  "capturePolicy": "debug",
+  "redactionVersion": 1,
+  "truncated": false,
+  "request": {
+    "method": "POST",
+    "urlHost": "lbs.aicoda.tech",
+    "urlPath": "/v1/messages",
+    "headersRedacted": { "Content-Type": "application/json" },
+    "bodyPreview": "{\"hello\":\"world\"}",
+    "bodySizeBytes": 17,
+    "bodySha256": "ba2e3a8b3c1d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f",
+    "contentType": "application/json"
+  },
+  "response": {
+    "statusCode": 200,
+    "headersRedacted": { "Content-Type": "application/json" },
+    "bodyPreview": "{\"result\":\"ok\"}",
+    "bodySizeBytes": 15,
+    "bodySha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "contentType": "application/json"
+  }
+}

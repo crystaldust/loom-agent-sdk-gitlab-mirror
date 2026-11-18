@@ -1,0 +1,900 @@
+{
+  "$ref": "#/definitions/LogEvent",
+  "definitions": {
+    "LogEvent": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "session_begin"
+              ]
+            },
+            "tabId": {
+              "type": "string"
+            },
+            "adeId": {
+              "type": "string"
+            },
+            "modelName": {
+              "type": "string"
+            },
+            "cliVersion": {
+              "type": "string"
+            },
+            "loomVersion": {
+              "type": "string"
+            },
+            "userId": {
+              "type": "string"
+            },
+            "os": {
+              "type": "string"
+            },
+            "nodeVersion": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "linkedChatSessionId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "tabId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "session_end"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "tab-closed",
+                "cli-exit",
+                "process-shutdown"
+              ]
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "turn_begin"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "textLength": {
+              "type": "number"
+            },
+            "imageCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "promptPreview": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "textLength",
+            "imageCount"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "turn_end"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "running",
+                "completed",
+                "cancelled",
+                "errored"
+              ]
+            },
+            "totalMs": {
+              "type": "number"
+            },
+            "errorCategory": {
+              "type": "string",
+              "enum": [
+                "idle-timeout",
+                "absolute-timeout",
+                "cli-exit",
+                "protocol",
+                "spawn-failed",
+                "network",
+                "unknown"
+              ]
+            },
+            "errorSummary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "status",
+            "totalMs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "model_call"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "callId": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "begin",
+                "ttft",
+                "end"
+              ]
+            },
+            "startedAtMs": {
+              "type": "number"
+            },
+            "endedAtMs": {
+              "type": "number"
+            },
+            "ttftMs": {
+              "type": "number"
+            },
+            "outputChars": {
+              "type": "number"
+            },
+            "hadToolUse": {
+              "type": "boolean"
+            },
+            "tokens": {
+              "type": "object",
+              "properties": {
+                "input": {
+                  "type": "number"
+                },
+                "output": {
+                  "type": "number"
+                },
+                "cacheRead": {
+                  "type": "number"
+                },
+                "cacheCreate": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "input",
+                "output"
+              ],
+              "additionalProperties": false
+            },
+            "agentScope": {
+              "type": "string",
+              "enum": [
+                "main",
+                "subagent",
+                "system",
+                "orphan"
+              ]
+            },
+            "parentToolUseId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "callId",
+            "phase"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tool_call"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "useId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "errored",
+                "denied",
+                "cancelled",
+                "pending"
+              ]
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "begin",
+                "approved",
+                "end"
+              ]
+            },
+            "awaitingMs": {
+              "type": "number"
+            },
+            "executingMs": {
+              "type": "number"
+            },
+            "errorMessage": {
+              "type": "string"
+            },
+            "inputPreview": {
+              "type": "string"
+            },
+            "resultPreview": {
+              "type": "string"
+            },
+            "agentScope": {
+              "type": "string",
+              "enum": [
+                "main",
+                "subagent",
+                "system",
+                "orphan"
+              ]
+            },
+            "parentToolUseId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "useId",
+            "toolName",
+            "status",
+            "phase"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "subagent"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "useId": {
+              "type": "string"
+            },
+            "agentType": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "begin",
+                "end"
+              ]
+            },
+            "innerTurnCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "errored",
+                "denied",
+                "cancelled",
+                "pending"
+              ]
+            },
+            "executingMs": {
+              "type": "number"
+            },
+            "errorMessage": {
+              "type": "string"
+            },
+            "inputPreview": {
+              "type": "string"
+            },
+            "resultPreview": {
+              "type": "string"
+            },
+            "parentToolUseId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "useId",
+            "agentType",
+            "phase"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "permission"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "toolUseId": {
+              "type": "string"
+            },
+            "decision": {
+              "type": "string",
+              "enum": [
+                "allow",
+                "deny",
+                "timeout"
+              ]
+            },
+            "mode": {
+              "type": "string"
+            },
+            "latencyMs": {
+              "type": "number"
+            },
+            "awaitingMs": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "turnId",
+            "toolUseId",
+            "decision",
+            "mode",
+            "latencyMs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "trace_request"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "agentScope": {
+              "type": "string",
+              "enum": [
+                "main",
+                "subagent",
+                "system",
+                "orphan"
+              ]
+            },
+            "parentToolUseId": {
+              "type": "string"
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "urlHost": {
+              "type": "string"
+            },
+            "urlPath": {
+              "type": "string"
+            },
+            "statusCode": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "latencyMs": {
+              "type": "number"
+            },
+            "attempt": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "errorKind": {
+              "type": "string",
+              "enum": [
+                "timeout",
+                "network",
+                "http-4xx",
+                "http-5xx",
+                "abort",
+                "unknown"
+              ]
+            },
+            "errorDetail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "traceId",
+            "method",
+            "urlHost",
+            "urlPath",
+            "latencyMs",
+            "attempt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "trace_link"
+              ]
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "agentScope": {
+              "type": "string",
+              "enum": [
+                "main",
+                "subagent",
+                "system",
+                "orphan"
+              ]
+            },
+            "parentToolUseId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "traceId",
+            "turnId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "cli_event"
+              ]
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "info",
+                "warn",
+                "error"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "meta": {}
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "level",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "cli_lifecycle"
+              ]
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "spawn",
+                "ready",
+                "idle-timeout",
+                "absolute-timeout",
+                "exit"
+              ]
+            },
+            "exitCode": {
+              "type": "integer"
+            },
+            "signal": {
+              "type": "string"
+            },
+            "meta": {
+              "type": "object",
+              "properties": {
+                "restartMs": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "phase"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "user_action"
+              ]
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "send",
+                "interrupt",
+                "clear",
+                "mode-switch",
+                "slash-command",
+                "expert-mode-switch"
+              ]
+            },
+            "meta": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "blocked": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "network_detail"
+              ]
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "agentScope": {
+              "type": "string",
+              "enum": [
+                "main",
+                "subagent",
+                "system",
+                "orphan"
+              ]
+            },
+            "parentToolUseId": {
+              "type": "string"
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "capturePolicy": {
+              "type": "string",
+              "enum": [
+                "metadata",
+                "summary",
+                "debug",
+                "on-error"
+              ]
+            },
+            "redactionVersion": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string"
+                },
+                "urlHost": {
+                  "type": "string"
+                },
+                "urlPath": {
+                  "type": "string"
+                },
+                "headersRedacted": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "bodyPreview": {
+                  "type": "string"
+                },
+                "bodySizeBytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bodySha256": {
+                  "type": "string"
+                },
+                "contentType": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "method",
+                "urlHost",
+                "urlPath"
+              ],
+              "additionalProperties": false
+            },
+            "response": {
+              "type": "object",
+              "properties": {
+                "statusCode": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "headersRedacted": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "bodyPreview": {
+                  "type": "string"
+                },
+                "bodySizeBytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bodySha256": {
+                  "type": "string"
+                },
+                "contentType": {
+                  "type": "string"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ts",
+            "sessionId",
+            "type",
+            "traceId",
+            "capturePolicy",
+            "redactionVersion",
+            "truncated",
+            "request"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

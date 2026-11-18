@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "builtinTools": [
+    "Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit",
+    "Task", "WebFetch", "WebSearch", "TodoWrite",
+    "Skill", "ToolSearch", "Workflow", "Agent",
+    "ExitPlanMode", "EnterPlanMode",
+    "TaskCreate", "TaskGet", "TaskList", "TaskOutput", "TaskStop", "TaskUpdate",
+    "AskUserQuestion"
+  ],
+  "builtinSlashCommands": [
+    "/login", "/logout", "/clear", "/memory", "/help", "/release",
+    "/loop", "/schedule", "/init", "/review", "/code-review",
+    "/security-review", "/run", "/verify", "/simplify", "/fast",
+    "/loom", "/loomb"
+  ],
+  "builtinSkills": [
+    "superpowers:brainstorming", "superpowers:executing-plans",
+    "superpowers:writing-plans", "superpowers:test-driven-development",
+    "superpowers:systematic-debugging", "superpowers:writing-skills"
+  ]
+}

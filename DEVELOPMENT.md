@@ -1,0 +1,35 @@
+# 源码构建与开发说明
+
+本文档说明 `@loom/agent-sdk` 源码仓的目录结构、构建验证命令与当前验收边界，不随 npm 交付包分发。产品安装与接入请见 [README](README.md) 与 [对接总览](docs/integration.md)。
+
+## 源码目录结构
+
+- `src/`：公开 TypeScript API、`SessionOwner`、只读会话历史存储（`sessionStore.ts`）、进程组清理、环境隔离与协议 schema
+- `runtime/`：提取的 Agent Runtime 内核源码闭包及 `@loom/*` 内部依赖（含 JSONL 日志与 OS 文件锁）
+- `scripts/`：`build-sdk.mjs`（压缩单文件 ESM/CJS 构建与声明聚合）、`build-runtime.mjs`（Runtime 与静态 `rg` 编译打包）与 `pack-delivery.mjs`（交付物打包与路径/来源门禁）
+- `examples/electron/`：Electron 浅色双栏对话示例（主进程持有会话、历史列表与 `userId` 隔离、`before-quit` 回收）
+- `tests/`：单元测试、交付包/品牌洁净门禁与真实 Runtime + 可控 HTTP/SSE 端到端集成测试
+
+## 构建与验证命令
+
+交付包须在 macOS 或 Linux 上构建以保留 Unix 可执行权限。构建依赖 Node.js、npm、Bun 与 tar（macOS 使用系统 `codesign`，从 Linux 构建 macOS 制品使用 `rcodesign`）。首次拉仓或执行 `npm run clean` 后，应**先运行 `npm run pack:delivery`** 再跑全量 `npm test`（交付门禁与品牌门禁依赖已构建的 `dist/` 与 `bin/`）：
+
+```bash
+npm run clean                   # 清理 dist/esm、dist/cjs、dist/delivery 与 bin/
+npm run typecheck               # TypeScript 类型检查
+npm run build                   # 编译压缩后的 ESM (dist/esm) 与 CJS (dist/cjs) 单文件导出及类型声明
+npm run build:runtime:host      # 编译当前宿主平台 Runtime 与静态 rg 到 dist/runtime/<platform>-<arch>/
+npm run build:runtime:linux-x64 # 交叉编译目标 Linux x64 (baseline) Runtime 与静态 rg 到 dist/runtime/linux-x64/
+npm run pack:delivery           # 构建并校验 dist/delivery/ 产物（.tgz、INTEGRATION.md、integration/、SHA256SUMS）
+npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
+npm run test:unit               # 仅运行 tests/unit/
+npm run test:integration        # 仅运行 tests/integration/
+```
+
+> 文档编写约束：`pack-delivery.mjs` 会对交付包内所有 `.md` 文件执行构建机绝对路径泄漏门禁。编写示例路径时**禁止**使用 `/Users/<name>/...` 或 `C:\Users\<name>\...`，请统一使用 `/opt/...`、`/workspace/...`、`D:\projects\...` 或 `~/.loom/...`。
+
+## 当前实现与验收边界
+
+- **Extract 基线**：基于 LAC（`main` 提交 `dc5c452e9`）核心 Agent 能力提取；目标部署平台为 Linux x64，Windows x64 与 Apple Silicon macOS 用于开发联调。
+- **本机已验证能力**：ESM/CJS 单文件打包与声明收敛、三平台交叉构建及无内嵌 source map 门禁、出站协议净化、`permissionMode`（`default` / `bypassPermissions`）权限开关与不可绕过底线、行业资料只读守卫、`submit_result` 双层校验与自愈、独立会话 JSONL 日志与 OS 排他锁、可选 `userId` 账户隔离、Runtime 直启禁令，以及 Electron 示例自动化历史与隔离冒烟测试均已通过本机验证。
+- **仍待目标环境实机验收**：客户目标 Linux 实机（CPU 指令集、glibc、ELF 策略、`noexec` 分区）、Windows 原生 Electron、`electron-builder` 实包及真实 DeepSeek 生产端点全链路压测；验收详情见 [首版设计文档 §12](docs/specs/2026-11-17-agent-sdk-extraction-design.md#12-首版验收清单)、[会话恢复设计文档](docs/specs/2026-11-18-session-recovery-design.md)、[独立会话日志与历史读取设计文档](docs/specs/2026-11-18-sdk-session-journal-design.md) 与 [多账户会话隔离设计文档](docs/specs/2026-11-18-sdk-user-isolation-design.md)。

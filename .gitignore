@@ -1,0 +1,61 @@
+# Dependencies
+node_modules/
+
+# Build, packaging and test outputs
+dist/
+dist-cjs/
+bin/
+build/
+out/
+coverage/
+.nyc_output/
+*.tsbuildinfo
+/loom-agent-sdk-*.tgz
+
+# Local environment, credentials and registry configuration
+.env
+.env.*
+.npmrc
+.netrc
+.pypirc
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+/runtime/icode/bunfig.toml
+
+# Local agent state and diagnostics
+.loom/
+.loom.json
+.loom.json.*
+.claude/
+.claude.json
+.claude.json.*
+.codex/
+logs/
+*.log
+
+# Caches, editors and temporary files
+.cache/
+.turbo/
+.eslintcache
+.idea/
+.vscode/
+*.tmp
+*.swp
+*.swo
+*.bak
+*~
+
+# Operating system metadata
+.DS_Store
+._*
+Thumbs.db
+
+# Historical runtime diagnostic reports
+/runtime/icode/smoke/baseline.txt
+/runtime/icode/smoke/baseline-t1.txt
+/runtime/icode/smoke/baseline-tsc.txt
+/runtime/icode/smoke/baseline-loom.md

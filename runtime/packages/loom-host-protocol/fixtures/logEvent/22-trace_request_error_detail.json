@@ -1,0 +1,1 @@
+{"ts":1717891211000,"sessionId":"sess-001","type":"trace_request","traceId":"trace-002","method":"POST","urlHost":"lbs.example.com","urlPath":"/api/v1/chat","statusCode":401,"latencyMs":230,"attempt":1,"errorKind":"http-4xx","errorDetail":"{\"code\":\"AUTH_EXPIRED\",\"message\":\"token expired\"}"}

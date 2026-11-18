@@ -1,0 +1,27 @@
+{
+  "ts": 1717900000001,
+  "type": "network_detail",
+  "sessionId": "s-1",
+  "traceId": "tr-per-side",
+  "capturePolicy": "debug",
+  "redactionVersion": 1,
+  "truncated": true,
+  "request": {
+    "method": "POST",
+    "urlHost": "lbs.aicoda.tech",
+    "urlPath": "/v1/messages",
+    "headersRedacted": { "Content-Type": "application/json" },
+    "bodyPreview": "{\"short\":\"request\"}",
+    "bodySizeBytes": 19,
+    "contentType": "application/json",
+    "truncated": false
+  },
+  "response": {
+    "statusCode": 200,
+    "headersRedacted": { "Content-Type": "application/json" },
+    "bodyPreview": "{\"blob\":\"yyyy",
+    "bodySizeBytes": 20012,
+    "contentType": "application/json",
+    "truncated": true
+  }
+}

@@ -1,0 +1,187 @@
+# 03. 会话生命周期、状态机与进程回收
+
+本章详解 `AgentSession` 的双层状态机、所有会话控制方法的前置约束与并发语义、两阶段取消、单飞销毁回收、宿主崩溃保护及界面恢复规则。
+
+## 1. 公开接口与状态快照定义
+
+```ts
+export interface AgentSession {
+  readonly sessionId: string
+
+  send(input: { text: string }): Promise<{ runId: string }>
+  getState(): SessionState
+  respond(input: InteractionResponse): Promise<ResponseReceipt>
+  cancel(): Promise<{ confirmed: boolean }>
+  dispose(): Promise<void>
+}
+
+export type RunStatus =
+  | 'running'
+  | 'waiting_input'
+  | 'waiting_approval'
+  | 'cancelling'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface SessionState {
+  sessionId: string
+  lifecycle: 'ready' | 'closed' | 'unavailable'
+  permissionMode: SessionPermissionMode
+  activeRun: {
+    runId: string
+    status: Exclude<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>
+    activeTools: Array<{ toolUseId: string; toolName: string }>
+    pendingInteraction?: PendingInteraction
+    compacting: boolean
+  } | null
+  persistence: SessionPersistenceState
+  domainKnowledge?: DomainKnowledgeStatus
+  lastResult?: RunResult
+}
+```
+
+## 2. 双层状态机
+
+SDK 维护两个正交但联动的状态层面：**会话生命周期 (`SessionState.lifecycle`)** 与 **单次 Run 状态 (`activeRun.status` -> `RunResult.status`)**。
+
+### 2.1 会话生命周期状态机
+
+```mermaid
+stateDiagram-v2
+  [*] --> ready : createAgentSession() 成功
+  [*] --> [*] : createAgentSession() 失败并清理进程
+  ready --> unavailable : Runtime 意外退出 / stdout EOF / 协议校验失败
+  ready --> closed : dispose() 开始（入口同步置位）
+  unavailable --> closed : dispose() 开始（入口同步置位）
+  closed --> [*] : 终态不可复用
+```
+
+| lifecycle | 含义 | 可调用操作 | 宿主处理建议 |
+|---|---|---|---|
+| ready | 会话可用且子进程健康 | send()（需 activeRun === null）、respond()、cancel()、getState()、dispose() | 展示可用态；发送前检查 activeRun === null |
+| unavailable | Runtime 已崩溃或发生协议不匹配，进程已不可用 | getState()、dispose()；send() 抛出 runtime_crashed；cancel() 直接返回 confirmed 为 true | 提示故障并调用 dispose() 回收残余资源，再重新 createAgentSession() |
+| closed | 已开始或已完成 dispose() | getState()、dispose()（幂等等待）；send() 抛出 session_closed；cancel() 返回 confirmed 为 true | 视为彻底销毁，如需继续对话必须重新 createAgentSession() |
+
+### 2.2 单次 Run 状态机
+
+```mermaid
+stateDiagram-v2
+  [*] --> running : send() 接纳后触发 run.state(started)
+  running --> waiting_input : 收到 AskUserQuestion -> run.state(waiting_input)
+  running --> waiting_approval : 收到审批请求 -> run.state(waiting_approval)
+  waiting_input --> running : 全部挂起交互已解决 -> interaction.resolved
+  waiting_approval --> running : 全部挂起交互已解决 -> interaction.resolved
+  running --> cancelling : 调用 cancel() -> run.state(cancelling)
+  waiting_input --> cancelling : 调用 cancel() -> interaction.resolved + run.state(cancelling)
+  waiting_approval --> cancelling : 调用 cancel() -> interaction.resolved + run.state(cancelling)
+  running --> completed : 正常收敛 -> run.completed(completed)
+  running --> failed : 模型/资料/提交错误或协议失配 -> run.completed(failed)
+  waiting_input --> failed : 致命错误或协议失配 -> run.completed(failed)
+  waiting_approval --> failed : 致命错误或协议失配 -> run.completed(failed)
+  cancelling --> cancelled : 中断窗口内正常收敛 -> run.completed(cancelled)
+  cancelling --> failed : 中断中遭遇真实错误或协议失配 -> run.completed(failed)
+  running --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
+  waiting_input --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
+  waiting_approval --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
+  cancelling --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
+```
+
+> 状态同步关键细节：
+> 1. **持久化模式启动时机**：仅 `persistence: 'disabled'` 模式会在 `send()` 中同步发布 `run.state(started)`；持久化模式（`create_or_resume` / `resume_only`）虽会同步占位拦截并发 `send()`（返回 `session_busy`），但要等 Runtime 落盘并回传 `turn_accepted` 后才触发 `run.state(started)` 与 resolve `{ runId }`。
+> 2. **事件值与快照值对应**：`run.state` 事件的 `'started'` 对应 `SessionState.activeRun.status` 的 `'running'`。
+> 3. **交互恢复无二次 `started`**：交互通过 `respond()` 解决且已无其他挂起交互时，`activeRun.status` 恢复为 `'running'` 并仅触发 `interaction.resolved`，**不会**再发一条 `run.state('started')`。若模型并行触发多个审批工具，还有未解决的交互时会继续保持等待态，同样不切回 `'running'`。
+> 4. **终态区分**：`protocol_mismatch` 或运行期 `fatal: true` 致命错会将等待或运行中的 Run 置为 `failed`；`runtime_crashed` 或 `dispose()` 置为 `interrupted`（若 `cancelling` 期间已落盘 `cancelled` 后才崩溃，按日志收敛为 `cancelled`）。如果 `cancel()` 与正常 `completed` 并发竞争，SDK 会将其收敛为 `cancelled`。
+
+## 3. 方法行为与并发契约
+
+### 3.1 `session.send({ text })`
+
+- **宿主前置校验（任一失败直接 reject）**：
+  - `lifecycle === 'closed'` 抛出 `AgentSdkError('session_closed')`（含 `dispose()` 进行期间）。
+  - `lifecycle === 'unavailable'` 抛出 `AgentSdkError('runtime_crashed')`。
+  - 持久化落盘异常锁定抛出 `AgentSdkError('session_persistence_failed')`（需 `dispose()` 后恢复会话）。
+  - `activeRun !== null` 抛出 `AgentSdkError('session_busy')`（含等待交互与取消阶段）。
+  - `text` 非字符串或 `trim().length === 0` 抛出 `AgentSdkError('invalid_config')`。
+- **接纳与完成边界**：resolve `{ runId }` 仅代表已接纳进入队列，不代表执行结束；宿主在收到 `run.completed` 事件后再发送下一条，不会触发 `session_busy`（内部协议要等到 Runtime 完成事务提交与 `turn_finished` 并对 RPC ACK 后才清理 `activeRun` 并发出 `run.completed`）。
+
+### 3.2 `session.getState()`
+
+- **返回**：同步返回内部状态深拷贝快照（`structuredClone` 隔离）。
+- **设计边界与已知限制**：
+  - **包含**：`sessionId`、`lifecycle`、`activeRun`（活跃工具列表、**当前首个** `pendingInteraction`、压缩状态）、`persistence`、`domainKnowledge` 与最近一次 `lastResult`。
+  - **不包含**：完整聊天记录原文与完整并发交互队列。持久化历史聊天须通过 `listSessions()` / `getSessionMessages()` 获取；**当并行工具同时发起多个交互时，`getState().activeRun.pendingInteraction` 只返回 `Map` 中的第一条**，因此宿主应同时监听 `interaction.requested` / `interaction.resolved` 自行维护待处理交互集合，而非仅依赖 `getState()` 恢复全部卡片。
+
+### 3.3 `session.cancel()`
+
+`cancel()` 为有界两阶段软中断（不盲杀子进程），并发调用共享同一个 Promise：
+
+1. 若当前没有 `activeRun` 或 `lifecycle !== 'ready'`（含 `unavailable` 与 `closed`），立即返回 `{ confirmed: true }` 且不新发事件。
+2. 若在持久化模式尚在等待 Runtime `turn_accepted` 期间调用 `cancel()`：在被接纳前不会提前发孤立 `cancelling`；接纳后立即补发 `cancelling` 并发送 `turn/interrupt`。
+3. 对已接纳 Run，首次 `cancel()` 会先同步将 `activeRun.status` 置为 `'cancelling'` 并撤销全部挂起交互（触发 `interaction.resolved(reason='run_cancelled')`），在下一微任务发出 `run.state(status='cancelling')`，随后等待最多 `15,000ms`（内部 `turn/interrupt` RPC 超时 `5,000ms` 已吞掉为 `{ confirmed: false }` 收敛，不会抛出 `model_timeout`）。
+4. **返回含义**：
+   - `{ confirmed: true }`：Run 已在窗口内收尾（最终态仍看 `run.completed.result.status`，可能为 `'cancelled'` 或竞态 `'failed'`）。
+   - `{ confirmed: false }`：超时未收敛，Run 仍停留在 `'cancelling'` 且 Runtime 存活；可由 UI 提示用户是否强行 `dispose()` 重建。
+
+### 3.4 `session.dispose()`
+
+1. **单飞入口**：首次调用**同步将 `lifecycle` 设为 `'closed'`** 并立刻拒绝后续 `send()`；重复并发调用共享同一回收 Promise；若同时伴随子进程异常退出，SDK 先收敛退出处理并阻止再发 `'unavailable'`，再清理临时目录与租约。
+2. **终止在途 Run**：如仍有 `activeRun`，先撤销全部挂起交互（`reason: 'session_disposed'`），再交付唯一终态 `run.completed(status='interrupted', error.code='session_closed')`。
+3. **优雅退场与强制回收时序**：
+   - **Linux / macOS（最坏约 9 秒）**：`thread/stop`（最多 `1.5s`）-> 关闭 `stdin` 等待整棵进程树退出（最多 `5s`）-> 对 `-pid` 进程组发 `SIGTERM`（最多 `2s`）-> 升级 `SIGKILL` 确认退出（最多 `0.5s`）。
+   - **Windows（最坏约 5.5 秒）**：依赖 `process.env.SystemRoot` 调用 `taskkill.exe /PID <pid> /T /F` 强制清理整棵子进程树并等待确认退出。
+4. **收尾通知**：清理完成后发出 `session.state(state='closed')`。若强杀进程树失败，`dispose()` 会 reject，宿主应记录告警，不得将宿主返回退出码 0 当作子进程已回收。
+
+## 4. 宿主异常崩溃保护机制
+
+宿主进程被 `SIGKILL` 强杀导致未走 `dispose()` 时，Runtime 仍可自保退出避免孤儿进程：
+
+- **Linux / macOS**：SDK 额外挂载 `stdio[3]`（`LOOM_INTERNAL_HOST_LIVENESS_FD=3`）作为宿主存活管道；宿主死亡触发 `fd 3` EOF，Runtime 立即跳过慢钩子优先回收前台命令进程组后退出。
+- **Windows**：监听 `stdin` EOF 触发退出清理。
+
+## 5. 渲染层视图刷新与恢复要点
+
+由于 `getState()` 仅含瞬态快照，渲染层重载、切账号或恢复历史后应按两步合流（完整代码模式见 [11. 会话历史、恢复与多账户隔离](11-session-history-and-isolation.md#14-与实时流按-messageid-与-runid-去重合并)）：
+
+1. 拉取持久化历史轮次 `getSessionMessages({ sessionId, userId, limitTurns })`（与宿主未完结交互/工具卡片暂存）并渲染已有 `user` / `assistant` 气泡；
+2. 读取实时 `session.getState()`：若 `activeRun !== null`，锁定发送按钮、恢复 `compacting` 与 `activeTools` 状态并渲染挂起交互卡片；随后将实时流式 `AgentEvent` 按 `messageId` 去重合并。
+
+## 6. 取消超时与异常会话安全重建示例
+
+注意检查 **`confirmed && current.getState().lifecycle === 'ready'`**：若原会话其实已经 `unavailable`，`cancel()` 同样返回 `{ confirmed: true }`，绝不能把它原样退回；另外重建持久化会话时必须沿用 `current.sessionId`（`disabled` 模式无磁盘上下文可继承）：
+
+```ts
+import { createAgentSession, type AgentSession, type SessionOptions } from '@loom/agent-sdk'
+
+export async function stopOrForceRecreateSession(
+  current: AgentSession,
+  options: SessionOptions,
+  confirmForceStop: () => Promise<boolean>,
+): Promise<AgentSession> {
+  const { confirmed } = await current.cancel()
+  const state = current.getState()
+  if (confirmed && state.lifecycle === 'ready') {
+    return current
+  }
+
+  // confirmed=false 表示 15s 超时未停；若 lifecycle 已是 unavailable 则直接清理重建
+  if (state.lifecycle === 'ready') {
+    const force = await confirmForceStop()
+    if (!force) {
+      return current
+    }
+  }
+
+  await current.dispose()
+  const nextOptions: SessionOptions =
+    options.persistence === 'disabled'
+      ? options
+      : { ...options, sessionId: current.sessionId, persistence: options.persistence ?? 'create_or_resume' }
+  return createAgentSession(nextOptions)
+}
+```
+
+---
+
+上一章：[02. 初始化、配置项与环境隔离](02-initialization-and-configuration.md) | 下一章：[04. 输入规范、结构化输出与成果交接](04-inputs-outputs-and-results.md)
