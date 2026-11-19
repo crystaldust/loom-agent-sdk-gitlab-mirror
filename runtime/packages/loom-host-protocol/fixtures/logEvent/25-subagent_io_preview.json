@@ -1,1 +1,0 @@
-{"ts":1717891212000,"sessionId":"sess-001","type":"subagent","turnId":"turn-001","useId":"use-005","agentType":"Explore","phase":"end","innerTurnCount":1,"status":"ok","executingMs":4200,"inputPreview":"{\"prompt\":\"找出全部调用点\",\"subagent_type\":\"Explore\"}","resultPreview":"共找到 3 处调用","parentToolUseId":"use-005"}

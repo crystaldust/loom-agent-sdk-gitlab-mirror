@@ -2,34 +2,14 @@
   "name": "@loom/acp-codec",
   "version": "1.0.0",
   "private": true,
-  "description": "ACP v2 ↔ typed v1 ServerEvent 双向 codec（叶子包，宽进严出，不感知 ade/v2 方言；spec docs/specs/2026-07-02-acp-dialect-codec-design.md）",
+  "description": "Minimal ACP capability and integration prompt subset required by runtime/icode",
   "main": "./src/index.ts",
-  "types": "./dist/index.d.ts",
   "type": "commonjs",
-  "files": [
-    "dist",
-    "vendor",
-    "README.md"
-  ],
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "watch": "tsc -p tsconfig.json --watch",
-    "clean": "node ../../scripts/rmrf.mjs dist",
-    "test": "vitest run",
-    "test:watch": "vitest"
-  },
   "license": "UNLICENSED",
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
     "zod": "3.25.76"
-  },
-  "devDependencies": {
-    "@loom/host-protocol": "file:../loom-host-protocol",
-    "@types/node": "^20.0.0",
-    "ajv": "^8.17.1",
-    "typescript": "^5.4.0",
-    "vitest": "^3.0.0"
   }
 }

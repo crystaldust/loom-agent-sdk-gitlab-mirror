@@ -1,1 +1,0 @@
-{"ts":1717891210000,"sessionId":"sess-001","type":"subagent","turnId":"turn-001","useId":"use-003","agentType":"Explore","phase":"end","innerTurnCount":2,"status":"errored","executingMs":5400,"errorMessage":"subagent terminated: context limit","parentToolUseId":"use-003"}

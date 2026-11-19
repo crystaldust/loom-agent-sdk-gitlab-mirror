@@ -2,7 +2,19 @@ import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { atomicWriteFile } from './atomicWriteFile'
-import type { AdeData } from './credentials'
+
+export interface AdeData {
+  id: number
+  name?: string
+  resourceId?: number
+  adeRoleKey?: string
+  adeRoleName?: string
+  projectId?: number
+  autoModelRouter?: boolean
+  modelPoolId?: number
+  routingRevision?: string
+  models?: Array<Record<string, unknown>>
+}
 
 interface CliAccount { root: string; service: string; userId: string }
 export interface CliAdePreferences { selectedAdeId?: number; adeList: AdeData[] }

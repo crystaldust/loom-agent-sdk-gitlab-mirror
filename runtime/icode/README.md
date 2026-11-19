@@ -16,18 +16,19 @@
 
 ## 源码构建与验证
 
-交付构建使用 Bun 1.3.11 验证。先从仓库根目录运行 `npm install` 安装 Node.js 开发依赖，再在本目录执行以下命令。共享配置包使用自己的锁文件安装运行依赖，软链接指向本仓库的共享源码和 Runner 复用的进程树实现。
+交付构建使用 Bun 1.3.11 验证。先从仓库根目录运行 `npm install` 安装 Node.js 开发依赖，再在本目录执行以下命令，建立指向本仓库最小 `@loom/*` 内部源码与进程树实现的软链接。
 
 ```bash
 bun install
-npm ci --omit=dev --prefix ../packages/loom-config
 mkdir -p node_modules/@loom/icode-sdk/dist ../packages/node_modules
-for package in acp-codec binary-env config host-protocol; do
+for package in acp-codec config host-protocol; do
   link="node_modules/@loom/$package"
   test -e "$link" || ln -s "../../../packages/loom-$package" "$link"
 done
-link=../packages/node_modules/@loom
-test -e "$link" || ln -s ../../icode/node_modules/@loom "$link"
+for dep in @loom zod; do
+  link="../packages/node_modules/$dep"
+  test -e "$link" || ln -s "../../icode/node_modules/$dep" "$link"
+done
 link=node_modules/@loom/icode-sdk/dist/processTree.ts
 test -e "$link" || ln -s ../../../../../../src/processTree.ts "$link"
 ```

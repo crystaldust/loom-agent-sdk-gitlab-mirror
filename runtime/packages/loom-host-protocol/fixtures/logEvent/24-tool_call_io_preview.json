@@ -1,1 +1,0 @@
-{"ts":1717891211000,"sessionId":"sess-001","type":"tool_call","turnId":"turn-001","useId":"use-004","toolName":"Read","status":"ok","phase":"end","awaitingMs":0,"executingMs":300,"inputPreview":"{\"file_path\":\"/repo/src/index.ts\"}","resultPreview":"import { app } from \"./app\"…［已截断］","agentScope":"main"}
