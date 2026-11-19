@@ -4,6 +4,7 @@ import {
   deriveSdkStoragePathsFromAccountKey,
   inspectHomeDirReadOnly,
   normalizeAccountKeyInput,
+  realpathCanonical,
   type SdkStoragePaths,
 } from '../../../../src/internalDeps.js'
 import { ModelConfigSchema, type WireModelConfig } from '../../../../src/protocol/v1.js'
@@ -118,7 +119,13 @@ export function setDirectProviderThreadState(state: {
   const skillsDirs = state.skillsDirs && state.skillsDirs.length > 0
     ? state.skillsDirs.map((dir) => resolve(dir))
     : undefined
-  const realSkillsDirs = skillsDirs?.map((dir) => safeRealpath(dir))
+  const realSkillsDirs = skillsDirs?.map((dir) => {
+    try {
+      return realpathCanonical(dir)
+    } catch {
+      return safeRealpath(dir)
+    }
+  })
   const disablePersistence = state.disablePersistence ?? true
   const persistenceMode: DirectProviderPersistenceMode = state.persistenceMode ?? (disablePersistence ? 'disabled' : 'create_or_resume')
   const sdkPaths = resolveSdkPathsBestEffort()

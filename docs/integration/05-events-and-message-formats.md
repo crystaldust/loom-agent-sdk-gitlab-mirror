@@ -250,7 +250,7 @@ type ToolStartedEvent = EventBase & {
 ```
 
 #### `tool.progress`
-当前版本仅 `Bash` 工具在执行命令期间触发 `tool.progress`（标准输出与合并后的 stderr 增量推送）；其余 7 个内置工具不产生进度推送。
+当前版本仅 `Bash` 工具在执行命令期间触发 `tool.progress`（标准输出与合并后的 stderr 增量推送）；其余内置工具（含 `Skill`）不产生进度推送。
 
 ```ts
 type ToolProgressEvent = EventBase & {

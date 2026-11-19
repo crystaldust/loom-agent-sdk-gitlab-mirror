@@ -1104,20 +1104,25 @@ function checkSkillsAccess(
     : isPathInsideRealRoot
 
   const expanded = expandPath(path)
-  const parentReal = safeRealpath(dirname(expanded))
-  let matchedRealRoot: string | undefined
+  const resolvedExpanded = resolve(expanded)
+  const parentReal = safeRealpath(dirname(resolvedExpanded))
+  const normalizedCandidates = pathsToCheck.map((candidate) => resolve(expandPath(candidate)))
+
+  let touchesAnySkillDir = false
   for (let i = 0; i < state.skillsDirs.length; i += 1) {
     const literalRoot = state.skillsDirs[i]!
     const realRoot = state.realSkillsDirs[i]!
     const touchesSkillDir =
+      touchesRoot(resolvedExpanded, literalRoot) ||
+      touchesRoot(resolvedExpanded, realRoot) ||
       touchesRoot(parentReal, realRoot) ||
-      pathsToCheck.some((candidate) => touchesRoot(candidate, literalRoot) || touchesRoot(candidate, realRoot))
+      normalizedCandidates.some((candidate) => touchesRoot(candidate, literalRoot) || touchesRoot(candidate, realRoot))
     if (touchesSkillDir) {
-      matchedRealRoot = realRoot
+      touchesAnySkillDir = true
       break
     }
   }
-  if (!matchedRealRoot) return undefined
+  if (!touchesAnySkillDir) return undefined
   if (write) {
     return {
       behavior: 'deny',
@@ -1125,9 +1130,12 @@ function checkSkillsAccess(
       decisionReason: { type: 'other', reason: 'skillsDirs is strictly read-only' },
     }
   }
+  const resolvedReadTarget = resolveReadCandidateRealpath(resolvedExpanded)
+  const insideAnyRealRoot = (candidate: string): boolean =>
+    state.realSkillsDirs!.some((realRoot) => isPathInsideRealRoot(candidate, realRoot))
   if (
-    !isPathInsideRealRoot(safeRealpath(expanded), matchedRealRoot) ||
-    !pathsToCheck.every((candidate) => isPathInsideRealRoot(safeRealpath(candidate), matchedRealRoot!))
+    !insideAnyRealRoot(resolvedReadTarget) ||
+    !normalizedCandidates.every((candidate) => insideAnyRealRoot(resolveReadCandidateRealpath(candidate)))
   ) {
     return {
       behavior: 'deny',

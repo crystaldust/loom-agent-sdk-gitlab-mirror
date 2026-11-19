@@ -78,7 +78,7 @@ export interface SessionOptions {
 | sessionId | string | 否 | 须匹配 1 至 64 位小写字母、数字、下划线或连字符，且不能为 con/prn/aux/nul/com1-9/lpt1-9 等保留名（全平台拦截）；create_or_resume 与 disabled 省略时自动生成 UUID；resume_only 时必填 |
 | userId | string | 否 | 可选账户隔离标识；须为合法非空非纯空白 Unicode（拒绝孤立代理项、控制/零宽字符、超过 1024 字节），按精确 UTF-8 字节计算 SHA-256 隔离会话存档/锁/产物，同时共享 runtime 目录；详见专题 11 |
 | persistence | SessionPersistenceMode | 否 | 可选 create_or_resume（默认）、resume_only 或 disabled |
-| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，按目录守卫及 Bash 逐次触发一次性审批）或 bypassPermissions（免审批执行常规文件读写、目录外操作与 Bash；AskUserQuestion、.git 等 safetyCheck 敏感路径仍需审批，domainKnowledgeDir 只读与 ~/.loom 内部存储硬拒绝，POSIX root 且未设 IS_SANDBOX=1 时自动降级为 default 并告警）；详见第 06 章 |
+| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，按目录守卫及 Bash 逐次触发一次性审批）或 bypassPermissions（免审批执行常规文件读写、目录外操作与 Bash；AskUserQuestion、.git 等 safetyCheck 敏感路径仍需审批，domainKnowledgeDir 与 skillsDirs 只读及 ~/.loom 内部存储硬拒绝，POSIX root 且未设 IS_SANDBOX=1 时自动降级为 default 并告警）；详见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
 | domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
 | skillsDirs | string[] | 否 | 显式挂载的本地只读技能目录数组（1 至 16 项，先声明优先，不隐式扫描个人配置目录）；格式非法抛出 invalid_config，目录不可读或命中 Windows 非法链接抛出 skills_unavailable；配置后自动开放受控 Skill 工具与 send/run 显式触发，宿主也可通过 listSkills({ skillsDirs }) 免 Runtime 枚举 |

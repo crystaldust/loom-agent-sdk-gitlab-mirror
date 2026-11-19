@@ -8,8 +8,8 @@
 export interface AgentSession {
   readonly sessionId: string
 
-  send(input: { text: string }): Promise<{ runId: string }>
-  run(input: { text: string }): Promise<RunResult>
+  send(input: RunInput): Promise<{ runId: string }>
+  run(input: RunInput): Promise<RunResult>
   getState(): SessionState
   respond(input: InteractionResponse): Promise<ResponseReceipt>
   cancel(): Promise<{ confirmed: boolean }>
@@ -45,10 +45,12 @@ export interface SessionState {
     }>
     pendingInteraction?: PendingInteraction
     pendingInteractions: PendingInteraction[]
+    invokedSkills: InvokedSkillRef[]
     compacting: boolean
   } | null
   persistence: SessionPersistenceState
   domainKnowledge?: DomainKnowledgeStatus
+  skills?: SkillsStatus
   lastResult?: RunResult
 }
 ```

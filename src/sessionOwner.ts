@@ -291,7 +291,7 @@ function prepareOutputDirectory(dirPath: string, create = false): string | undef
   }
 }
 
-export function validateSessionOptions(options: SessionOptions) {
+export function validateSessionOptions(options: SessionOptions, homeDir?: string) {
   if (!options || typeof options.onEvent !== 'function') {
     throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
   }
@@ -329,7 +329,7 @@ export function validateSessionOptions(options: SessionOptions) {
   const domainKnowledgeDir = options.domainKnowledgeDir
     ? validateDirectoryReadable(options.domainKnowledgeDir, 'domain_knowledge_unavailable', 'domainKnowledgeDir')
     : undefined
-  const skillsDirs = validateSkillsDirsInput(options.skillsDirs)
+  const skillsDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   return {
     persistenceMode, permissionMode, sessionId, accountKey,
     model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir, skillsDirs,
@@ -492,7 +492,7 @@ export class SessionOwner implements AgentSession {
     const {
       persistenceMode, permissionMode, sessionId: requestedId, accountKey,
       model: normalizedModel, workspaceRoot, domainKnowledgeDir, skillsDirs,
-    } = validateSessionOptions(options)
+    } = validateSessionOptions(options, internalDeps?.homeDir)
     const sessionId = requestedId ?? randomUUID()
     const runtimePath = resolveRuntimePath(internalDeps?.runtimePath)
     const ripgrepPath = internalDeps?.ripgrepPath

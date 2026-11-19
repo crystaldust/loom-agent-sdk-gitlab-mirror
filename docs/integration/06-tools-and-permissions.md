@@ -27,7 +27,7 @@
 | skillsDirs 内的 Edit / Write | 直接拒绝（deny） | 严格只读守卫优先于 bypassPermissions 与所有规则，禁止模型篡改技能文件 |
 | 当前会话外置产物（tool-results 与 user-inputs） | 仅当前会话的对应子目录允许 Read，禁止 Edit/Write 与 Glob/Grep 枚举 | 优先级高于工作区与行业资料规则；涵盖持久化 artifacts/<sessionId>/ 与 disabled 模式 tmp/thread-<sessionId>.artifacts/；禁止子目录自身为符号链接或内部逃逸 |
 | 其余受保护 SDK 根目录（~/.loom/agent-sdk 与 ~/.loom/projects/agent-sdk） | 所有读写、提交（submit_result）一律拒绝；Glob/Grep 静默剔除 | 覆盖默认空间与所有 users/<accountKey>/ 子树；若在父目录如 ~ 执行 Glob/Grep，受保护子树会被静默排除过滤（可能返回空结果） |
-| 允许根目录之外的文件读取、搜索或写入 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 包括读取/写入 workspaceRoot、outputDir、domainKnowledgeDir 之外的文件（~/.loom 内部受保护状态与 Windows 非法路径仍硬拒绝）；default 下拒绝后不执行 |
+| 允许根目录之外的文件读取、搜索或写入 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 包括读取/写入 workspaceRoot、outputDir、domainKnowledgeDir、skillsDirs 之外的文件（~/.loom 内部受保护状态与 Windows 非法路径仍硬拒绝）；default 下拒绝后不执行 |
 | Glob 的 pattern 解析目录在允许目录外 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 例如 pattern 传入允许根目录以外的绝对路径匹配时，按实际解析目录判定越界；~/.loom 受保护目录仍硬拒绝 |
 | Bash（包含 ls / pwd / cat 等只读命令） | default 下每次强制单次审批（waiting_approval）；bypassPermissions 下免审直接执行（命中 safetyCheck 仍审批） | 绕过内置只读命令免审批列表；default 下每次执行均需用户单次确认；Windows 下固定禁用 Bash |
 | AskUserQuestion | 触发交互提问（waiting_input） | 通过 interaction.requested 交给宿主 UI 收集答案 |

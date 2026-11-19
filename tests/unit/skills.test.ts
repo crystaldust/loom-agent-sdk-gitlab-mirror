@@ -75,10 +75,10 @@ describe('skill frontmatter and shell syntax guards', () => {
     expect(parsed.malformed).toBe(false)
     expect(parsed.fields.get('name')).toBe('release-check')
     expect(parsed.fields.get('description')).toBe('Verify release readiness')
-    expect(parsed.fields.get('when_to_use')).toBe('Before tagging a new SDK build')
-    expect(parsed.fields.get('argument-hint')).toBe('[version]')
+    expect(parsed.fields.get('whentouse')).toBe('Before tagging a new SDK build')
+    expect(parsed.fields.get('argumenthint')).toBe('[version]')
     expect(parsed.fields.get('version')).toBe('1.2.0')
-    expect(parsed.fields.get('disable-model-invocation')).toBe('true')
+    expect(parsed.fields.get('disablemodelinvocation')).toBe('true')
     expect(parsed.disallowedKeys.sort()).toEqual([
       'agent',
       'allowed-tools',
@@ -89,6 +89,36 @@ describe('skill frontmatter and shell syntax guards', () => {
       'shell',
     ])
     expect(parsed.body).toBe('Run the checklist for $ARGUMENTS.')
+  })
+
+  it('handles inline comments, trailing whitespace on opening fence, indented --- in block scalars, and underscore keys without failing open', () => {
+    const parsed = parseSkillFrontmatter([
+      '---   ',
+      'name: safe-deploy # inline comment',
+      'description: |',
+      '  First line',
+      '  ---',
+      '  After divider inside block scalar',
+      'disable_model_invocation: true # manual only',
+      'allowed_tools: Bash # forbidden',
+      '---  ',
+      'Body text',
+    ].join('\n'))
+
+    expect(parsed.malformed).toBe(false)
+    expect(parsed.fields.get('name')).toBe('safe-deploy')
+    expect(parsed.fields.get('description')).toContain('After divider inside block scalar')
+    expect(parsed.fields.get('disablemodelinvocation')).toBe('true')
+    expect(parsed.disallowedKeys).toEqual(['allowed_tools'])
+    expect(parsed.body).toBe('Body text')
+  })
+
+  it('rejects skills with invalid disable-model-invocation boolean instead of failing open', () => {
+    const dir = makeTempDir('sdk-skills-bad-bool-')
+    writeSkill(dir, 'ambiguous', '---\ndescription: Ambiguous flag\ndisable-model-invocation: maybe\n---\nBody')
+    const scan = scanSkillsDirectories({ directories: [dir] })
+    expect(scan.status.skills).toEqual([])
+    expect(scan.status.warnings.some((w) => w.code === 'invalid_skill' && w.skillName === 'ambiguous')).toBe(true)
   })
 
   it('fails closed on unclosed YAML frontmatter', () => {
@@ -149,7 +179,7 @@ describe('skills validation, scanning, precedence, and safe loading', () => {
     const externalSkillDir = join(outside, 'escaped')
     mkdirSync(externalSkillDir, { recursive: true })
     writeFileSync(join(externalSkillDir, 'SKILL.md'), '---\ndescription: Secret outside\n---\nSECRET')
-    symlinkSync(externalSkillDir, join(dirA, 'escaped'))
+    symlinkSync(externalSkillDir, join(dirA, 'escaped'), process.platform === 'win32' ? 'junction' : 'dir')
 
     const status = await listLocalSkills({ skillsDirs: [dirA, dirB, dirA] })
     expect(status.directories).toEqual([dirA, dirB])
@@ -159,7 +189,8 @@ describe('skills validation, scanning, precedence, and safe loading', () => {
     expect(status.skills.find((s) => s.name === 'review')?.sourceDir).toBe(dirA)
     expect(status.warnings.some((w) => w.code === 'duplicate_skill' && w.skillName === 'review')).toBe(true)
     expect(status.warnings.some((w) => w.code === 'unsupported_frontmatter' && w.skillName === 'review')).toBe(true)
-    expect(status.warnings.some((w) => w.code === 'invalid_skill' && w.path?.endsWith('broken-fm/SKILL.md'))).toBe(true)
+    expect(status.warnings.some((w) => w.code === 'inline_shell_disabled' && w.skillName === 'review')).toBe(true)
+    expect(status.warnings.some((w) => w.code === 'invalid_skill' && w.path?.endsWith(join('broken-fm', 'SKILL.md')))).toBe(true)
 
     const scan = scanSkillsDirectories({ directories: [dirA, dirB], expectedRealRoots: [dirA, dirB] })
     const sysPrompt = buildSkillsSystemPrompt(scan)
@@ -202,15 +233,42 @@ describe('skills validation, scanning, precedence, and safe loading', () => {
     writeSkill(first, 'alpha', '---\ndescription: First\n---\nFirst body')
     writeSkill(second, 'alpha', '---\ndescription: Second\n---\nSecond body')
     const link = join(container, 'active')
-    symlinkSync(first, link)
+    symlinkSync(first, link, process.platform === 'win32' ? 'junction' : 'dir')
     const expectedRoot = realpathSync(link)
 
     unlinkSync(link)
-    symlinkSync(second, link)
+    symlinkSync(second, link, process.platform === 'win32' ? 'junction' : 'dir')
 
     const scan = scanSkillsDirectories({ directories: [link], expectedRealRoots: [expectedRoot] })
     expect(scan.status.status).toBe('error')
     expect(scan.status.errorMessage).toContain('changed its real path')
+  })
+
+  it('preserves literal $ sequences in ${LOOM_SKILL_DIR}, trims multibyte UTF-8 cleanly, and rejects protected SDK storage at validation time', () => {
+    const parent = makeTempDir('sdk-skills-dollar-')
+    const dollarRoot = join(parent, 'my$$&$1dir')
+    mkdirSync(dollarRoot, { recursive: true })
+    writeSkill(dollarRoot, 'dollar-skill', '---\ndescription: Dollar path test\n---\nDir is ${LOOM_SKILL_DIR}!')
+
+    const scan = scanSkillsDirectories({ directories: [dollarRoot] })
+    const loaded = loadSkillBodySafe(scan.entriesByName.get('dollar-skill')!)
+    const expectedDir = join(dollarRoot, 'dollar-skill')
+    const normalizedExpected = process.platform === 'win32' ? expectedDir.replace(/\\/g, '/') : expectedDir
+    expect(loaded.content).toContain(`Dir is ${normalizedExpected}!`)
+
+    // Multibyte CJK truncation across 48 KiB read limit must not emit U+FFFD replacement characters.
+    const cjkRoot = makeTempDir('sdk-skills-cjk-')
+    writeSkill(cjkRoot, 'cjk-huge', `---\ndescription: CJK huge\n---\n${'中'.repeat(20_000)}`)
+    const cjkScan = scanSkillsDirectories({ directories: [cjkRoot] })
+    const cjkLoaded = loadSkillBodySafe(cjkScan.entriesByName.get('cjk-huge')!)
+    expect(cjkLoaded.truncated).toBe(true)
+    expect(cjkLoaded.content).not.toContain('\uFFFD')
+
+    // Protected ~/.loom/agent-sdk dir must be rejected upfront by validateSkillsDirsInput.
+    const fakeHome = makeTempDir('sdk-skills-home-')
+    const protectedStateDir = join(fakeHome, '.loom', 'agent-sdk')
+    mkdirSync(protectedStateDir, { recursive: true })
+    expect(() => validateSkillsDirsInput([protectedStateDir], fakeHome)).toThrow(/protected SDK storage/)
   })
 })
 

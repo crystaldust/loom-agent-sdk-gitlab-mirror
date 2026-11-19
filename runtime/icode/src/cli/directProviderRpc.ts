@@ -10,9 +10,11 @@ import {
   inspectRelativeChainReadOnly,
   isValidEphemeralArtifactsLeaf,
   normalizeAccountKeyInput,
+  realpathCanonical,
   type SdkStoragePaths,
   validateSessionIdInput,
 } from '../../../../src/internalDeps.js'
+import { isProtectedSdkPath } from './directProviderState.js'
 import {
   APP_SERVER_METHODS,
   APP_SERVER_PROTOCOL_VERSION,
@@ -176,14 +178,19 @@ export function validateDirectProviderRpc(
       const seenSkillRoots = new Set<string>()
       for (const rawDir of params.skillsDirs as string[]) {
         try {
-          if (getWindowsLocalPathIssue(rawDir)) throw new Error('Expected a local directory without links')
-          if (!statSync(rawDir).isDirectory()) throw new Error('Expected a directory')
-          accessSync(rawDir, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK)
-          const realDir = realpathSync(rawDir)
-          const key = normalizeCompare(realDir)
+          const absDir = resolve(rawDir)
+          if (getWindowsLocalPathIssue(rawDir, absDir)) throw new Error('Expected a local directory without links')
+          if (!statSync(absDir).isDirectory()) throw new Error('Expected a directory')
+          accessSync(absDir, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK)
+          const realDir = realpathCanonical(absDir)
+          if (isProtectedSdkPath(absDir) || isProtectedSdkPath(realDir)) {
+            throw new Error('Configured skillsDir overlaps protected SDK storage')
+          }
+          const key = process.platform === 'win32' || process.platform === 'darwin' ? realDir.toLowerCase() : realDir
           if (seenSkillRoots.has(key)) continue
           seenSkillRoots.add(key)
-          normalizedSkillsDirs.push(realDir)
+          // Preserve absDir so turn-time rescan can detect symlink target swaps against cached realSkillsDirs.
+          normalizedSkillsDirs.push(absDir)
         } catch {
           return {
             ok: false,

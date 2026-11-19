@@ -1,5 +1,5 @@
 import { createServer, type ServerResponse } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -7,7 +7,13 @@ import { type AgentEvent, type AgentSession } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 import { readSessionMessages } from '../../src/sessionStore.js'
 
-const HOST_RUNTIME = join(process.cwd(), 'dist', 'runtime', `${process.platform}-${process.arch}`, 'loom-runtime')
+const HOST_RUNTIME = join(
+  process.cwd(),
+  'dist',
+  'runtime',
+  `${process.platform}-${process.arch}`,
+  process.platform === 'win32' ? 'loom-runtime.exe' : 'loom-runtime',
+)
 
 function writeSseEvent(res: ServerResponse, type: string, data: object): void {
   res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
@@ -188,6 +194,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('SDK controlled skills with real Runt
         expect(contextSkillsEvent.skills.status).toBe('loaded')
         expect(contextSkillsEvent.skills.skills.map((s) => s.name)).toEqual(['code-review', 'deploy-only'])
         expect(contextSkillsEvent.skills.warnings.some((w) => w.code === 'unsupported_frontmatter')).toBe(true)
+        expect(contextSkillsEvent.skills.warnings.some((w) => w.code === 'inline_shell_disabled')).toBe(true)
       }
 
       // Skill tool was advertised, model index included code-review but excluded deploy-only
@@ -200,7 +207,8 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('SDK controlled skills with real Runt
 
       // Skill body received by model had substitutions applied and did NOT create shell side-effect
       const secondReqText = JSON.stringify(requests[1])
-      expect(secondReqText).toContain(`Inspect target src/app.ts using ${reviewDir}/references/checklist.md`)
+      const normalizedReviewDir = process.platform === 'win32' ? reviewDir.replace(/\\/g, '/') : reviewDir
+      expect(secondReqText).toContain(`Inspect target src/app.ts using ${normalizedReviewDir}/references/checklist.md`)
       expect(existsSync(join(workspace, 'should-not-exist'))).toBe(false)
 
       // disable-model-invocation skill was rejected by Skill tool
@@ -300,6 +308,64 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('SDK controlled skills with real Runt
       expect(removedRes.status).toBe('failed')
       expect(removedRes.error?.code).toBe('skills_unavailable')
       expect(requests.length).toBe(countBeforeRemoved)
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  it.skipIf(process.platform === 'win32')('detects live POSIX symlink swap of a configured skillsDir between turns', async () => {
+    const { root, workspace, homeDir } = createTempFixture()
+    const v1 = join(root, 'skills-v1')
+    const v2 = join(root, 'skills-v2')
+    mkdirSync(join(v1, 'alpha'), { recursive: true })
+    mkdirSync(join(v2, 'alpha'), { recursive: true })
+    writeFileSync(join(v1, 'alpha', 'SKILL.md'), '---\ndescription: Alpha v1\n---\nV1')
+    writeFileSync(join(v2, 'alpha', 'SKILL.md'), '---\ndescription: Alpha v2\n---\nV2')
+    const link = join(root, 'current-skills')
+    symlinkSync(v1, link)
+
+    const requests: object[] = []
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST') { res.writeHead(200).end(); return }
+      let body = ''
+      for await (const chunk of req) body += chunk
+      requests.push(JSON.parse(body))
+      sendMockReply(res, { text: 'v1 ok' })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot: workspace,
+        skillsDirs: [link],
+        persistence: 'disabled',
+        model: {
+          protocol: 'anthropic-messages',
+          baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+          model: 'deepseek-chat',
+          apiKey: 'skills-test-key',
+          maxContextTokens: 64000,
+          maxOutputTokens: 4096,
+          requestTimeoutMs: 5000,
+        },
+        onEvent: () => {},
+      }, { homeDir, runtimePath: HOST_RUNTIME })
+
+      const turn1 = await session.run({ text: 'First turn on v1' })
+      expect(turn1.status).toBe('completed')
+      expect(requests.length).toBe(1)
+
+      unlinkSync(link)
+      symlinkSync(v2, link)
+
+      const turn2 = await session.run({ text: 'Second turn after symlink swap' })
+      expect(turn2.status).toBe('failed')
+      expect(turn2.error?.code).toBe('skills_unavailable')
+      expect(requests.length).toBe(1)
     } finally {
       await session?.dispose()
       server.closeAllConnections()

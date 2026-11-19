@@ -25,7 +25,6 @@ export const MAX_SKILL_SCAN_READ_BYTES = 16 * 1024
 export const MAX_SKILL_ARGS_BYTES = 16 * 1024
 
 const DISALLOWED_FRONTMATTER_KEYS = new Set([
-  'allowed-tools',
   'allowedtools',
   'hooks',
   'model',
@@ -34,6 +33,43 @@ const DISALLOWED_FRONTMATTER_KEYS = new Set([
   'agent',
   'shell',
 ])
+
+function normalizeFrontmatterKey(rawKey: string): string {
+  return rawKey.toLowerCase().replace(/[-_]/g, '')
+}
+
+function normalizeComparePath(targetPath: string): string {
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? targetPath.toLowerCase()
+    : targetPath
+}
+
+function decodeUtf8Prefix(buffer: Buffer, truncated: boolean): string {
+  if (!truncated || buffer.length === 0) {
+    return buffer.toString('utf8')
+  }
+  let end = buffer.length
+  // Walk back over trailing UTF-8 continuation bytes (10xxxxxx) to inspect the last lead byte.
+  let leadIdx = end - 1
+  while (leadIdx > 0 && (buffer[leadIdx]! & 0b1100_0000) === 0b1000_0000) {
+    leadIdx -= 1
+  }
+  const lead = buffer[leadIdx]!
+  let expectedLen = 1
+  if ((lead & 0b1000_0000) === 0) expectedLen = 1
+  else if ((lead & 0b1110_0000) === 0b1100_0000) expectedLen = 2
+  else if ((lead & 0b1111_0000) === 0b1110_0000) expectedLen = 3
+  else if ((lead & 0b1111_1000) === 0b1111_0000) expectedLen = 4
+  else {
+    // Orphan continuation or invalid lead byte at the truncated boundary: drop it.
+    end = leadIdx
+    return buffer.subarray(0, end).toString('utf8')
+  }
+  if (end - leadIdx < expectedLen) {
+    end = leadIdx
+  }
+  return buffer.subarray(0, end).toString('utf8')
+}
 
 const OPEN_READONLY_NOFOLLOW =
   typeof constants.O_NOFOLLOW === 'number'
@@ -93,20 +129,50 @@ function truncateChars(text: string, maxChars: number): string {
 
 function unquoteYamlScalar(raw: string): string {
   const trimmed = raw.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\(["\\ntr])/g, (_m, ch: string) => {
-        if (ch === 'n') return '\n'
-        if (ch === 't') return '\t'
-        if (ch === 'r') return '\r'
-        return ch
-      })
+  if (trimmed.startsWith('"')) {
+    let out = ''
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i]!
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1]!
+        if (next === 'n') out += '\n'
+        else if (next === 't') out += '\t'
+        else if (next === 'r') out += '\r'
+        else out += next
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        const trailing = trimmed.slice(i + 1).trim()
+        if (trailing === '' || trailing.startsWith('#')) {
+          return out
+        }
+        break
+      }
+      out += ch
+    }
   }
-  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1).replace(/''/g, "'")
+  if (trimmed.startsWith("'")) {
+    let out = ''
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i]!
+      if (ch === "'") {
+        if (trimmed[i + 1] === "'") {
+          out += "'"
+          i += 1
+          continue
+        }
+        const trailing = trimmed.slice(i + 1).trim()
+        if (trailing === '' || trailing.startsWith('#')) {
+          return out
+        }
+        break
+      }
+      out += ch
+    }
   }
-  return trimmed
+  // Unquoted YAML scalar: strip inline comments preceded by whitespace.
+  return trimmed.replace(/[ \t]+#.*$/, '').trim()
 }
 
 function parseOptionalBoolean(raw: string | undefined): boolean | undefined {
@@ -126,13 +192,14 @@ export interface ParsedFrontmatterResult {
 
 export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
   const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
-  if (!normalized.startsWith('---\n') && normalized !== '---') {
+  if (!/^---[ \t]*(?:\n|$)/.test(normalized)) {
     return { malformed: false, fields: new Map(), disallowedKeys: [], body: normalized }
   }
   const lines = normalized.split('\n')
   let endIdx = -1
   for (let i = 1; i < lines.length; i += 1) {
-    if (lines[i]!.trim() === '---') {
+    // Only match a column-0 closing delimiter so indented "---" inside block scalars cannot truncate frontmatter.
+    if (/^---[ \t]*$/.test(lines[i]!)) {
       endIdx = i
       break
     }
@@ -157,10 +224,10 @@ export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
       continue
     }
     const rawKey = keyMatch[1]!
-    const lowerKey = rawKey.toLowerCase()
+    const normKey = normalizeFrontmatterKey(rawKey)
     const rest = keyMatch[2]!.trim()
 
-    if (DISALLOWED_FRONTMATTER_KEYS.has(lowerKey)) {
+    if (DISALLOWED_FRONTMATTER_KEYS.has(normKey)) {
       disallowedKeys.add(rawKey)
       i += 1
       while (i < endIdx && (lines[i]!.startsWith(' ') || lines[i]!.startsWith('\t') || lines[i]!.trim() === '')) {
@@ -169,8 +236,9 @@ export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
       continue
     }
 
-    if (rest === '|' || rest === '|-' || rest === '>' || rest === '>-') {
-      const folded = rest.startsWith('>')
+    const blockIndicator = rest.replace(/[ \t]+#.*$/, '').trim()
+    if (blockIndicator === '|' || blockIndicator === '|-' || blockIndicator === '>' || blockIndicator === '>-') {
+      const folded = blockIndicator.startsWith('>')
       const blockLines: string[] = []
       i += 1
       let baseIndent: number | undefined
@@ -190,11 +258,11 @@ export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
       const value = folded
         ? blockLines.join(' ').replace(/\s+/g, ' ').trim()
         : blockLines.join('\n').trim()
-      fields.set(lowerKey, value)
+      fields.set(normKey, value)
       continue
     }
 
-    if (rest === '') {
+    if (blockIndicator === '') {
       // Skip nested blocks for unknown/unsupported keys without crashing.
       i += 1
       while (i < endIdx && (lines[i]!.startsWith(' ') || lines[i]!.startsWith('\t') || lines[i]!.trim() === '')) {
@@ -203,7 +271,7 @@ export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
       continue
     }
 
-    fields.set(lowerKey, unquoteYamlScalar(rest))
+    fields.set(normKey, unquoteYamlScalar(rest))
     i += 1
   }
 
@@ -217,9 +285,15 @@ export function parseSkillFrontmatter(raw: string): ParsedFrontmatterResult {
 }
 
 function extractFallbackDescription(body: string): string {
+  let inFence = false
   for (const rawLine of body.split('\n')) {
     const line = rawLine.trim()
-    if (!line || line.startsWith('#') || line.startsWith('```') || line.startsWith('---')) continue
+    if (line.startsWith('```') || line.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    if (!line || line.startsWith('#') || line.startsWith('---')) continue
     return line
   }
   return ''
@@ -302,7 +376,7 @@ function validateReadableDirectory(dirPath: string): { absDir: string; realDir: 
   }
 }
 
-export function validateSkillsDirsInput(raw: unknown): string[] | undefined {
+export function validateSkillsDirsInput(raw: unknown, homeDir?: string): string[] | undefined {
   if (raw === undefined) return undefined
   if (!Array.isArray(raw)) {
     throw new AgentSdkError('invalid_config', 'skillsDirs must be a non-empty array of local directory paths')
@@ -313,6 +387,7 @@ export function validateSkillsDirsInput(raw: unknown): string[] | undefined {
   if (raw.length > MAX_SKILLS_DIRS) {
     throw new AgentSdkError('invalid_config', `skillsDirs cannot exceed ${MAX_SKILLS_DIRS} directories`)
   }
+  const isProtected = createDefaultProtectedPathChecker(homeDir)
   const normalized: string[] = []
   const seenRealKeys = new Set<string>()
   for (let i = 0; i < raw.length; i += 1) {
@@ -320,11 +395,15 @@ export function validateSkillsDirsInput(raw: unknown): string[] | undefined {
     if (typeof item !== 'string' || !item.trim()) {
       throw new AgentSdkError('invalid_config', `skillsDirs[${i}] must be a non-empty directory path`)
     }
-    const { realDir } = validateReadableDirectory(item)
-    const key = process.platform === 'win32' || process.platform === 'darwin' ? realDir.toLowerCase() : realDir
+    const { absDir, realDir } = validateReadableDirectory(item)
+    if (isProtected(absDir) || isProtected(realDir)) {
+      throw new AgentSdkError('skills_unavailable', `Configured skillsDir overlaps protected SDK storage (${absDir})`)
+    }
+    const key = normalizeComparePath(realDir)
     if (seenRealKeys.has(key)) continue
     seenRealKeys.add(key)
-    normalized.push(realDir)
+    // Preserve absDir (like domainKnowledgeDir) so Runtime can detect symlink target swaps at turn time.
+    normalized.push(absDir)
   }
   return normalized
 }
@@ -389,7 +468,7 @@ function readRegularFileSafe(
       offset += n
     }
     return {
-      text: buffer.subarray(0, offset).toString('utf8'),
+      text: decodeUtf8Prefix(buffer.subarray(0, offset), offset < st.size),
       fileSize: st.size,
       bytesRead: offset,
     }
@@ -422,7 +501,11 @@ export function scanSkillsDirectories(options: {
       const mode = process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK
       accessSync(absDir, mode)
       const realRoot = realpathCanonical(absDir)
-      if (options.expectedRealRoots && options.expectedRealRoots[i] !== undefined && realRoot !== options.expectedRealRoots[i]) {
+      if (
+        options.expectedRealRoots &&
+        options.expectedRealRoots[i] !== undefined &&
+        normalizeComparePath(realRoot) !== normalizeComparePath(options.expectedRealRoots[i]!)
+      ) {
         throw new Error(`Configured skillsDir changed its real path (${absDir})`)
       }
       if (isProtected(absDir) || isProtected(realRoot)) {
@@ -580,17 +663,35 @@ export function scanSkillsDirectories(options: {
         break
       }
 
-      const whenToUse = parsed.fields.get('when_to_use') || parsed.fields.get('whentouse') || undefined
-      const argumentHint = parsed.fields.get('argument-hint') || parsed.fields.get('argumenthint') || undefined
+      if (hasInlineShellSyntax(parsed.body)) {
+        warnings.push({
+          code: 'inline_shell_disabled',
+          skillName: rawName,
+          path: skillFile,
+          message: `Detected inline shell macro syntax in skill "${rawName}"; inline execution is disabled in SDK mode`,
+        })
+      }
+
+      const rawDisableModel = parsed.fields.get('disablemodelinvocation')
+      let disableModelInvocation = false
+      if (rawDisableModel !== undefined) {
+        const parsedBool = parseOptionalBoolean(rawDisableModel)
+        if (parsedBool === undefined) {
+          warnings.push({
+            code: 'invalid_skill',
+            skillName: rawName,
+            path: skillFile,
+            message: `Skipped skill "${rawName}" with invalid boolean disable-model-invocation value "${rawDisableModel}"`,
+          })
+          continue
+        }
+        disableModelInvocation = parsedBool
+      }
+
+      const whenToUse = parsed.fields.get('whentouse') || undefined
+      const argumentHint = parsed.fields.get('argumenthint') || undefined
       const version = parsed.fields.get('version') || undefined
-      const disableModelInvocation =
-        parseOptionalBoolean(
-          parsed.fields.get('disable-model-invocation') ?? parsed.fields.get('disablemodelinvocation'),
-        ) ?? false
-      const userInvocable =
-        parseOptionalBoolean(
-          parsed.fields.get('user-invocable') ?? parsed.fields.get('userinvocable'),
-        ) ?? true
+      const userInvocable = parseOptionalBoolean(parsed.fields.get('userinvocable')) ?? true
 
       const summary: SkillSummary = {
         name: rawName,
@@ -708,7 +809,7 @@ export function loadSkillBodySafe(
 
   const normalizedSkillDir =
     process.platform === 'win32' ? entry.skillDir.replace(/\\/g, '/') : entry.skillDir
-  body = body.replace(/\$\{LOOM_SKILL_DIR\}/g, normalizedSkillDir)
+  body = body.replace(/\$\{LOOM_SKILL_DIR\}/g, () => normalizedSkillDir)
 
   const args = options?.args
   if (args !== undefined && args.length > 0) {
@@ -743,13 +844,14 @@ export async function listLocalSkills(
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new AgentSdkError('invalid_config', 'listSkills({ skillsDirs }) requires an options object with skillsDirs')
   }
-  const normalizedDirs = validateSkillsDirsInput(options.skillsDirs)
+  const normalizedDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   if (!normalizedDirs) {
     throw new AgentSdkError('invalid_config', 'listSkills({ skillsDirs }) requires a non-empty skillsDirs array')
   }
+  const expectedRealRoots = normalizedDirs.map((dir) => realpathCanonical(dir))
   const catalog = scanSkillsDirectories({
     directories: normalizedDirs,
-    expectedRealRoots: normalizedDirs,
+    expectedRealRoots,
     isProtectedPath: createDefaultProtectedPathChecker(homeDir),
   })
   if (catalog.status.status === 'error') {
