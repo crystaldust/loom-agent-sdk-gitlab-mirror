@@ -40,6 +40,7 @@
   let activeSessionInstanceId = null
   let lastSequence = 0
   let bufferedEvents = null
+  let announcedSessionInstanceId = null
   let activeUserId = null
   let previewState = null
   let liveHistoryState = null
@@ -261,6 +262,20 @@
     for (const event of events.sort((a, b) => a.sequence - b.sequence)) applyLiveEvent(event)
   }
 
+  function refreshAnnouncedSession() {
+    if (switchingSession || !announcedSessionInstanceId) return
+    const instanceId = announcedSessionInstanceId
+    announcedSessionInstanceId = null
+    if (instanceId !== activeSessionInstanceId) void returnToLiveSession(true)
+  }
+
+  function finishSessionSync(events) {
+    replaySessionEvents(events)
+    switchingSession = false
+    updateControls()
+    refreshAnnouncedSession()
+  }
+
   function restoreLiveSession({ sessionState, history, nextCursor, userId }, events, keepPreview = false) {
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
@@ -268,7 +283,8 @@
     activeUserId = userId ?? null
     const run = sessionState?.activeRun
     sessionReady = sessionState?.lifecycle === 'ready'
-    running = Boolean(run)
+    // An admission rejected after a reload only settles the old document's send promise.
+    running = Boolean(run?.userMessage)
     liveHistoryState = sessionState && nextCursor
       ? { sessionId: sessionState.sessionId, userId, nextCursor, loadingOlder: false }
       : null
@@ -294,25 +310,28 @@
     updateControls()
   }
 
-  async function returnToLiveSession() {
+  async function returnToLiveSession(keepPreview = false) {
     if (switchingSession) return
     switchingSession = true
     const events = bufferSessionEvents()
+    updateControls()
     try {
       const boot = await window.agentChat.bootstrap()
-      restoreLiveSession(boot, events)
-      if (!boot.sessionState) {
-        setStatus('当前无活跃会话', 'idle')
-      } else if (!messagesEl.hasChildNodes()) {
-        showEmptyState('当前会话就绪', '可直接输入消息开始与真实模型对话。')
+      if (keepPreview && (!boot.sessionState || boot.sessionState.sessionInstanceId === activeSessionInstanceId)) return
+      if (boot.sessionState?.sessionInstanceId !== activeSessionInstanceId) statusHintText = ''
+      restoreLiveSession(boot, events, keepPreview)
+      if (!previewState) {
+        if (!boot.sessionState) {
+          setStatus('当前无活跃会话', 'idle')
+        } else if (!messagesEl.hasChildNodes()) {
+          showEmptyState('当前会话就绪', '可直接输入消息开始与真实模型对话。')
+        }
       }
       renderSidebarHistory()
     } catch (err) {
       setStatus(`返回当前会话失败: ${err.message || err}`, 'error')
     } finally {
-      switchingSession = false
-      replaySessionEvents(events)
-      updateControls()
+      finishSessionSync(events)
     }
   }
 
@@ -522,7 +541,15 @@
   }
 
   function applyLiveEvent(ev) {
-    if (ev.sessionInstanceId !== activeSessionInstanceId || ev.sequence <= lastSequence) return
+    if (ev.sessionInstanceId !== activeSessionInstanceId) {
+      if (ev.type === 'session.state' && ev.state === 'ready') {
+        // A reload can see an empty snapshot while the previous document is opening a session.
+        announcedSessionInstanceId = ev.sessionInstanceId
+        refreshAnnouncedSession()
+      }
+      return
+    }
+    if (ev.sequence <= lastSequence) return
     lastSequence = ev.sequence
     switch (ev.type) {
       case 'session.state':
@@ -720,9 +747,7 @@
       setStatus((resuming ? '恢复历史失败: ' : '启动失败: ') + (err.message || err), 'error')
       renderSidebarHistory()
     } finally {
-      switchingSession = false
-      replaySessionEvents(events)
-      updateControls()
+      finishSessionSync(events)
     }
   }
 
@@ -1023,8 +1048,6 @@
   }).catch((err) => {
     setStatus(`初始化失败: ${err.message || err}`, 'error')
   }).finally(() => {
-    switchingSession = false
-    replaySessionEvents(bootEvents)
-    updateControls()
+    finishSessionSync(bootEvents)
   })
 })()

@@ -121,6 +121,7 @@ stateDiagram-v2
 
 - 同步返回独立快照。`sessionInstanceId` 标识当前 SDK 实例，`sequence` 是该实例最新已发布的事件序号，初始为 0。
 - `activeRun` 提供接纳后的用户消息、已收到的助手文本、运行中工具的入参与末尾最多 1000 字符的进度预览，以及按到达顺序排列的全部 `pendingInteractions`。`pendingInteraction` 是第一项的兼容字段。历史正文通过宿主展示缓存或历史 API 获取。
+- 持久化轮次在等待准入时也可能占用 `activeRun`，此时尚无 `userMessage`。窗口重载后以 `userMessage` 或后续的 `run.state(started)` 确认为已接纳。准入失败通过发起调用的 Promise 报告。
 
 ### 3.3 `session.cancel()`
 
@@ -136,7 +137,7 @@ stateDiagram-v2
 ### 3.4 `session.dispose()`
 
 1. **单飞入口**：首次调用**同步将 `lifecycle` 设为 `'closed'`** 并立刻拒绝后续 `send()`；重复并发调用共享同一回收 Promise；若同时伴随子进程异常退出，SDK 先收敛退出处理并阻止再发 `'unavailable'`，再清理临时目录与租约。
-2. **终止在途 Run**：如仍有 `activeRun`，先撤销全部挂起交互（`reason: 'session_disposed'`），再交付唯一终态 `run.completed(status='interrupted', error.code='session_closed')`。
+2. **终止在途 Run**。先撤销该轮的挂起交互。已接纳的轮次交付 `run.completed(status='interrupted', error.code='session_closed')`，尚未接纳的轮次以 `session_closed` 拒绝原调用。
 3. **优雅退场与强制回收时序**：
    - **Linux / macOS（最坏约 9 秒）**：`thread/stop`（最多 `1.5s`）-> 关闭 `stdin` 等待整棵进程树退出（最多 `5s`）-> 对 `-pid` 进程组发 `SIGTERM`（最多 `2s`）-> 升级 `SIGKILL` 确认退出（最多 `0.5s`）。
    - **Windows（最坏约 5.5 秒）**：依赖 `process.env.SystemRoot` 调用 `taskkill.exe /PID <pid> /T /F` 强制清理整棵子进程树并等待确认退出。
@@ -148,7 +149,7 @@ stateDiagram-v2
 
 ### 3.6 单会话托管器
 
-`createSessionManager()` 在主进程维护单个当前会话。`replaceSession(options)` 创建或显式换会话，`resumeSession(options)` 同时返回恢复会话与历史首页。两者共用门控，并发切换或已有在途轮次时返回 `session_busy`。`getSession()` 提供当前可用实例，`closeSession()` 显式回收当前实例并允许下次打开。`dispose()` 关闭托管器，等待已受理的创建或续聊以及进程清理。清理失败时允许重复调用。
+`createSessionManager()` 在主进程维护单个当前会话。`replaceSession(options)` 创建或显式换会话，`resumeSession(options)` 同时返回恢复会话与历史首页。两者共用门控，并发切换或已有在途轮次时返回 `session_busy`。替换前预检配置，包括新建 `outputDir` 所需的父目录权限。`getSession()` 提供当前可用实例，`closeSession()` 显式回收当前实例并允许下次打开。`dispose()` 关闭托管器，等待已受理的创建或续聊以及进程清理。清理失败时允许重复调用。
 
 ## 4. 宿主异常崩溃保护机制
 

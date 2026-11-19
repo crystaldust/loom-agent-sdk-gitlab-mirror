@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { AppServerClient } from './appServerClient.js'
 import { buildIsolatedRuntimeEnv, buildMaintenanceRuntimeEnv, normalizeBaseUrl } from './env.js'
 import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
@@ -241,20 +241,41 @@ function validateDirectoryReadable(dirPath: string, errorCode: AgentErrorCode, l
   }
 }
 
+function checkOutputDirectoryParent(path: string): void {
+  let parent = dirname(path)
+  for (;;) {
+    const entry = lstatSync(parent, { throwIfNoEntry: false })
+    if (entry) {
+      const stat = entry.isSymbolicLink() ? statSync(parent) : entry
+      if (!stat.isDirectory()) {
+        throw new AgentSdkError('invalid_config', `outputDir parent is not a directory: ${parent}`)
+      }
+      accessSync(parent, constants.W_OK | constants.X_OK)
+      return
+    }
+    const next = dirname(parent)
+    if (next === parent) throw new AgentSdkError('invalid_config', `outputDir has no existing parent: ${path}`)
+    parent = next
+  }
+}
+
 function prepareOutputDirectory(dirPath: string, create = false): string | undefined {
   const abs = resolve(dirPath)
   try {
     const pathIssue = getWindowsLocalPathIssue(dirPath)
     if (pathIssue) throw new AgentSdkError('invalid_config', `outputDir: ${pathIssue}`)
     if (create) mkdirSync(abs, { recursive: true })
-    const st = lstatSync(abs)
-    if (st.isSymbolicLink() || !st.isDirectory()) {
+    const st = lstatSync(abs, { throwIfNoEntry: false })
+    if (!st && !create) {
+      checkOutputDirectoryParent(abs)
+      return undefined
+    }
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
       throw new AgentSdkError('invalid_config', `outputDir is not a real directory: ${abs}`)
     }
-    accessSync(abs, constants.R_OK | constants.W_OK)
+    accessSync(abs, constants.R_OK | constants.W_OK | constants.X_OK)
     return realpathCanonical(abs)
   } catch (err) {
-    if (!create && (err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     if (err instanceof AgentSdkError) throw err
     throw new AgentSdkError('invalid_config', `outputDir is not writable: ${abs}`, err)
   }

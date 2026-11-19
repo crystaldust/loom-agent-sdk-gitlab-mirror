@@ -17,14 +17,14 @@ SDK 负责由自身会话状态、轮次终态、日志锁和 Runtime 进程决�
 
 ## 2. 在途状态恢复
 
-基线版本的快照只暴露首条挂起交互和在途工具标识。[SessionOwner 快照](../../src/sessionOwner.ts#L846)提供在途状态，[Electron 恢复路径](../../examples/electron/renderer.js#L264)将其与宿主的展示历史合并。
+基线版本的快照只暴露首条挂起交互和在途工具标识。[SessionOwner 快照](../../src/sessionOwner.ts#L867)提供在途状态，[Electron 恢复路径](../../examples/electron/renderer.js#L279)将其与宿主的展示历史合并。
 
 - 在 `SessionState.activeRun` 中提供接纳后可用的 `userMessage`、当前轮次的 `assistantMessages`、运行中工具的参数和有界进度预览，以及全部 `pendingInteractions`。消息和工具分别沿用 `messageId` 和 `toolUseId`。助手最终全文覆盖同 ID 的增量文本。交互按请求到达顺序返回，`pendingInteraction` 保持为首项，无挂起时 `pendingInteractions` 返回空数组。
 - 在现有 `run.state` 的 `started` 事件携带与快照同形的 `userMessage`，包含 `messageId` 和 `text`。用户消息沿用现有日志 `turn.started.messageId` 与 `runId` 一致的约定。Electron 示例在接纳后展示该消息，发送失败时由界面提示并按需回填输入。
 - 为每个 SDK 会话实例分配独立的 `sessionInstanceId`。公开事件携带实例标识和从 1 开始的递增 `sequence`，快照同样携带实例标识及最后已反映的事件序号，初始为 0。事件派发前完成对应状态更新，`getState()` 返回独立副本。
 - 渲染层在请求快照或切换会话前开始缓冲事件。主进程在同一个同步步骤捕获展示历史与 SDK 快照。渲染层按消息 ID 合并快照及展示历史，以 IPC 响应绑定实例，然后按序应用该实例序号大于快照的事件。主进程缓存已接纳的用户消息和已完成的助手消息，避免在取快照前轮次刚结束时丢失正文。
 
-**验收** 删除[主进程发送逻辑](../../examples/electron/main.ts#L496)中的临时消息记录、回绑和回滚，以及[渲染层发送逻辑](../../examples/electron/renderer.js#L954)中的 `localMsgSeq` 和对应 DOM 节点回绑。刷新和[返回实时会话](../../examples/electron/renderer.js#L297)共用 SDK 快照恢复路径，显示所有挂起审批或提问、正在输出的文本和运行中的工具。覆盖快照应答到达前收到新事件、取快照前轮次刚结束、同一 `sessionId` 替换实例三种情况，界面正文和交互卡片各出现一次，刷新期间在途轮次继续执行。
+**验收** 删除[主进程发送逻辑](../../examples/electron/main.ts#L497)中的临时消息记录、回绑和回滚，以及[渲染层发送逻辑](../../examples/electron/renderer.js#L979)中的 `localMsgSeq` 和对应 DOM 节点回绑。刷新和[返回实时会话](../../examples/electron/renderer.js#L313)共用 SDK 快照恢复路径，显示全部挂起交互、在途文本和运行中的工具。验证快照应答前收到新事件、取快照前轮次刚结束及同 ID 替换实例时的去重。另覆盖尚未接纳的轮次和会话创建中的空快照，确保窗口重载后能恢复操作。
 
 ## 3. 单轮结果等待
 
@@ -34,7 +34,7 @@ SDK 负责由自身会话状态、轮次终态、日志锁和 Runtime 进程决�
 - 已接纳的轮次以现有唯一终态产生的 `RunResult` 结算，结果与 `run.completed` 一致，包括完成、失败、取消和中断。持久化轮次遇到传输中断时，复用 SDK 的日志核对结果和既有终态判定。
 - 人工交互继续通过 `onEvent` 发送并通过 `respond()` 回填。接入方负责响应交互或按产品策略发起 `cancel()`，也可通过 `dispose()` 关闭会话。`run()` 随实际轮次终态结算，取消的确认语义沿用现有契约。
 
-**验收** 用 `run()` 替换 [Electron 冒烟脚本](../../examples/electron/main.ts#L676)中查找 `run.completed` 的计时器和轮询循环。通过示例 IPC 转发调用并返回结果，独立断言流式事件及其轮次归属。[README 示例](../../README.md#L33)直接等待 `run()`，删掉手写的终态 Promise。覆盖快速完成、并发拒绝、准入前异常、准入后取消和 Runtime 退出，Promise 与事件语义一致。
+**验收** 用 `run()` 替换 [Electron 冒烟脚本](../../examples/electron/main.ts#L716)中查找 `run.completed` 的计时器和轮询循环。通过示例 IPC 转发调用并返回结果，独立断言流式事件及其轮次归属。[README 示例](../../README.md#L33)直接等待 `run()`，删掉手写的终态 Promise。覆盖快速完成、并发拒绝、准入前异常、准入后取消和 Runtime 退出，Promise 与事件语义一致。
 
 ## 4. 续聊并返回历史首页
 
@@ -44,7 +44,7 @@ SDK 负责由自身会话状态、轮次终态、日志锁和 Runtime 进程决�
 2. SDK 在交付会话及发送可用通知前，从该 Runtime 持锁的同一份日志读取首页。以 Runtime 确认的 `logId` 校验日志身份，并沿用账户、路径及文件句柄的既有校验。成功后一起交付会话实例、轮次和游标。
 3. 任一步失败时由 SDK 回收已启动的 Runtime 和租约，对外返回失败。若回收失败，SDK 保留清理引用以便重试，并报告清理错误。既有只读预览仍调用 `getSessionMessages()`，按需读取历史。
 
-**验收** 删掉[渲染层续聊](../../examples/electron/renderer.js#L934)的预读和[主进程显式续聊](../../examples/electron/main.ts#L274)的二次读页，一次续聊只读取一次展示首页。确认崩溃遗留轮次在首页显示为 `interrupted`，游标可以继续向前分页。覆盖同 ID 重建导致的日志身份变化、占用冲突及首页读取失败，确认恢复结果来自实际打开的日志，失败后可以再次打开会话。
+**验收** 删掉[渲染层续聊](../../examples/electron/renderer.js#L959)的预读和[主进程显式续聊](../../examples/electron/main.ts#L275)的二次读页。通过窗口从历史预览继续对话，确认首页消息各出现一次，且点击继续时无需额外的历史页 IPC。确认崩溃遗留轮次在首页显示为 `interrupted`，游标可继续向前分页。覆盖日志身份变化、占用冲突和读取失败，确认结果来自实际打开的日志，失败后可再次打开会话。
 
 ## 5. 最小会话托管
 
@@ -62,7 +62,7 @@ SDK 负责由自身会话状态、轮次终态、日志锁和 Runtime 进程决�
 - `dispose()` 先切换为关闭状态，拒绝新的生命周期操作。已受理的创建或续聊若在关闭开始后才产生实例，由托管器负责回收，原调用收到 `session_closed`。并发 `dispose()` 共享一次清理。确认子进程退出后才释放托管引用，回收失败时向调用方报告，允许再次调用 `dispose()` 重试。
 - 继续使用 SDK 既有的账户和日志锁。宿主定义何时替换、关闭或删除历史，主动删档沿用现有 `deletePersistedSession()` 及其活跃锁保护。
 
-**验收** 删掉 [Electron 主进程](../../examples/electron/main.ts#L274)的 `sessionCreation`、手动释放旧实例和清理创建 Promise 的分支。[退出处理](../../examples/electron/main.ts#L941)保留应用自身的退出流程，其 SDK 会话清理只调用并等待 `manager.dispose()`。覆盖连续切换、在途轮次被请求替换、启动失败、创建中退出、重复退出和回收失败。用真实 Runtime 核对成功退出后子进程已结束，原日志锁可重新获得。
+**验收** 删掉 [Electron 主进程](../../examples/electron/main.ts#L275)的 `sessionCreation`、手动释放旧实例和清理创建 Promise 的分支。[退出处理](../../examples/electron/main.ts#L1003)保留应用自身的退出流程，其 SDK 会话清理只调用并等待 `manager.dispose()`。覆盖连续切换、在途轮次被请求替换、配置预检失败、启动失败、创建中退出、重复退出和回收失败。用真实 Runtime 核对成功退出后子进程已结束，原日志锁可重新获得。
 
 ## 6. 交付验收
 

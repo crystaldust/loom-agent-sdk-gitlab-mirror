@@ -12,18 +12,17 @@
 
 ## 安装与刷新交付包
 
-示例通过本地文件依赖引用 `dist/delivery/loom-agent-sdk-0.1.0.tgz`：
+首次安装和每次替换交付包时，都显式安装当前生成的本地 `.tgz`。
 
 ```bash
 # 在仓库根目录先生成交付包（如已生成可跳过）
 npm run pack:delivery
 
-# 首次按当前 package-lock.json 安装依赖
 cd examples/electron
-npm ci
+npm install --no-save --package-lock=false ../../dist/delivery/loom-agent-sdk-0.1.0.tgz
 ```
 
-> 重要提示：每次重新运行 `npm run pack:delivery` 或替换新版 `.tgz` 后，版本号若未变化，仅跑普通 `npm install` 不会自动重解包本地 `.tgz`，而直接跑 `npm ci` 会因锁文件 `integrity` 哈希不匹配报错。请改用 **`npm install ../../dist/delivery/loom-agent-sdk-0.1.0.tgz`**（Windows 下用 `..\..\dist\delivery\loom-agent-sdk-0.1.0.tgz`）刷新包内容与锁文件。
+命令直接使用本次构建的归档，并保留仓库里的依赖清单和锁文件。锁文件可能记录同版本旧归档的完整性摘要。
 
 ## 运行方式
 
@@ -60,8 +59,9 @@ npm run start:smoke
 
 - 用独立的 IPC 断言验证流式增量，并等待 `run()` 返回终态。
 - 窗口在文本输出和并行提问时重载，核对文本、运行中工具、全部提问卡片和已处理回执。
+- 验证准入前快照、以及空快照回包前后收到新实例就绪事件时的窗口恢复。
 - 用同一个 `sessionId` 替换实例，核对旧实例事件被丢弃。
-- 核对继续对话的首页、游标翻页、账户隔离、只读预览和释放后删除。
+- 从历史预览点击继续，核对首页消息各出现一次且没有额外历史页请求。验证游标翻页、账户隔离和释放后删除。
 
 ## 历史与凭证存储特性
 

@@ -57,7 +57,8 @@ let liveChat: { session: AgentSession; sessionInstanceId: string; history: Map<s
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
 let releaseSmokeStream: (() => void) | undefined
-let beforeSmokeBootstrapReply: (() => Promise<void>) | undefined
+let beforeSmokeBootstrapReply: ((view: SessionView) => Promise<void>) | undefined
+let smokeHistoryPageReads = 0
 let quitting = false
 let quitCode = 0
 const smokeMode = process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
@@ -444,7 +445,7 @@ function registerIpc(): void {
     if (beforeSmokeBootstrapReply) {
       const action = beforeSmokeBootstrapReply
       beforeSmokeBootstrapReply = undefined
-      await action()
+      await action(view)
     }
     return view
   })
@@ -536,6 +537,7 @@ function registerIpc(): void {
       if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
         throw new Error('Expected non-empty sessionId')
       }
+      if (smokeMode) smokeHistoryPageReads++
       return getSessionMessages(options)
     },
   )
@@ -590,8 +592,21 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   const pendingTwo = 'document.querySelectorAll("#messages [data-interaction-id]").length === 2'
 
   const first = await configureSession(options, false)
+  beforeSmokeBootstrapReply = async ({ sessionState }) => {
+    if (!sessionState) throw new Error('Missing session for pre-admission snapshot')
+    // A rejected admission settles the old page's IPC promise without a live event.
+    sessionState.persistence.mode = 'create_or_resume'
+    sessionState.activeRun = {
+      runId: 'unadmitted-smoke-run', status: 'running', assistantMessages: [],
+      activeTools: [], compacting: false, pendingInteractions: [],
+    }
+  }
   await reload()
-  await waitForSmokeUi(window, '!document.getElementById("sendBtn").disabled', 'live session attached')
+  await waitForSmokeUi(window, [
+    '!document.getElementById("sendBtn").disabled',
+    '!document.getElementById("newSessionBtn").disabled',
+    'document.getElementById("cancelBtn").disabled',
+  ].join(' && '), 'pre-admission snapshot does not lock controls after reload')
   const session = requireSession()
   const runResult = session.run({ text: smokeReloadPrompt })
   void runResult.catch(() => {}) // The renderer may fail before reaching the result await below.
@@ -646,7 +661,32 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     ].join(' && '), 'replacement events delivered')
     const staleShown = await window.webContents.executeJavaScript('document.getElementById("messages").textContent.includes("Stale instance event")')
     if (staleShown) throw new Error('Renderer displayed an event from the previous session instance')
-    console.log('ELECTRON_RELOAD_RESULT:', JSON.stringify({ partialText: true, restoredInteractions: 2, bufferedResolution: true, staleEventRejected: true }))
+
+    const canSend = '!document.getElementById("sendBtn").disabled'
+    for (const readyBeforeReply of [true, false]) {
+      await manager.closeSession()
+      beforeSmokeBootstrapReply = async ({ sessionState }) => {
+        if (sessionState) throw new Error('Expected an empty bootstrap snapshot before opening a session')
+        if (readyBeforeReply) {
+          await configureSession(options, false)
+          // SessionOwner emits ready on a timer registered during startup.
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        }
+      }
+      await reload()
+      if (!readyBeforeReply) {
+        await waitForSmokeUi(window, [
+          'document.getElementById("sendBtn").disabled',
+          '!document.getElementById("newSessionBtn").disabled',
+        ].join(' && '), 'empty snapshot applied before ready')
+        await configureSession(options, false)
+      }
+      await waitForSmokeUi(window, canSend, readyBeforeReply ? 'buffered ready reattaches' : 'late ready reattaches')
+    }
+    console.log('ELECTRON_RELOAD_RESULT:', JSON.stringify({
+      preAdmissionControlsReady: true, partialText: true, restoredInteractions: 2,
+      bufferedResolution: true, staleEventRejected: true, bufferedReadyReattached: true, lateReadyReattached: true,
+    }))
   } finally {
     beforeSmokeBootstrapReply = undefined
     releaseSmokeStream?.()
@@ -790,12 +830,30 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           () => document.getElementById('messages').textContent.includes('History turn 1'),
           'older history turn loaded in DOM',
         );
+        const previousInstance = (await window.agentChat.getState()).sessionInstanceId;
+        const resumeButton = Array.from(document.querySelectorAll('.preview-banner button'))
+          .find((button) => button.textContent === '继续该会话');
+        resumeButton.click();
+        await waitForDom(
+          () => !document.getElementById('sendBtn').disabled &&
+            document.getElementById('sessionStatusText').textContent.startsWith('已恢复会话') &&
+            !document.querySelector('.preview-banner'),
+          'continue from preview with resumed page',
+        );
+        const continuedState = await window.agentChat.getState();
+        const messageTexts = Array.from(document.querySelectorAll('#messages .msg'))
+          .map((node) => node.textContent);
+        const expectedTexts = [...resumed.history.map((message) => message.text), 'History turn 3 after resume', histTurn3.text];
         const uiCheck = {
           bodyBackground: getComputedStyle(document.body).backgroundColor,
           hasSessionIdInput: Boolean(document.getElementById('sessionIdInput')),
           hasTurn1: document.getElementById('messages').textContent.includes('History turn 1'),
           hasTurn2: document.getElementById('messages').textContent.includes('History turn 2'),
           hasTurn3: document.getElementById('messages').textContent.includes('History turn 3 after resume'),
+          continuedFromPreview: continuedState.persistence.mode === 'resume_only' &&
+            continuedState.sessionInstanceId !== previousInstance,
+          resumedPageShownOnce: messageTexts.length === expectedTexts.length &&
+            expectedTexts.every((text, index) => messageTexts[index] === text),
         };
 
         await window.agentChat.configure({
@@ -866,6 +924,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     !ui.hasTurn1 ||
     !ui.hasTurn2 ||
     !ui.hasTurn3 ||
+    !ui.continuedFromPreview ||
+    !ui.resumedPageShownOnce ||
     hc.turn1Status !== 'completed' ||
     hc.turn2Status !== 'completed' ||
     hc.turn3Status !== 'completed' ||
@@ -893,6 +953,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
   ) {
     throw new Error(`Electron smoke check failed: ${JSON.stringify(result)}`)
   }
+  // The only history-page IPC reads are the two explicit pages, preview, and its older page.
+  if (smokeHistoryPageReads !== 4) throw new Error(`Unexpected history page IPC reads: ${smokeHistoryPageReads}`)
   console.log('ELECTRON_SMOKE_RESULT:', JSON.stringify(result))
   if (smokeDirectory && mockServerUrl) {
     await checkInFlightReload(mainWindow, join(smokeDirectory, 'workspace'), mockServerUrl)

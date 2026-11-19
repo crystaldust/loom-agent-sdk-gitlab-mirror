@@ -74,6 +74,8 @@ export interface EventBase {
 
 同一个 `sessionId` 可在续聊、重建或不同账户下使用，实例标识用于隔离各次打开的事件。序号用于快照衔接，历史游标仍由历史接口提供。Electron 示例的实际接线见 [10. Electron IPC 接线与目标环境验收](10-electron-ipc-and-deployment.md)。
 
+窗口在会话创建期间重载时，首次请求可能得到空快照。收到尚未绑定实例的 `session.state(ready)` 后可重新请求主进程快照，以返回的实例标识绑定界面。
+
 ## 5. 全量 `AgentEvent` 类型与 JSON 载荷参考
 
 ### 5.1 会话与运行态事件
