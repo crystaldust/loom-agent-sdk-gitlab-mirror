@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNoEmbeddedSourceMaps } from './runtime-sourcemap.mjs'
-import { DELIVERY_TARGETS, REQUIRED_INTEGRATION_DOCS, RUNTIME_TARGETS } from './runtime-targets.mjs'
+import {
+  DELIVERY_TARGETS,
+  FORBIDDEN_INTERNAL_DOMAINS,
+  REQUIRED_INTEGRATION_DOCS,
+  RUNTIME_TARGETS,
+} from './runtime-targets.mjs'
 import {
   assertDeliveryVersionUpgradeReady,
   assertVersionSync,
@@ -172,6 +177,13 @@ try {
       }
       if (/\.(?:js|ts)$/.test(entry) && /[#@]\s*source(?:Mapping)?URL\s*=/.test(content.toString('utf8'))) {
         throw new Error(`Delivery member contains source-map metadata: ${entry}`)
+      }
+      if (platform || /\.(?:js|cjs|mjs)$/.test(entry)) {
+        const lower = text.toLowerCase()
+        const leakedDomains = FORBIDDEN_INTERNAL_DOMAINS.filter((domain) => lower.includes(domain))
+        if (leakedDomains.length > 0) {
+          throw new Error(`Delivery member leaks internal/staging domains (${leakedDomains.join(', ')}): ${entry}`)
+        }
       }
     }
     copyFileSync(join(unpacked, 'package', 'docs', 'integration.md'), join(staged, 'INTEGRATION.md'))

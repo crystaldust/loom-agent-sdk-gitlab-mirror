@@ -89,6 +89,14 @@
       white-space: nowrap;
     }
 
+    .badge[hidden] { display: none; }
+
+    .badge.permission-bypass {
+      color: #9a3412;
+      background: #fff7ed;
+      border-color: #fed7aa;
+    }
+
     .badge.ok {
       background: var(--ok-soft);
       color: #15803d;
@@ -126,7 +134,7 @@
       gap: 6px;
     }
 
-    .account-row input {
+    .account-row select {
       flex: 1;
       min-width: 0;
       padding: 6px 8px;
@@ -139,8 +147,11 @@
       transition: border-color 0.15s, box-shadow 0.15s;
     }
 
-    .account-row input:focus,
-    .field input:focus {
+    .account-row select:focus,
+    .field input:focus,
+    .field select:focus,
+    .field textarea:focus,
+    .skill-controls :is(select, input):focus {
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
     }
@@ -376,25 +387,66 @@
       white-space: nowrap;
     }
 
-    /* ── Collapsible Settings Drawer ── */
+    /* ── Settings Drawer ── */
     .settings-drawer {
-      background: var(--sidebar-bg);
-      border-bottom: 1px solid var(--border);
-      padding: 14px 20px;
+      position: fixed;
+      inset: 0 0 0 auto;
+      width: min(420px, 100%);
+      height: 100%;
+      max-width: none;
+      max-height: none;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      border: 0;
+      border-left: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: -12px 0 36px rgb(15 23 42 / 0.14);
+    }
+
+    .settings-drawer[open] {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      animation: settings-enter 180ms ease-out;
     }
 
-    .settings-drawer.is-collapsed {
-      display: none;
+    .settings-drawer::backdrop {
+      background: rgb(15 23 42 / 0.35);
     }
 
-    .settings-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    @keyframes settings-enter {
+      from { transform: translateX(100%); }
+      to { transform: translateX(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .settings-drawer[open] { animation: none; }
+    }
+
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       gap: 10px;
-      align-items: end;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .settings-header h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .settings-fields {
+      display: flex;
+      flex: 1 1 auto;
+      flex-direction: column;
+      gap: 14px;
+      min-height: 0;
+      padding: 18px 20px;
+      overflow-y: auto;
     }
 
     .field {
@@ -406,7 +458,11 @@
       color: var(--text-secondary);
     }
 
-    .field input {
+    .field input,
+    .field select,
+    .field textarea,
+    .skill-controls select,
+    .skill-controls input {
       padding: 7px 10px;
       border-radius: 7px;
       border: 1px solid var(--border-strong);
@@ -417,13 +473,57 @@
       transition: border-color 0.15s, box-shadow 0.15s;
     }
 
-    .settings-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
+    .skill-settings {
+      display: grid;
+      gap: 6px;
     }
+
+    .skill-settings textarea {
+      font: inherit;
+      resize: vertical;
+    }
+
+    .skill-settings-actions,
+    .skill-controls:not([hidden]) {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .skill-feedback {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+      white-space: pre-line;
+    }
+
+    .permission-options {
+      display: grid;
+      gap: 6px;
+    }
+
+    .permission-warning { color: #9a3412; }
+
+    .settings-footer {
+      display: grid;
+      gap: 10px;
+      padding: 14px 20px;
+      border-top: 1px solid var(--border);
+    }
+
+    .settings-feedback {
+      margin: 0;
+      max-height: 6em;
+      overflow: auto;
+      overflow-wrap: anywhere;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+
+    .settings-feedback:empty { display: none; }
+    .settings-feedback.is-error { color: var(--danger); }
 
     .checkbox-label {
       display: inline-flex;
@@ -438,6 +538,8 @@
     .settings-buttons {
       display: flex;
       gap: 8px;
+      justify-content: flex-end;
+      flex-wrap: wrap;
       align-items: center;
     }
 
@@ -523,6 +625,77 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-bottom-left-radius: 4px;
+    }
+
+    .msg-copy {
+      position: relative;
+      display: block;
+      width: 28px;
+      height: 28px;
+      margin: 3px 0 0 auto;
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      opacity: 0.78;
+      cursor: pointer;
+    }
+
+    .msg-copy:hover,
+    .msg-copy:focus-visible {
+      background: color-mix(in srgb, currentColor 12%, transparent);
+      opacity: 1;
+    }
+
+    .msg-copy:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 1px;
+    }
+
+    .msg-copy::before,
+    .msg-copy::after {
+      position: absolute;
+      width: 10px;
+      height: 10px;
+      border: 1.5px solid currentColor;
+      border-radius: 2px;
+      content: '';
+    }
+
+    .msg-copy::before {
+      top: 7px;
+      left: 7px;
+      clip-path: polygon(0 0, 100% 0, 100% 40%, 40% 40%, 40% 100%, 0 100%);
+    }
+
+    .msg-copy::after {
+      top: 11px;
+      left: 11px;
+    }
+
+    .msg-copy[data-state]::before {
+      content: none;
+    }
+
+    .msg-copy[data-state="copied"]::after {
+      top: 8px;
+      left: 10px;
+      width: 7px;
+      height: 12px;
+      border-width: 0 2px 2px 0;
+      border-radius: 0;
+      transform: rotate(45deg);
+    }
+
+    .msg-copy[data-state="error"]::after {
+      inset: 0;
+      width: auto;
+      height: auto;
+      border: 0;
+      content: '!';
+      font-weight: 700;
+      line-height: 28px;
     }
 
     .msg.system {
@@ -619,6 +792,18 @@
       align-items: center;
       flex-shrink: 0;
     }
+
+    .skill-controls {
+      margin-bottom: 8px;
+    }
+
+    .skill-controls :is(select, input) {
+      max-width: 100%;
+    }
+
+    .skill-controls .skill-feedback {
+      flex-basis: 100%;
+    }
   </style>
 </head>
 <body>
@@ -632,14 +817,17 @@
       <button id="newSessionBtn" class="btn-primary btn-block">+ 新建会话</button>
 
       <div class="account-box">
-        <div class="account-label">
-          <span>账户隔离 (User ID)</span>
-          <span id="accountScopeBadge" class="badge">默认空间</span>
-        </div>
+        <label class="account-label" for="userSelect">账户隔离 (User ID)</label>
         <div class="account-row">
-          <input id="userIdInput" type="text" placeholder="留空走默认，如 alice" />
-          <button id="switchUserBtn" class="btn-secondary btn-sm">切换</button>
+          <select id="userSelect"><option value="">default</option></select>
+          <button id="addUserBtn" type="button" class="btn-secondary btn-sm" aria-label="添加用户">+</button>
+          <button id="removeUserBtn" type="button" class="btn-secondary btn-sm" aria-label="从列表移除当前用户" title="从列表移除，保留聊天历史" disabled>−</button>
         </div>
+        <form id="addUserForm" hidden>
+          <label class="field">User ID<input id="newUserIdInput" required /></label>
+          <button type="submit" class="btn-primary btn-xs">添加</button>
+          <button id="cancelAddUserBtn" type="button" class="btn-secondary btn-xs">取消</button>
+        </form>
       </div>
 
       <div class="sidebar-section-header">
@@ -658,29 +846,56 @@
         </div>
         <div class="topbar-right">
           <span id="usageText">Tokens: 0 in / 0 out</span>
-          <button id="toggleCfgBtn" class="btn-secondary btn-sm">配置 ▾</button>
+          <span id="permissionModeBadge" class="badge" title="当前会话实际生效的权限模式" hidden></span>
+          <button id="toggleCfgBtn" class="btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="settingsDrawer" aria-expanded="false">配置</button>
           <button id="connectBtn" class="btn-primary btn-sm">启动会话</button>
         </div>
       </header>
 
-      <section id="settingsDrawer" class="settings-drawer">
-        <div class="settings-grid">
+      <dialog id="settingsDrawer" class="settings-drawer" aria-labelledby="settingsTitle">
+        <header class="settings-header">
+          <h2 id="settingsTitle">会话配置</h2>
+          <button id="closeCfgBtn" class="btn-ghost btn-sm" aria-label="关闭配置" autofocus>关闭</button>
+        </header>
+        <div class="settings-fields">
           <label class="field">Base URL<input id="baseUrlInput" type="text" /></label>
           <label class="field">Model<input id="modelInput" type="text" /></label>
           <label class="field">API Key<input id="apiKeyInput" type="password" placeholder="填写 API Key" /></label>
           <label class="field">工作区目录<input id="workspaceInput" type="text" /></label>
+          <div class="permission-options">
+            <label class="field">权限模式
+              <select id="permissionModeInput" aria-describedby="permissionModeHint permissionModeWarning">
+                <option value="default">按需审批（默认）</option>
+                <option value="bypassPermissions">免审批</option>
+              </select>
+            </label>
+            <p id="permissionModeHint" class="skill-feedback">仅在下一次启动或继续会话时生效。</p>
+            <p id="permissionModeWarning" class="skill-feedback permission-warning" hidden>目录外的常规文件操作和 Bash 可直接执行。请仅在受控环境中使用。</p>
+          </div>
           <label class="field">行业资料目录 (可选)<input id="dkInput" type="text" /></label>
+          <div class="skill-settings">
+            <label class="field">只读技能目录（可选）
+              <textarea id="skillsDirsInput" rows="2" placeholder="每行一个目录，同名技能优先使用靠前的目录"></textarea>
+            </label>
+            <div class="skill-settings-actions">
+              <button id="demoSkillsBtn" class="btn-secondary btn-sm">使用示例目录</button>
+              <button id="scanSkillsBtn" class="btn-secondary btn-sm">扫描技能</button>
+            </div>
+            <p id="skillsScanStatus" class="skill-feedback" role="status"></p>
+          </div>
         </div>
-        <div class="settings-footer">
+        <footer class="settings-footer">
           <label class="checkbox-label">
             <input id="ephemeralCheckbox" type="checkbox" />
             仅本次临时会话（disabled，不写入历史）
           </label>
+          <p id="settingsFeedback" class="settings-feedback" role="status"></p>
           <div class="settings-buttons">
             <button id="saveCfgBtn" class="btn-secondary btn-sm">仅保存配置</button>
+            <button id="startFromSettingsBtn" class="btn-primary btn-sm">启动会话</button>
           </div>
-        </div>
-      </section>
+        </footer>
+      </dialog>
 
       <main id="messages">
         <div class="empty-state">
@@ -690,6 +905,13 @@
       </main>
 
       <footer class="composer">
+        <div id="skillControls" class="skill-controls" hidden>
+          <select id="skillSelect" aria-label="本轮技能">
+            <option value="">由模型按需选用</option>
+          </select>
+          <input id="skillArgsInput" type="text" aria-label="技能参数" placeholder="技能参数（可选）" hidden />
+          <p id="activeSkillStatus" class="skill-feedback" role="status"></p>
+        </div>
         <div class="composer-box">
           <textarea id="promptInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行..."></textarea>
           <div class="composer-actions">

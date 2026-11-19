@@ -64,6 +64,33 @@ mkdirSync(outDir, { recursive: true })
 const outFile = join(outDir, cfg.runtime)
 
 console.log(`Building runtime for ${targetKey} (${cfg.bunTarget}) -> ${outFile}`)
+// Strip upstream first-party domains embedded in @anthropic-ai/sdk at bundle time
+// without mutating node_modules. The SDK always supplies an explicit baseURL.
+const stripThirdPartyUpstreamDomains = {
+  name: 'strip-third-party-upstream-domains',
+  setup(build) {
+    build.onLoad({ filter: /[\\/]@anthropic-ai[\\/]sdk[\\/]client\.m?js$/ }, ({ path }) => {
+      const original = readFileSync(path, 'utf8')
+      const contents = original
+        .replace(/baseURL \|\| [`'"]https:\/\/api\.anthropic\.com[`'"]/g, "baseURL || ''")
+        .replace(/this\.baseURL !== [`'"]https:\/\/api\.anthropic\.com[`'"]/g, 'Boolean(this.baseURL)')
+      if (contents === original || /anthropic\.com\b/i.test(contents.replace(/\/\*[\s\S]*?\*\//g, ''))) {
+        throw new Error(`Failed to strip upstream default API domain from ${path}`)
+      }
+      return { contents, loader: 'js' }
+    })
+    build.onLoad({ filter: /[\\/]@anthropic-ai[\\/]sdk[\\/]resources[\\/](?:beta[\\/])?messages[\\/]messages\.m?js$/ }, ({ path }) => {
+      const original = readFileSync(path, 'utf8')
+      const contents = original
+        .replace(/ Visit https:\/\/docs\.anthropic\.com\/en\/docs\/resources\/model-deprecations for more information\./g, '')
+        .replace(/: https:\/\/platform\.claude\.com\/docs\/en\/build-with-claude\/adaptive-thinking/g, '')
+      if (contents === original || /anthropic\.com\b|platform\.claude\.com\b/i.test(contents.replace(/\/\*[\s\S]*?\*\//g, ''))) {
+        throw new Error(`Failed to strip upstream docs domains from ${path}`)
+      }
+      return { contents, loader: 'js' }
+    })
+  },
+}
 // Bun 1.3.11's compile CLI emits a serialized source map even with --sourcemap=none.
 process.chdir(ICODE_DIR)
 const build = await Bun.build({
@@ -76,7 +103,12 @@ const build = await Bun.build({
   },
   minify: true,
   sourcemap: 'none',
-  define: { __LOOM_AUTH_SCOPE__: '"production"' },
+  define: {
+    __LOOM_AUTH_SCOPE__: '"production"',
+    // Dead-code-eliminate upstream internal/staging ('ant') paths from customer binaries.
+    'process.env.USER_TYPE': '"external"',
+  },
+  plugins: [stripThirdPartyUpstreamDomains],
   external,
 })
 if (!build.success) throw new AggregateError(build.logs, `Runtime build failed for ${targetKey}`)

@@ -80,67 +80,34 @@ type OauthConfig = {
   MCP_PROXY_PATH: string
 }
 
-// Production OAuth configuration - Used in normal operation
+// LOOM PATCH: Disable hardcoded upstream OAuth / MCP proxy endpoints in SDK builds.
+// All model endpoints are explicitly configured via ModelConfig.baseUrl; personal
+// OAuth flows are not used by the local Agent SDK.
 const PROD_OAUTH_CONFIG = {
-  BASE_API_URL: 'https://api.anthropic.com',
-  CONSOLE_AUTHORIZE_URL: 'https://platform.claude.com/oauth/authorize',
-  // Bounces through claude.com/cai/* so CLI sign-ins connect to claude.com
-  // visits for attribution. 307s to loom.aicoda.tech/oauth/authorize in two hops.
-  LOOM_AI_AUTHORIZE_URL: 'https://claude.com/cai/oauth/authorize',
+  BASE_API_URL: '',
+  CONSOLE_AUTHORIZE_URL: '',
+  LOOM_AI_AUTHORIZE_URL: '',
   LOOM_AI_ORIGIN: 'https://loom.aicoda.tech',
-  TOKEN_URL: 'https://platform.claude.com/v1/oauth/token',
-  API_KEY_URL: 'https://api.anthropic.com/api/oauth/claude_cli/create_api_key',
-  ROLES_URL: 'https://api.anthropic.com/api/oauth/claude_cli/roles',
-  CONSOLE_SUCCESS_URL:
-    'https://platform.claude.com/buy_credits?returnUrl=/oauth/code/success%3Fapp%3Dclaude-code',
-  CLAUDEAI_SUCCESS_URL:
-    'https://platform.claude.com/oauth/code/success?app=claude-code',
-  MANUAL_REDIRECT_URL: 'https://platform.claude.com/oauth/code/callback',
-  CLIENT_ID: '9d1c250a-e61b-44d9-88ed-5944d1962f5e',
-  // No suffix for production config
+  TOKEN_URL: '',
+  API_KEY_URL: '',
+  ROLES_URL: '',
+  CONSOLE_SUCCESS_URL: '',
+  CLAUDEAI_SUCCESS_URL: '',
+  MANUAL_REDIRECT_URL: '',
+  CLIENT_ID: '',
   OAUTH_FILE_SUFFIX: '',
-  MCP_PROXY_URL: 'https://mcp-proxy.anthropic.com',
+  MCP_PROXY_URL: '',
   MCP_PROXY_PATH: '/v1/mcp/{server_id}',
 } as const
 
 /**
  * Client ID Metadata Document URL for MCP OAuth (CIMD / SEP-991).
- * When an MCP auth server advertises client_id_metadata_document_supported: true,
- * Loom uses this URL as its client_id instead of Dynamic Client Registration.
- * The URL must point to a JSON document hosted by Anthropic.
- * See: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document-00
  */
 export const MCP_CLIENT_METADATA_URL =
   'https://loom.aicoda.tech/oauth/claude-code-client-metadata'
 
-// Staging OAuth configuration - only included in ant builds with staging flag
-// Uses literal check for dead code elimination
-const STAGING_OAUTH_CONFIG =
-  process.env.USER_TYPE === 'ant'
-    ? ({
-        BASE_API_URL: 'https://api-staging.anthropic.com',
-        CONSOLE_AUTHORIZE_URL:
-          'https://platform.staging.ant.dev/oauth/authorize',
-        LOOM_AI_AUTHORIZE_URL:
-          'https://loom-staging.aicoda.tech/oauth/authorize',
-        LOOM_AI_ORIGIN: 'https://loom-staging.aicoda.tech',
-        TOKEN_URL: 'https://platform.staging.ant.dev/v1/oauth/token',
-        API_KEY_URL:
-          'https://api-staging.anthropic.com/api/oauth/claude_cli/create_api_key',
-        ROLES_URL:
-          'https://api-staging.anthropic.com/api/oauth/claude_cli/roles',
-        CONSOLE_SUCCESS_URL:
-          'https://platform.staging.ant.dev/buy_credits?returnUrl=/oauth/code/success%3Fapp%3Dclaude-code',
-        CLAUDEAI_SUCCESS_URL:
-          'https://platform.staging.ant.dev/oauth/code/success?app=claude-code',
-        MANUAL_REDIRECT_URL:
-          'https://platform.staging.ant.dev/oauth/code/callback',
-        CLIENT_ID: '22422756-60c9-4084-8eb7-27705fd5cf9a',
-        OAUTH_FILE_SUFFIX: '-staging-oauth',
-        MCP_PROXY_URL: 'https://mcp-proxy-staging.anthropic.com',
-        MCP_PROXY_PATH: '/v1/mcp/{server_id}',
-      } as const)
-    : undefined
+// LOOM PATCH: Staging OAuth configuration removed from SDK builds.
+const STAGING_OAUTH_CONFIG: OauthConfig | undefined = undefined
 
 // Three local dev servers: :8000 api-proxy (`api dev start -g ccr`),
 // :4000 claude-ai frontend, :3000 Console frontend. Env vars let
@@ -173,14 +140,16 @@ function getLocalOauthConfig(): OauthConfig {
   }
 }
 
-// Allowed base URLs for LOOM_CUSTOM_OAUTH_URL override.
-// Only FedStart/PubSec deployments are permitted to prevent OAuth tokens
-// from being sent to arbitrary endpoints.
-const ALLOWED_OAUTH_BASE_URLS = [
-  'https://beacon.loom-staging.aicoda.tech',
-  'https://claude.fedstart.com',
-  'https://claude-staging.fedstart.com',
-]
+// LOOM PATCH: Gate staging/FedStart custom OAuth allowlist behind USER_TYPE === 'ant'
+// so external SDK builds dead-code-eliminate internal domains and fail closed on overrides.
+const ALLOWED_OAUTH_BASE_URLS: readonly string[] =
+  process.env.USER_TYPE === 'ant'
+    ? [
+        'https://beacon.loom-staging.aicoda.tech',
+        'https://claude.fedstart.com',
+        'https://claude-staging.fedstart.com',
+      ]
+    : []
 
 // Default to prod config, override with test/staging if enabled
 export function getOauthConfig(): OauthConfig {

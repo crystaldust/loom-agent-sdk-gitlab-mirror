@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,15 +11,20 @@ import {
   getSessionMessages,
   hasPersistedSession,
   listSessions,
+  listSkills,
   type AgentEvent,
   type AgentSession,
   type InteractionResponse,
   type PersistedTurn,
+  type RunInput,
   type SessionOptions,
+  type SessionPermissionMode,
   type SessionPersistenceMode,
   type SessionState,
+  type SkillsStatus,
 } from '@loom/agent-sdk'
-import { loadSettings, saveSettingsFile, type SavedSettings } from './settings'
+import { isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
+import { checkSkillsDemo } from './skills-smoke'
 
 interface ChatRecord {
   id: string
@@ -28,15 +34,17 @@ interface ChatRecord {
   status?: string
 }
 
-interface SessionStartInput {
+export interface SessionStartInput {
   baseUrl: string
   model: string
   apiKey: string
   workspaceRoot: string
   domainKnowledgeDir?: string
+  skillsDirs?: string[]
   instructions?: string
   sessionId?: string
   userId?: string
+  permissionMode?: SessionPermissionMode
   persistence?: SessionPersistenceMode
   maxContextTokens?: number
   maxOutputTokens?: number
@@ -47,13 +55,18 @@ interface SessionView {
   history: ChatRecord[]
   nextCursor: string | null
   userId?: string
+  initialSkills?: SkillsStatus
 }
 
 export type ConfiguredSessionState = SessionView & { sessionState: SessionState; savedApiKeyMask?: string }
 
 let mainWindow: BrowserWindow | null = null
 const manager = createSessionManager()
-let liveChat: { session: AgentSession; sessionInstanceId: string; history: Map<string, ChatRecord>; nextCursor: string | null; userId?: string } | undefined
+let liveChat: Omit<SessionView, 'sessionState' | 'history'> & {
+  session: AgentSession
+  sessionInstanceId: string
+  history: Map<string, ChatRecord>
+} | undefined
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
 let releaseSmokeStream: (() => void) | undefined
@@ -66,6 +79,8 @@ const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = 'The assistant is streaming before reload. '
 const smokeFullText = smokePartialText + 'Both questions should survive.'
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
+const demoSkillsDir = join(__dirname, '..', 'skills')
+const mockOutlineToolIdPrefix = 'mock_demo_outline_'
 const smokeDirectory = smokeMode
   ? mkdtempSync(join(tmpdir(), 'loom-electron-smoke-')) : undefined
 if (smokeDirectory) app.setPath('userData', smokeDirectory)
@@ -83,18 +98,17 @@ async function ensureMockSseServer(): Promise<string> {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
           messages?: Array<{ role: string; content: unknown }>
+          tools?: Array<{ name: string }>
         }
         const lastMsg = body.messages?.[body.messages.length - 1]
+        const blocks = Array.isArray(lastMsg?.content)
+          ? lastMsg.content as Array<{ type?: string; text?: string; tool_use_id?: string; is_error?: boolean }>
+          : undefined
         const textPreview =
           typeof lastMsg?.content === 'string'
             ? lastMsg.content
-            : Array.isArray(lastMsg?.content)
-              ? String(
-                  (lastMsg.content as Array<{ type?: string; text?: string }>)
-                    .filter((b) => b.type === 'text')
-                    .map((b) => b.text ?? '')
-                    .pop() ?? '',
-                )
+            : blocks
+              ? blocks.filter(block => block.type === 'text').at(-1)?.text ?? ''
               : JSON.stringify(lastMsg?.content ?? '').slice(0, 120)
 
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
@@ -111,6 +125,13 @@ async function ensureMockSseServer(): Promise<string> {
         const sendTextDelta = (text: string) => sendEvt('content_block_delta', {
           index: 0, delta: { type: 'text_delta', text },
         })
+        const sendToolUse = (index: number, id: string, name: string, input: object) => {
+          sendEvt('content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } })
+          sendEvt('content_block_delta', {
+            index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) },
+          })
+          sendEvt('content_block_stop', { index })
+        }
 
         sendEvt('message_start', {
           type: 'message_start',
@@ -138,19 +159,12 @@ async function ensureMockSseServer(): Promise<string> {
             sendTextDelta(smokeFullText.slice(smokePartialText.length))
             sendEvt('content_block_stop', { index: 0 })
             for (const index of [1, 2]) {
-              sendEvt('content_block_start', {
-                index, content_block: { type: 'tool_use', id: `smoke_question_${index}`, name: 'AskUserQuestion', input: {} },
-              })
-              const input = { questions: [{
+              sendToolUse(index, `smoke_question_${index}`, 'AskUserQuestion', { questions: [{
                 question: `Smoke question ${index}?`,
                 header: `Smoke ${index}`,
                 multiSelect: false,
                 options: [{ label: 'Continue', description: 'Continue the smoke run' }, { label: 'Stop', description: 'Stop here' }],
-              }] }
-              sendEvt('content_block_delta', {
-                index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) },
-              })
-              sendEvt('content_block_stop', { index })
+              }] })
             }
             finish('tool_use')
           }
@@ -160,7 +174,27 @@ async function ensureMockSseServer(): Promise<string> {
           })
           return
         }
-        const reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
+        const outlineResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockOutlineToolIdPrefix),
+        )
+        if (!outlineResult && textPreview.trim() === '用 demo-outline 技能生成交付检查提纲'
+          && body.tools?.some(tool => tool.name === 'Skill')) {
+          sendTextDelta('正在读取提纲技能。')
+          sendEvt('content_block_stop', { index: 0 })
+          sendToolUse(1, mockOutlineToolIdPrefix + randomUUID(), 'Skill', { skill: 'demo-outline' })
+          finish('tool_use')
+          return
+        }
+        let reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
+        if (outlineResult) {
+          reply = outlineResult.is_error ? 'Mock 模型未能读取 demo-outline。' : '交付检查提纲：构建产物、校验完整性、验证运行。'
+        } else if (textPreview.includes('<invoked_skill ')) {
+          const checklist = textPreview.match(/<invoked_skill name="demo-checklist"[^>]*>([\s\S]*?)<\/invoked_skill>/)?.[1]
+          const checklistTarget = checklist?.match(/^检查对象：([^\r\n]*)/m)?.[1]?.trim()
+          reply = checklistTarget
+            ? `检查对象：${checklistTarget}\n- 核对版本与安装包\n- 校验摘要\n- 运行冒烟测试`
+            : 'Mock 模型已收到显式技能上下文。'
+        }
         const mid = Math.ceil(reply.length / 2)
         sendTextDelta(reply.slice(0, mid))
         setTimeout(() => {
@@ -222,7 +256,13 @@ function captureSessionView(): SessionView {
   if (!sessionState || !liveChat || liveChat.sessionInstanceId !== sessionState.sessionInstanceId) {
     return { sessionState: null, history: [], nextCursor: null }
   }
-  return { sessionState, history: [...liveChat.history.values()], nextCursor: liveChat.nextCursor, userId: liveChat.userId }
+  return {
+    sessionState,
+    history: [...liveChat.history.values()],
+    nextCursor: liveChat.nextCursor,
+    userId: liveChat.userId,
+    initialSkills: liveChat.initialSkills,
+  }
 }
 
 function historyRecords(turns: PersistedTurn[]): Map<string, ChatRecord> {
@@ -276,12 +316,15 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   assertOptionalUserIdInput(config.userId)
   assertOptionalSessionIdInput(config.sessionId)
   const { sessionId, userId } = config
+  const skillsDirs = config.skillsDirs?.length ? config.skillsDirs : undefined
   const options: SessionOptions = {
     workspaceRoot: config.workspaceRoot,
     domainKnowledgeDir: config.domainKnowledgeDir?.trim() || undefined,
+    skillsDirs,
     instructions: config.instructions?.trim() || undefined,
     sessionId,
     userId,
+    permissionMode: config.permissionMode,
     model: {
       protocol: 'anthropic-messages',
       baseUrl: config.baseUrl,
@@ -297,6 +340,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   if (persistence === 'resume_only' && sessionId === undefined) {
     throw new Error('持久化续聊须提供 sessionId')
   }
+  const initialSkills = skillsDirs ? await listSkills({ skillsDirs }) : undefined
   const resumed = persistence === 'resume_only'
     ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
     : undefined
@@ -317,10 +361,13 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       apiKey: config.apiKey,
       workspaceRoot: config.workspaceRoot,
       domainKnowledgeDir: config.domainKnowledgeDir,
+      skillsDirs: config.skillsDirs,
     }, { allowEphemeralKey: true })
-    liveChat = { session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId }
+    liveChat = {
+      session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills,
+    }
     return {
-      sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId,
+      sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills,
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
@@ -361,6 +408,7 @@ function saveSettings(next: SavedSettings, { allowEphemeralKey = false } = {}): 
     workspaceRoot: next.workspaceRoot?.trim() || prev.workspaceRoot,
     domainKnowledgeDir:
       next.domainKnowledgeDir !== undefined ? next.domainKnowledgeDir.trim() : prev.domainKnowledgeDir,
+    skillsDirs: next.skillsDirs ?? prev.skillsDirs,
   }
   if (process.platform === 'win32' && merged.apiKey) {
     try {
@@ -416,6 +464,27 @@ function assertOptionalStringFields(raw: Record<string, unknown>, keys: readonly
   }
 }
 
+function readSkillsDirs(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!isSkillDirectoryList(value)) throw new Error('Invalid skillsDirs: expected an array of non-empty directory paths')
+  return value.map(dir => dir.trim())
+}
+
+function readRunInput(value: unknown): RunInput {
+  if (typeof value === 'string') return { text: value }
+  const raw = assertPlainRecord(value, 'run input')
+  if (typeof raw.text !== 'string' || Object.keys(raw).some(key => key !== 'text' && key !== 'skill')) {
+    throw new Error('Invalid run input: expected text and optional skill')
+  }
+  if (raw.skill === undefined || typeof raw.skill === 'string') return { text: raw.text, skill: raw.skill }
+  const skill = assertPlainRecord(raw.skill, 'skill invocation')
+  assertOptionalStringFields(skill, ['args'])
+  if (typeof skill.name !== 'string' || Object.keys(skill).some(key => key !== 'name' && key !== 'args')) {
+    throw new Error('Invalid skill invocation: expected name and optional args')
+  }
+  return { text: raw.text, skill: { name: skill.name, args: typeof skill.args === 'string' ? skill.args : undefined } }
+}
+
 function registerIpc(): void {
   ipcMain.handle('agent:bootstrap', async (evt) => {
     assertTrustedIpcSender(evt)
@@ -438,6 +507,8 @@ function registerIpc(): void {
         hasPresetKey: useMock || Boolean(presetKey),
         workspaceRoot: defaultWorkspace,
         domainKnowledgeDir: saved.domainKnowledgeDir ?? process.env.LOOM_DOMAIN_KNOWLEDGE_DIR ?? '',
+        skillsDirs: saved.skillsDirs ?? [],
+        demoSkillsDir,
         mockMode: useMock,
       },
       ...captureSessionView(),
@@ -454,12 +525,25 @@ function registerIpc(): void {
     assertTrustedIpcSender(evt)
     const raw = assertPlainRecord(input, 'settings payload')
     assertOptionalStringFields(raw, ['baseUrl', 'model', 'apiKey', 'workspaceRoot', 'domainKnowledgeDir'])
-    saveSettings(raw as Partial<SessionStartInput>)
+    saveSettings({ ...raw, skillsDirs: readSkillsDirs(raw.skillsDirs) } as SavedSettings)
     const saved = loadSavedSettings()
     return {
       hasSavedApiKey: Boolean(saved.apiKey),
       apiKeyMask: maskApiKey(saved.apiKey),
     }
+  })
+
+  ipcMain.handle('agent:listSkills', async (evt, paths: unknown) => {
+    assertTrustedIpcSender(evt)
+    const skillsDirs = readSkillsDirs(paths)
+    if (!skillsDirs?.length) throw new Error('请至少填写一个技能目录')
+    return listSkills({ skillsDirs })
+  })
+
+  ipcMain.handle('agent:copyMessage', (evt, text: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (typeof text !== 'string') throw new Error('复制内容必须是文本')
+    clipboard.writeText(text)
   })
 
   ipcMain.handle('agent:configure', async (evt, input: SessionStartInput) => {
@@ -470,6 +554,10 @@ function registerIpc(): void {
     }
     if (typeof raw.workspaceRoot !== 'string' || !raw.workspaceRoot.trim()) {
       throw new Error('请填写有效的工作区目录')
+    }
+    const permissionMode = raw.permissionMode
+    if (permissionMode !== undefined && permissionMode !== 'default' && permissionMode !== 'bypassPermissions') {
+      throw new Error('permissionMode 必须为 default 或 bypassPermissions')
     }
     const typedInput = raw as unknown as SessionStartInput
     const saved = loadSavedSettings()
@@ -491,17 +579,19 @@ function registerIpc(): void {
       ...typedInput,
       baseUrl: resolvedBaseUrl,
       apiKey: resolvedKey,
+      skillsDirs: readSkillsDirs(raw.skillsDirs),
+      permissionMode,
     }, !useMock)
   })
 
-  ipcMain.handle('agent:send', async (evt, text: string) => {
+  ipcMain.handle('agent:send', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    return requireSession().send({ text })
+    return requireSession().send(readRunInput(input))
   })
 
-  ipcMain.handle('agent:run', async (evt, text: string) => {
+  ipcMain.handle('agent:run', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    return requireSession().run({ text })
+    return requireSession().run(readRunInput(input))
   })
 
   ipcMain.handle('agent:respond', async (evt, response: InteractionResponse) => {
@@ -585,9 +675,9 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   const reload = () => window.loadFile(join(__dirname, 'index.html'))
   const countText = (selector: string, text: string) =>
     `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).filter(node => node.textContent === ${JSON.stringify(text)}).length`
-  const singleUser = countText('#messages .msg.user', smokeReloadPrompt) + ' === 1'
-  const partialAssistant = countText('#messages .msg.assistant', smokePartialText) + ' === 1'
-  const fullAssistant = countText('#messages .msg.assistant', smokeFullText) + ' === 1'
+  const singleUser = countText('#messages .msg.user .msg-text', smokeReloadPrompt) + ' === 1'
+  const partialAssistant = countText('#messages .msg.assistant .msg-text', smokePartialText) + ' === 1'
+  const fullAssistant = countText('#messages .msg.assistant .msg-text', smokeFullText) + ' === 1'
   const running = '!document.getElementById("cancelBtn").disabled'
   const pendingTwo = 'document.querySelectorAll("#messages [data-interaction-id]").length === 2'
 
@@ -656,8 +746,8 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     const replacementRun = await requireSession().run({ text: replacementText })
     if (replacementRun.status !== 'completed') throw new Error('Replacement run could not complete')
     await waitForSmokeUi(window, [
-      countText('#messages .msg.user', replacementText) + ' === 1',
-      countText('#messages .msg.assistant', replacementRun.text) + ' === 1',
+      countText('#messages .msg.user .msg-text', replacementText) + ' === 1',
+      countText('#messages .msg.assistant .msg-text', replacementRun.text) + ' === 1',
     ].join(' && '), 'replacement events delivered')
     const staleShown = await window.webContents.executeJavaScript('document.getElementById("messages").textContent.includes("Stale instance event")')
     if (staleShown) throw new Error('Renderer displayed an event from the previous session instance')
@@ -813,11 +903,25 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           }
           throw new Error('Timed out waiting for UI: ' + label);
         };
-        const userInputEl = document.getElementById('userIdInput');
-        userInputEl.value = 'smoke-alice';
-        document.getElementById('switchUserBtn').click();
+        const userSelect = document.getElementById('userSelect');
+        const removeUser = document.getElementById('removeUserBtn');
+        await waitForDom(() => !userSelect.disabled, 'account controls ready');
+        if (userSelect.value !== '' || !removeUser.disabled) throw new Error('Expected protected default account');
+        document.getElementById('addUserBtn').click();
+        document.getElementById('newUserIdInput').value = 'smoke-alice';
+        document.getElementById('addUserForm').requestSubmit();
+        await waitForDom(() => userSelect.value === 'smoke-alice', 'account added and selected');
+        await waitForDom(() => !userSelect.disabled, 'account selected');
+        userSelect.value = '';
+        userSelect.dispatchEvent(new Event('change'));
+        if (document.querySelector('#messages .msg') || !document.getElementById('sendBtn').disabled || !document.getElementById('permissionModeBadge').hidden) {
+          throw new Error('Switching to default should hide the other account, hide its permission badge, and disable sending');
+        }
+        userSelect.value = 'smoke-alice';
+        userSelect.dispatchEvent(new Event('change'));
         const sessionCardEl = await waitForDom(
-          () => Array.from(document.querySelectorAll('#historyBar .session-card')).find((el) => el.textContent.includes('smoke-hi')),
+          () => !userSelect.disabled && Array.from(document.querySelectorAll('#historyBar .session-card'))
+            .find((el) => el.textContent.includes('smoke-hi')),
           'sidebar history session card',
         );
         sessionCardEl.click();
@@ -842,7 +946,22 @@ async function runAutomatedSmokeCheck(): Promise<void> {
         );
         const continuedState = await window.agentChat.getState();
         const messageTexts = Array.from(document.querySelectorAll('#messages .msg'))
-          .map((node) => node.textContent);
+          .map((node) => (node.querySelector('.msg-text') || node).textContent);
+        const hasCopyButtons = ['user', 'assistant'].every(role =>
+          [...document.querySelectorAll('#messages .msg.' + role)].some(node => node.querySelector('button.msg-copy')),
+        );
+        const prompt = document.getElementById('promptInput');
+        prompt.value = 'hello';
+        prompt.dispatchEvent(new CompositionEvent('compositionstart'));
+        const composingEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+        prompt.dispatchEvent(composingEnter);
+        prompt.dispatchEvent(new CompositionEvent('compositionend'));
+        const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, cancelable: true });
+        prompt.dispatchEvent(imeEnter);
+        const imeKeptDraft = !composingEnter.defaultPrevented && !imeEnter.defaultPrevented && prompt.value === 'hello';
+        prompt.value = '';
+        const regularEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+        prompt.dispatchEvent(regularEnter);
         const expectedTexts = [...resumed.history.map((message) => message.text), 'History turn 3 after resume', histTurn3.text];
         const uiCheck = {
           bodyBackground: getComputedStyle(document.body).backgroundColor,
@@ -850,11 +969,18 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           hasTurn1: document.getElementById('messages').textContent.includes('History turn 1'),
           hasTurn2: document.getElementById('messages').textContent.includes('History turn 2'),
           hasTurn3: document.getElementById('messages').textContent.includes('History turn 3 after resume'),
+          hasCopyButtons,
+          imeSafe: imeKeptDraft && regularEnter.defaultPrevented,
           continuedFromPreview: continuedState.persistence.mode === 'resume_only' &&
             continuedState.sessionInstanceId !== previousInstance,
           resumedPageShownOnce: messageTexts.length === expectedTexts.length &&
             expectedTexts.every((text, index) => messageTexts[index] === text),
         };
+        removeUser.click();
+        if (userSelect.value !== '' || userSelect.options.length !== 1 ||
+            !(await window.agentChat.hasPersistedSession({ userId: 'smoke-alice', sessionId: 'smoke-hist-1' }))) {
+          throw new Error('Removing an account should restore default and preserve history');
+        }
 
         await window.agentChat.configure({
           baseUrl: boot.defaults.baseUrl,
@@ -924,6 +1050,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     !ui.hasTurn1 ||
     !ui.hasTurn2 ||
     !ui.hasTurn3 ||
+    !ui.hasCopyButtons ||
+    !ui.imeSafe ||
     !ui.continuedFromPreview ||
     !ui.resumedPageShownOnce ||
     hc.turn1Status !== 'completed' ||
@@ -958,6 +1086,9 @@ async function runAutomatedSmokeCheck(): Promise<void> {
   console.log('ELECTRON_SMOKE_RESULT:', JSON.stringify(result))
   if (smokeDirectory && mockServerUrl) {
     await checkInFlightReload(mainWindow, join(smokeDirectory, 'workspace'), mockServerUrl)
+    await manager.closeSession()
+    await mainWindow.loadFile(join(__dirname, 'index.html'))
+    await checkSkillsDemo(mainWindow)
   }
   app.quit()
 }

@@ -4,7 +4,7 @@
 // 与扩展层 packages/loom-config/src/traceableFetch.ts 平行实现。
 //
 // 状态：main.tsx 启动期装载 installTraceId + installKernelTrace。
-// 简单的 path-含-/loom/ 白名单与 icode 真实流量不匹配（一方默认 api.anthropic.com
+// 简单的 path-含-/loom/ 白名单与 icode 真实流量不匹配（一方默认上游端点
 // 直连或 LBS 代理，URL path 不含 /loom/）。真正的"一方"判别需要 lazy 读 credentials
 // 拿 LBS host 注入到工具，作为 icode 仓库 follow-up。
 
@@ -89,7 +89,7 @@ function resolveAxiosFullUrl(baseURL: string | undefined, url: string | undefine
  * 第三方上游（Anthropic / Bedrock / Vertex / MCP / GCS / 用户 WebFetch URL 等）
  * 严格代理可能 reject 未知 header（参见 services/api/client.ts inc-4029 教训）。
  *
- * 已知 limitation：icode 真实一方流量是 api.anthropic.com（直连或 LBS 代理），
+ * 已知 limitation：icode 真实一方流量是默认上游端点（直连或 LBS 代理），
  * URL path 不含 /loom/，本判别只覆盖 /loom/ 显式路径流量。完整一方判别需 LBS
  * host runtime 注入，未来 icode 仓库 follow-up。
  */

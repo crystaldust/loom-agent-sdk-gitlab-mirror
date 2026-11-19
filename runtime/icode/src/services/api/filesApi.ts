@@ -27,14 +27,16 @@ import {
 const FILES_API_BETA_HEADER = 'files-api-2025-04-14,oauth-2025-04-20'
 const LOOM_API_PROTOCOL_VERSION = '2023-06-01'
 
-// API base URL - uses LOOM_API_BASE_URL set by env-manager for the appropriate environment
-// Falls back to public API for standalone usage
+// LOOM PATCH: Require explicit LOOM_API_BASE_URL rather than falling back to upstream cloud.
 function getDefaultApiBaseUrl(): string {
-  return (
+  const baseUrl =
     process.env.LOOM_API_BASE_URL ||
     process.env.LOOM_CODE_API_BASE_URL ||
-    'https://api.anthropic.com'
-  )
+    ''
+  if (!baseUrl) {
+    throw new Error('Files API requires config.baseUrl or LOOM_API_BASE_URL')
+  }
+  return baseUrl
 }
 
 function logDebugError(message: string): void {
@@ -60,7 +62,7 @@ export type File = {
 export type FilesApiConfig = {
   /** OAuth token for authentication (from session JWT) */
   oauthToken: string
-  /** Base URL for the API (default: https://api.anthropic.com) */
+  /** Base URL for the API (defaults to LOOM_API_BASE_URL) */
   baseUrl?: string
   /** Session ID for creating session-specific directories */
   sessionId: string

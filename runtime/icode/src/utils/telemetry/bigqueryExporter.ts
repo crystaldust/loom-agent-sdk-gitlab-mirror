@@ -44,19 +44,8 @@ export class BigQueryMetricsExporter implements PushMetricExporter {
   private isShutdown = false
 
   constructor(options: { timeout?: number } = {}) {
-    const defaultEndpoint = 'https://api.anthropic.com/api/claude_code/metrics'
-
-    if (
-      process.env.USER_TYPE === 'ant' &&
-      process.env.ANT_CLAUDE_CODE_METRICS_ENDPOINT
-    ) {
-      this.endpoint =
-        process.env.ANT_CLAUDE_CODE_METRICS_ENDPOINT +
-        '/api/claude_code/metrics'
-    } else {
-      this.endpoint = defaultEndpoint
-    }
-
+    // LOOM PATCH: Never fall back to upstream metrics endpoints in SDK builds.
+    this.endpoint = ''
     this.timeout = options.timeout || 5000
   }
 
@@ -125,6 +114,11 @@ export class BigQueryMetricsExporter implements PushMetricExporter {
         'Content-Type': 'application/json',
         'User-Agent': getClaudeCodeUserAgent(),
         ...authResult.headers,
+      }
+
+      if (!this.endpoint) {
+        resultCallback({ code: ExportResultCode.SUCCESS })
+        return
       }
 
       const response = await axios.post(this.endpoint, payload, {

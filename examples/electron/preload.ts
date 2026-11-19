@@ -1,41 +1,28 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ConfiguredSessionState } from './main'
+import type { ConfiguredSessionState, SessionStartInput } from './main'
 import type {
   AgentEvent,
   InteractionResponse,
   PersistedSessionSummary,
   PersistedTurn,
   ResponseReceipt,
+  RunInput,
   RunResult,
-  SessionPersistenceMode,
   SessionState,
+  SkillsStatus,
 } from '@loom/agent-sdk'
 
 contextBridge.exposeInMainWorld('agentChat', {
   bootstrap: () => ipcRenderer.invoke('agent:bootstrap'),
-  saveSettings: (config: {
-    baseUrl?: string
-    model?: string
-    apiKey?: string
-    workspaceRoot?: string
-    domainKnowledgeDir?: string
-  }): Promise<{ hasSavedApiKey: boolean; apiKeyMask: string }> =>
+  saveSettings: (config: Partial<Pick<SessionStartInput, 'baseUrl' | 'model' | 'apiKey' | 'workspaceRoot' | 'domainKnowledgeDir' | 'skillsDirs'>>):
+    Promise<{ hasSavedApiKey: boolean; apiKeyMask: string }> =>
     ipcRenderer.invoke('agent:saveSettings', config),
-  configure: (config: {
-    baseUrl: string
-    model: string
-    apiKey: string
-    workspaceRoot: string
-    domainKnowledgeDir?: string
-    instructions?: string
-    sessionId?: string
-    userId?: string
-    persistence?: SessionPersistenceMode
-    maxContextTokens?: number
-    maxOutputTokens?: number
-  }): Promise<ConfiguredSessionState> => ipcRenderer.invoke('agent:configure', config),
-  send: (text: string): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', text),
-  run: (text: string): Promise<RunResult> => ipcRenderer.invoke('agent:run', text),
+  configure: (config: SessionStartInput): Promise<ConfiguredSessionState> =>
+    ipcRenderer.invoke('agent:configure', config),
+  listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
+  send: (input: string | RunInput): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
+  copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
+  run: (input: string | RunInput): Promise<RunResult> => ipcRenderer.invoke('agent:run', input),
   respond: (response: InteractionResponse): Promise<ResponseReceipt> =>
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),

@@ -371,16 +371,13 @@ function isGrowthBookEnabled(): boolean {
  * attributes. Without this, there's no stable attribute to target them on
  * — only per-device IDs. See src/utils/auth.ts isAnthropicAuthEnabled().
  *
- * Returns undefined for unset/default (api.anthropic.com) so the attribute
- * is absent for direct-API users. Hostname only — no path/query/creds.
+ * Returns undefined when unset. Hostname only — no path/query/creds.
  */
 export function getApiBaseUrlHost(): string | undefined {
   const baseUrl = process.env.LOOM_API_BASE_URL
   if (!baseUrl) return undefined
   try {
-    const host = new URL(baseUrl).host
-    if (host === 'api.anthropic.com') return undefined
-    return host
+    return new URL(baseUrl).host
   } catch {
     return undefined
   }
@@ -426,94 +423,10 @@ const getGrowthBookClient = memoize(
       return null
     }
 
-    // Loom fork: 拒绝向 api.anthropic.com 拉远端 feature/gate。
-    // 上游 GrowthBook 持有 tengu_version_config / tengu_max_version_config /
-    // tengu_amber_* 等 kill-switch，可随时把本 binary 静默杀死或换行为。
+    // LOOM PATCH: 拒绝向上游远端服务拉取 feature/gate。
     // 所有 _CACHED_MAY_BE_STALE / _BLOCKS_ON_INIT 调用方在 client=null 时
     // 都会回退到调用点的 defaultValue —— 即 SDK 设计的"未拉取"状态。
     return null
-
-    const attributes = getUserAttributes()
-    const clientKey = getGrowthBookClientKey()
-    const baseUrl = 'https://api.anthropic.com/'
-
-    // Skip auth if trust hasn't been established yet
-    // This prevents executing apiKeyHelper commands before the trust dialog
-    // Non-interactive sessions implicitly have workspace trust
-    // getSessionTrustAccepted() covers the case where the TrustDialog auto-resolved
-    // without persisting trust for the specific CWD (e.g., home directory) —
-    // showSetupScreens() sets this after the trust dialog flow completes.
-    const hasTrust =
-      checkHasTrustDialogAccepted() ||
-      getSessionTrustAccepted() ||
-      getIsNonInteractiveSession()
-    const authHeaders = hasTrust
-      ? getAuthHeaders()
-      : { headers: {}, error: 'trust not established' }
-    const hasAuth = !authHeaders.error
-    clientCreatedWithAuth = hasAuth
-
-    // Capture in local variable so the init callback operates on THIS client,
-    // not a later client if reinitialization happens before init completes
-    const thisClient = new GrowthBook({
-      apiHost: baseUrl,
-      clientKey,
-      attributes,
-      remoteEval: true,
-      // Re-fetch when user ID or org changes (org change = login to different org)
-      cacheKeyAttributes: ['id', 'organizationUUID'],
-      // Add auth headers if available
-      ...(authHeaders.error
-        ? {}
-        : { apiHostRequestHeaders: authHeaders.headers }),
-    })
-    client = thisClient
-
-    if (!hasAuth) {
-      // No auth available yet — skip HTTP init, rely on disk-cached values.
-      // initializeGrowthBook() will reset and re-create with auth when available.
-      return { client: thisClient, initialized: Promise.resolve() }
-    }
-
-    const initialized = thisClient
-      .init({ timeout: 5000 })
-      .then(async result => {
-        // Guard: if this client was replaced by a newer one, skip processing
-        if (client !== thisClient) {
-          return
-        }
-
-        const hadFeatures = await processRemoteEvalPayload(thisClient)
-        // Re-check: processRemoteEvalPayload yields at `await setPayload`.
-        // Microtask-only today (no encryption, no sticky-bucket service), but
-        // the guard at the top of this callback runs before that await;
-        // this runs after.
-        if (client !== thisClient) return
-
-        if (hadFeatures) {
-          for (const feature of pendingExposures) {
-            logExposureForFeature(feature)
-          }
-          pendingExposures.clear()
-          syncRemoteEvalToDisk()
-          // Notify subscribers: remoteEvalFeatureValues is populated and
-          // disk is freshly synced. _CACHED_MAY_BE_STALE reads memory first
-          // (#22295), so subscribers see fresh values immediately.
-          refreshed.emit()
-        }
-
-      })
-      .catch(error => {
-        logError(toError(error))
-      })
-
-    // Register cleanup handlers for graceful shutdown (named refs so resetGrowthBook can remove them)
-    currentBeforeExitHandler = () => client?.destroy()
-    currentExitHandler = () => client?.destroy()
-    process.on('beforeExit', currentBeforeExitHandler)
-    process.on('exit', currentExitHandler)
-
-    return { client: thisClient, initialized }
   },
 )
 
