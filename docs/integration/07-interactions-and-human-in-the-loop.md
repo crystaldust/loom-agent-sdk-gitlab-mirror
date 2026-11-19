@@ -161,12 +161,18 @@ export async function submitToolApproval(
 stateDiagram-v2
   [*] --> Pending : interaction.requested 发出
   Pending --> InFlight : 首次调用 respond() (参数校验通过)
-  Pending --> Cancelled : cancel() / dispose() / 崩溃 / Runtime 撤销
-  InFlight --> Applied : Runtime 返回 ok=true 且交互仍有效 -> 返回 applied + interaction.resolved(responded)
-  InFlight --> Pending : Runtime 返回 ok=false 或传输报错 -> reject Promise (保留待处理卡片)
-  InFlight --> Cancelled : RPC 往返期间交互被撤销 -> 返回 expired
-  Applied --> Duplicate : 后续重复调用 respond() -> 返回 duplicate
-  Cancelled --> Expired : 后续调用 respond() -> 返回 expired
+  Pending --> Cancelled : cancel() / 回合结束 / dispose() / 崩溃 / Runtime 撤销
+  InFlight --> InFlight : 并发调用 respond() → 复用在途 Promise (applied 时转为 duplicate)
+  InFlight --> Applied : Runtime 返回 ok=true 且交互仍有效 → 返回 applied + interaction.resolved(responded)
+  InFlight --> Pending : Runtime 返回 ok=false / 超时 / 传输报错 (且未撤销) → reject Promise，保留卡片
+  InFlight --> Cancelled : RPC 往返期间交互被撤销或会话失效 → 返回 expired
+  Applied --> Applied : 后续重复调用 respond() → 返回 duplicate
+  Cancelled --> Cancelled : 后续重复调用 respond() → 返回 expired
+  note right of Pending
+    对未知 interactionId 调用 respond()
+    不进入此状态机，直接返回 not_found；
+    参数非法时直接 reject invalid_config
+  end note
 ```
 
 | 回执 status | 触发条件 | 宿主 UI 推荐处理 |

@@ -21,17 +21,18 @@ sequenceDiagram
   participant RT as loom-runtime 子进程
 
   Host->>SDK: createAgentSession(options)
-  SDK->>SDK: 1. 校验 onEvent、ModelConfig、账户、会话、持久化与配置路径
-  SDK->>FS: 2. 自动解析包内 loom-runtime 可执行权限（同级 rg 在 Grep 执行期检查）
-  SDK->>FS: 3. 校验 ~/.loom 目录链、准备 outputDir
-  SDK->>SDK: 4. 构造隔离环境变量 (buildIsolatedRuntimeEnv，不含 apiKey)
-  SDK->>RT: 5. spawn 独占子进程 (POSIX detached+stdio[0..3] / Windows stdio[0..2])
-  SDK->>RT: 6. RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
-  RT-->>SDK: 确认 protocolVersion='v1' 与 capabilities 包含 'thread-api' 和 'session-journal-v1'
-  SDK->>RT: 7. RPC thread/start (内存管道传入 apiKey、dirs、持久化与 8 工具白名单)
-  RT-->>SDK: 返回匹配 threadId、logId 与恢复摘要 (restored / restoredMessageCount)
+  SDK->>FS: 校验 onEvent、ModelConfig、账户/会话/持久化配置与 workspaceRoot / domainKnowledgeDir / outputDir
+  SDK->>FS: 定位并校验包内 loom-runtime 可执行权限 (同级 rg 在 Grep 执行期检查)
+  SDK->>FS: 校验 ~/.loom 目录链、持久化打开计划、进程内租约并准备 outputDir
+  SDK->>SDK: 构造隔离环境变量 (buildIsolatedRuntimeEnv，不含 apiKey)
+  SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
+  SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
+  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1')
+  SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、持久化、permissionMode 与 8 工具白名单, timeout=10s)
+  RT-->>SDK: 返回匹配 threadId、logId、生效 permissionMode 与恢复摘要 (restored / restoredMessageCount)
   SDK-->>Host: resolve(AgentSession) (lifecycle='ready')
-  Note over SDK,Host: 下一事件循环 tick (setTimeout 0) 触发 onEvent(session.state: 'ready')
+  Note over SDK,Host: 下一事件循环 tick (setTimeout 0) 投递 session.state('ready')；若发生权限降级紧随发出 diagnostic(warn)
+  Note over SDK,RT: 任一步骤失败均回收已启动 Runtime、确认进程退出后再释放租约并 reject AgentSdkError
 ```
 
 关键启动契约：

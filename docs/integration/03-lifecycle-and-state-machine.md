@@ -61,12 +61,15 @@ SDK 维护两个正交但联动的状态层面：**会话生命周期 (`SessionS
 
 ```mermaid
 stateDiagram-v2
-  [*] --> ready : createAgentSession() 成功
-  [*] --> [*] : createAgentSession() 失败并清理进程
-  ready --> unavailable : Runtime 意外退出 / stdout EOF / 协议校验失败
-  ready --> closed : dispose() 开始（入口同步置位）
-  unavailable --> closed : dispose() 开始（入口同步置位）
+  [*] --> ready : createAgentSession() / resumeAgentSession() 成功
+  ready --> unavailable : Runtime 意外退出 / 传输异常 / 协议校验失败 → session.state(unavailable)
+  ready --> closed : dispose() 入口同步置位 → 回收完成后 session.state(closed)
+  unavailable --> closed : dispose() 入口同步置位 → 幂等回收后 session.state(closed)
   closed --> [*] : 终态不可复用
+  note right of ready
+    启动阶段失败不产生可用会话，
+    直接回收进程并 reject AgentSdkError
+  end note
 ```
 
 | lifecycle | 含义 | 可调用操作 | 宿主处理建议 |
@@ -79,24 +82,36 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-  [*] --> running : send() 接纳后触发 run.state(started)
-  running --> waiting_input : 收到 AskUserQuestion -> run.state(waiting_input)
-  running --> waiting_approval : 收到审批请求 -> run.state(waiting_approval)
-  waiting_input --> running : 全部挂起交互已解决 -> interaction.resolved
-  waiting_approval --> running : 全部挂起交互已解决 -> interaction.resolved
-  running --> cancelling : 调用 cancel() -> run.state(cancelling)
-  waiting_input --> cancelling : 调用 cancel() -> interaction.resolved + run.state(cancelling)
-  waiting_approval --> cancelling : 调用 cancel() -> interaction.resolved + run.state(cancelling)
-  running --> completed : 正常收敛 -> run.completed(completed)
-  running --> failed : 模型/资料/提交错误或协议失配 -> run.completed(failed)
-  waiting_input --> failed : 致命错误或协议失配 -> run.completed(failed)
-  waiting_approval --> failed : 致命错误或协议失配 -> run.completed(failed)
-  cancelling --> cancelled : 中断窗口内正常收敛 -> run.completed(cancelled)
-  cancelling --> failed : 中断中遭遇真实错误或协议失配 -> run.completed(failed)
-  running --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
-  waiting_input --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
-  waiting_approval --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
-  cancelling --> interrupted : dispose() 或 Runtime 崩溃 -> run.completed(interrupted)
+  [*] --> running : send() / run() 接纳后 → run.state(started)
+
+  running --> waiting_input : 收到 AskUserQuestion → run.state(waiting_input)
+  running --> waiting_approval : 收到工具审批请求 → run.state(waiting_approval)
+  waiting_input --> waiting_approval : 并行收到审批请求 → run.state(waiting_approval)
+  waiting_approval --> waiting_input : 并行收到 AskUserQuestion → run.state(waiting_input)
+  waiting_input --> running : 全部挂起交互已解决或被撤销 → interaction.resolved
+  waiting_approval --> running : 全部挂起交互已解决或被撤销 → interaction.resolved
+
+  running --> cancelling : 调用 cancel() → run.state(cancelling)
+  waiting_input --> cancelling : 调用 cancel() → interaction.resolved(cancelled) + run.state(cancelling)
+  waiting_approval --> cancelling : 调用 cancel() → interaction.resolved(cancelled) + run.state(cancelling)
+
+  running --> completed : 正常收敛 → run.completed(completed)
+  running --> failed : 模型 / 资料 / 提交错误或协议失配 → run.completed(failed)
+  waiting_input --> failed : 致命错误或协议失配 → run.completed(failed)
+  waiting_approval --> failed : 致命错误或协议失配 → run.completed(failed)
+
+  cancelling --> cancelled : 中断收敛或与 completed 并发竞争 → run.completed(cancelled)
+  cancelling --> failed : 中断期间遭遇真实错误或协议失配 → run.completed(failed)
+
+  running --> interrupted : dispose() 或 Runtime 崩溃 → run.completed(interrupted)
+  waiting_input --> interrupted : dispose() 或 Runtime 崩溃 → run.completed(interrupted)
+  waiting_approval --> interrupted : dispose() 或 Runtime 崩溃 → run.completed(interrupted)
+  cancelling --> interrupted : dispose() 或 Runtime 崩溃 → run.completed(interrupted)
+
+  completed --> [*]
+  failed --> [*]
+  cancelled --> [*]
+  interrupted --> [*]
 ```
 
 > 状态同步关键细节：

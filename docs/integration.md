@@ -9,10 +9,12 @@
 ```mermaid
 flowchart LR
   Renderer["渲染层 UI / Webview"] <-->|"宿主自有 IPC"| Main["Electron 主进程 / Node.js"]
-  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (SessionOwner)"]
-  SDK <-->|"私有 NDJSON JSON-RPC + 存活管道"| Runtime["独占本机 Runtime (loom-runtime)"]
+  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (SessionManager / SessionOwner / sessionStore)"]
+  SDK <-->|"私有 NDJSON JSON-RPC v1 + 存活守卫"| Runtime["独占本机 Runtime (loom-runtime)"]
+  SDK -.->|"免 Runtime 只读历史查询"| Journal["本机持久化会话日志 (~/.loom)"]
+  Runtime <-->|"持锁写入与跨进程恢复"| Journal
   Runtime <-->|"Anthropic Messages HTTP / SSE"| Model["兼容模型端点 (如 DeepSeek)"]
-  Runtime <-->|"受控 8 工具白名单 + rg"| FS["本机工作区 / 产物目录 / 只读行业资料"]
+  Runtime <-->|"受控文件 / 检索 / 命令工具 + 静态 rg"| FS["本机工作区 / 产物目录 / 只读行业资料"]
 ```
 
 ### 核心标识符速览

@@ -48,17 +48,18 @@ Runtime 不强制固定的子目录命名，但为获得最佳检索效果与稳
 
 ```mermaid
 flowchart TD
-  Create["createAgentSession()"] --> NonEmpty{"非空合法字符串?"}
-  NonEmpty -->|"否 (空串/空白)"| InvalidCfg["抛出 invalid_config"]
-  NonEmpty -->|"是"| ValidateCreate{"存在、可读、无 Windows 非法链接?"}
+  Create["createAgentSession() / resumeAgentSession() 传入 domainKnowledgeDir"] --> NonEmpty{"非空合法字符串?"}
+  NonEmpty -->|"否 (空串 / 空白)"| InvalidCfg["抛出 invalid_config"]
+  NonEmpty -->|"是"| ValidateCreate{"存在、为目录、可读且无 Windows 非法路径/链接?"}
   ValidateCreate -->|"否"| RejectCreate["抛出 domain_knowledge_unavailable"]
-  ValidateCreate -->|"是"| CacheReal["缓存 realpath(domainKnowledgeDir)"]
-  CacheReal --> Send["每次 session.send() 首次请求模型前"]
-  Send --> Rescan["原地重新扫描目录、检查入口文档可读性与防越界"]
+  ValidateCreate -->|"是"| CacheReal["SDK 与 Runtime 双层校验并缓存 realpath(domainKnowledgeDir)"]
+  CacheReal --> Send["每次 session.send() / run() 首次请求模型前"]
+  Send --> Rescan["原地重扫目录、校验 realpath 未漂移及入口 .md 可读防越界"]
   Rescan --> ScanRes{"扫描结果 status"}
-  ScanRes -->|"error (目录或入口.md失效/越界)"| EmitErr["发出 context.domain_knowledge(error) 并立即以 domain_knowledge_unavailable 失败结束本轮"]
-  ScanRes -->|"empty (0 个 .md 文件)"| EmitEmpty["发出 context.domain_knowledge(empty)，指示模型不得编造行业规范"]
-  ScanRes -->|"loaded"| EmitLoaded["发出 context.domain_knowledge(loaded)，注入边界参考块并开启模型循环"]
+  ScanRes -->|"error (目录/入口 .md 失效或越界)"| EmitErr["发出 context.domain_knowledge(error)，不请求模型并以 domain_knowledge_unavailable 失败结束本轮"]
+  ScanRes -->|"empty (0 个 .md 文件)"| EmitEmpty["发出 context.domain_knowledge(empty)，注入空目录防编造提示并开启模型循环"]
+  ScanRes -->|"loaded"| EmitLoaded["发出 context.domain_knowledge(loaded)，注入目录摘要与入口文档 (8KiB/16KiB 预算) 并开启模型循环"]
+  EmitLoaded --> ReadTrack["模型调用 Read 实际读取目录内 .md 时记录至 RunResult.referenceFiles"]
 ```
 
 ### 4.1 关键事件与类型
