@@ -179,7 +179,7 @@ stateDiagram-v2
 |---|---|---|
 | applied | 本次回填已被 Runtime 正式接收并解除挂起；SDK 已发出 interaction.resolved | 移除或置灰交互卡片为「已提交」，等待后续运行事件（注意 applied 不等于 Run 已完成） |
 | duplicate | 同一 interactionId 此前已成功回填（含并发双击时第二个 Promise 复用同一在途结果） | 忽略重复点击并确保移除残留卡片 |
-| expired | 该交互已因任务取消（cancel）、回合结束（run_ended）、会话关闭（dispose）或崩溃失效 | 立即关闭/移除卡片，向用户提示操作已过期 |
+| expired | 该交互已因任务取消（cancel）、回合结束（run_ended）、会话关闭（dispose）、崩溃或 Runtime 主动撤销（如内部超时）而失效 | 立即关闭/移除卡片，向用户提示操作已过期 |
 | not_found | 当前会话中无此 interactionId 的挂起/历史记录 | 调用 session.getState() 重新对齐状态并清理无效卡片 |
 
 ### 异常场景（Promise Reject）与正确恢复策略

@@ -21,14 +21,14 @@ sequenceDiagram
   participant RT as loom-runtime 子进程
 
   Host->>SDK: createAgentSession(options)
-  SDK->>FS: 校验 onEvent、ModelConfig、账户/会话/持久化配置与 workspaceRoot / domainKnowledgeDir / outputDir
+  SDK->>FS: 校验 onEvent、ModelConfig、账户/会话/持久化配置与 workspaceRoot / domainKnowledgeDir / skillsDirs / outputDir
   SDK->>FS: 定位并校验包内 loom-runtime 可执行权限 (同级 rg 在 Grep 执行期检查)
   SDK->>FS: 校验 ~/.loom 目录链、持久化打开计划、进程内租约并准备 outputDir
   SDK->>SDK: 构造隔离环境变量 (buildIsolatedRuntimeEnv，不含 apiKey)
   SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
   SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
-  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1')
-  SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、持久化、permissionMode 与 8 工具白名单, timeout=10s)
+  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1')
+  SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、skillsDirs、持久化、permissionMode 与 8 基础工具[配 skillsDirs 时含 Skill 共 9 工具]白名单, timeout=10s)
   RT-->>SDK: 返回匹配 threadId、logId、生效 permissionMode 与恢复摘要 (restored / restoredMessageCount)
   SDK-->>Host: resolve(AgentSession) (lifecycle='ready')
   Note over SDK,Host: 下一事件循环 tick (setTimeout 0) 投递 session.state('ready')；若发生权限降级紧随发出 diagnostic(warn)
@@ -38,8 +38,8 @@ sequenceDiagram
 关键启动契约：
 
 - **消除启动竞态**：`session.state`（`state: 'ready'`）在 `createAgentSession` resolve 之后的下一 tick（`setTimeout(..., 0)`）投递，确保在 `const session = await createAgentSession(...)` 后 `onEvent` 访问 `session` 不会读到 `undefined`。
-- **启动失败**。SDK 尝试回收已启动的 Runtime 并返回 `AgentSdkError`，只在确认回收后释放租约。续聊首页读取失败采用同一清理路径。
-- **配置不可变**：模型、工作区、输出目录、行业资料目录、`userId`、`permissionMode` 与 `instructions` 在会话创建时固定，运行期间不能热更新；需要变更时应先 `await session.dispose()` 再重建。
+- **启动失败**：SDK 尝试回收已启动的 Runtime 并返回 `AgentSdkError`，只在确认回收后释放租约。续聊首页读取失败采用同一清理路径。
+- **配置不可变**：模型、工作区、输出目录、行业资料目录、技能目录（`skillsDirs`）、`userId`、`permissionMode` 与 `instructions` 在会话创建时固定，运行期间不能热更新；需要变更时应先 `await session.dispose()` 再重建。
 
 `resumeAgentSession(options)` 在同一启动路径上增加持锁读取历史首页，适合历史侧栏的继续对话操作。单会话宿主可通过 `createSessionManager()` 创建、换会话和回收。见 [生命周期 § 3.6](03-lifecycle-and-state-machine.md#36-单会话托管器)。
 
@@ -81,7 +81,7 @@ export interface SessionOptions {
 | permissionMode | SessionPermissionMode | 否 | 可选 default（默认，按目录守卫及 Bash 逐次触发一次性审批）或 bypassPermissions（免审批执行常规文件读写、目录外操作与 Bash；AskUserQuestion、.git 等 safetyCheck 敏感路径仍需审批，domainKnowledgeDir 与 skillsDirs 只读及 ~/.loom 内部存储硬拒绝，POSIX root 且未设 IS_SANDBOX=1 时自动降级为 default 并告警）；详见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
 | domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
-| skillsDirs | string[] | 否 | 显式挂载的本地只读技能目录数组（1 至 16 项，先声明优先，不隐式扫描个人配置目录）；格式非法抛出 invalid_config，目录不可读或命中 Windows 非法链接抛出 skills_unavailable；配置后自动开放受控 Skill 工具与 send/run 显式触发，宿主也可通过 listSkills({ skillsDirs }) 免 Runtime 枚举 |
+| skillsDirs | string[] | 否 | 显式挂载的本地只读技能目录数组（1 至 16 项，先声明优先，解析到同一规范 realpath 的重复项自动去重，不隐式扫描个人配置目录）；格式非法抛出 invalid_config，目录不可读、命中 Windows 非法链接或与受保护 ~/.loom SDK 存储目录重叠时抛出 skills_unavailable；配置后自动开放受控 Skill 工具与 send/run 显式触发，宿主也可通过 listSkills({ skillsDirs }) 免 Runtime 枚举 |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要
@@ -135,7 +135,7 @@ export interface ModelConfig {
 - **禁用 Thinking 与非标字段**：请求体不发送 `thinking`、顶层 `session_id`、额外扩展 body 与实验性 beta header；工具定义仅发送标准 `name`、`description`、`input_schema`，防止网关因 `Extra inputs are not permitted` 报错。
 - **单模型锁定**：主回复、摘要压缩与内部分类全部使用同一 `model.model`，不会回退外部硬编码别名。
 - **强制流式 `message_stop` 必达**：禁用半途降级非流式重试；若流未收到 `message_stop` 即关闭，直接失败并映射为 `stream_interrupted`。
-- **禁用隐式项目记忆**：不读取工作区 `CLAUDE.md`、个人记忆与自动遥测；所有业务规则必须显式通过 `instructions` 或 `domainKnowledgeDir` 传入。
+- **禁用隐式项目记忆**：不读取工作区 `CLAUDE.md`、个人记忆与自动遥测；所有业务规则必须显式通过 `instructions`、`domainKnowledgeDir` 或 `skillsDirs` 传入。
 
 ## 4. 子进程环境隔离与目录规划
 
@@ -156,7 +156,8 @@ SDK 启动 `loom-runtime` 前会基于当前进程环境构造净化的子进程
 | workspaceRoot | 用户打开的项目文件夹或产品专属工作区 | 业务读写范围；即便设为用户主目录，工具也无法访问 ~/.loom 下的 SDK 会话目录 |
 | outputDir | 产品专属交付物目录（如 workspaceRoot/output） | 需要隔离代码与生成文件时显式配置 |
 | 宿主设置与密钥 | path.join(app.getPath('userData'), 'settings.json') | 宿主自行加密或 0600 保存 API Key，与 ~/.loom/agent-sdk 互不重叠 |
-| domainKnowledgeDir | 随客户端分发或更新的只读行业 Markdown 目录 | 独立于工作区或放在资源目录；建议顶层放置 README.md |
+| domainKnowledgeDir | 随客户端分发或更新的只读行业 Markdown 目录 | 独立于工作区或放在物理资源目录（Electron 打包用 extraResources，不可打入 app.asar）；建议顶层放置 README.md |
+| skillsDirs | 随客户端分发或业务维护的只读本地技能目录数组 | 按 <dir>/<skill-name>/SKILL.md 组织；同样须为真实物理目录（Electron 打包用 extraResources，不可位于 app.asar 或与 ~/.loom 受保护目录重叠） |
 
 ---
 

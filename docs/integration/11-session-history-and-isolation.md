@@ -117,7 +117,7 @@ export async function prependOlderTurns(
 
 - **新建或直接续跑（推荐默认）**：保持默认 `persistence: 'create_or_resume'`。省略 `sessionId` 时由 SDK 生成新会话并立即建档进入历史列表；传入已存在的 `sessionId` 时会在锁内原子打开并自动恢复上下文（无需先调 `hasPersistedSession()` 再分支，避免多一步 TOCTOU 竞争）。
 - **必须恢复既有会话（如用户点击历史列表「继续对话」）**：显式传入 `sessionId` 与 `persistence: 'resume_only'`；若该存档已被删除或属于其他 `userId`，SDK 会直接抛出 `AgentSdkError('session_not_found')` 且**不会**拉起 `loom-runtime`。注意若原先建档时的 `summary.workspaceRoot` 已在磁盘被删，仍原样传该旧目录会报 `invalid_config`，此时可直接传入当前有效的本地工作区目录实现跨工作区续跑（见 § 4.2）。
-- **恢复时展示历史首页**。调用 `resumeAgentSession(options)` 或托管器的 `resumeSession(options)`，返回 `{ session, turns, nextCursor }`。只需传入 `sessionId`、原账户和常规启动配置，`historyLimitTurns` 可省略，默认 20，范围为 1 至 50。SDK 在 Runtime 持锁完成恢复后读取同一份日志，首页包含恢复时补记的中断状态。此前的只读预览及更早的分页仍走 `getSessionMessages()`。
+- **恢复时展示历史首页**：调用 `resumeAgentSession(options)` 或托管器的 `resumeSession(options)`，返回 `{ session, turns, nextCursor }`。只需传入 `sessionId`、原账户和常规启动配置，`historyLimitTurns` 可省略，默认 20，范围为 1 至 50。SDK 在 Runtime 持锁完成恢复后读取同一份日志，首页包含恢复时补记的中断状态。此前的只读预览及更早的分页仍走 `getSessionMessages()`。
 - **按 `(sessionId, userId)` 对齐释放后再删除**：由于同一进程允许不同 `userId` 并发持有同名的 `sessionId`（且 `AgentSession` 实例不暴露 `userId`），宿主必须**同时比对 `sessionId` 与活跃会话所属 `userId`**，确认一致才先 `await activeSession.dispose()` 再删除，避免误杀其他账号的同 ID 活跃会话：
 
 ```ts
@@ -161,7 +161,7 @@ export async function removeConversationSafely(
 
 刷新页面、切回正在运行的会话或继续对话时，按消息标识合并历史和在途状态，同时用实例标识、序号对齐快照与事件。见 [05. 事件流 § 4](05-events-and-message-formats.md#4-快照与实时事件衔接)。
 
-1. **用户消息**。接纳后 `run.state` 的 `started` 事件携带 `userMessage`。按同一个 `messageId` 更新历史、快照和实时消息。这个标识等于该轮 `runId`。
+1. **用户消息**：接纳后 `run.state` 的 `started` 事件携带 `userMessage`。按同一个 `messageId` 更新历史、快照和实时消息。这个标识等于该轮 `runId`。
 2. **助手回复文本块**：每段助手文本块的 `message.delta`、`message.completed` 与持久化读出的 `PersistedMessage.messageId` 完全一致（形如 `runId:a:1`）。视图层用同一个 `Map<messageId, MessageNode>` 原地更新即可，绝不会出现重复气泡。
 
 ---
@@ -195,7 +195,7 @@ export async function removeConversationSafely(
 
 ## 3. 多账户会话隔离（`userId`）
 
-当桌面端存在账号切换或本地多用户工作区时，可在 `createAgentSession()` 以及上述 4 个会话管理接口中同时传入可选参数 `userId?: string`：
+当桌面端存在账号切换或本地多用户工作区时，可在 `createAgentSession()`、`resumeAgentSession()`、`createSessionManager()` 的对应方法以及上述 4 个会话管理接口中同时传入可选参数 `userId?: string`：
 
 1. **严格校验与按字节映射（不静默降级）**：
    - 传入 `userId` 时必须是非空、非纯空白、合法 Unicode（拒绝孤立 UTF-16 代理项）、UTF-8 不超过 1024 字节，且不包含 C0/DEL/C1 控制字符或零宽/BOM/双向控制字符；非法值直接抛出 `AgentSdkError('invalid_config')`。
@@ -217,12 +217,13 @@ export async function removeConversationSafely(
 | 主存档日志 | ~/.loom/projects/agent-sdk/<projectKey>/<sessionId>.jsonl | ~/.loom/projects/agent-sdk/users/<accountKey>/<projectKey>/<sessionId>.jsonl |
 | 会话排他锁 | ~/.loom/agent-sdk/locks/<sessionId>.lock | ~/.loom/agent-sdk/users/<accountKey>/locks/<sessionId>.lock |
 | 外置大产物 | ~/.loom/agent-sdk/artifacts/<sessionId>/ | ~/.loom/agent-sdk/users/<accountKey>/artifacts/<sessionId>/ |
-| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-<sessionId>.artifacts/ | ~/.loom/agent-sdk/users/<accountKey>/tmp/thread-<sessionId>.artifacts/ |
+| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-<sessionId>.artifacts/（同进程并发同 sessionId 时后续实例带 -<instanceId> 后缀） | ~/.loom/agent-sdk/users/<accountKey>/tmp/thread-<sessionId>.artifacts/（并发同 sessionId 规则同左） |
 | Runtime 通用配置 | ~/.loom/agent-sdk/runtime/（全账户共享） | ~/.loom/agent-sdk/runtime/（全账户共享） |
 
 ### 4.2 跨进程一致性与安全防线
 
 - **工作区绑定与跨工作区续跑**：`<projectKey>` 由首次创建该会话时的 `workspaceRoot` 规范绝对路径哈希生成。后续切换工作区目录再用同一 `(sessionId, userId)` 续跑时，日志仍保存在首次建档的 `<projectKey>` 下，`listSessions()` 展示首次建档时的 `workspaceRoot`。
+- **运行时配置不落盘与正文纯净**：会话日志仅持久化对话与模型检查点，**不会**保存 `domainKnowledgeDir`、`skillsDirs`、`instructions` 或 `permissionMode`；续聊（`resumeAgentSession` / `resume_only`）时须由宿主按需重新传入。同时，行业资料预载块与显式 `skill` 注入的正文不会写入 `PersistedMessage.text`（历史查询始终返回干净用户原文），`PersistedTurn` 也不存储单轮的 `referenceFiles` 与 `invokedSkills`（仅在当轮 `RunResult` 与活跃快照提供）。
 - **Turn 级事务与原生上下文对齐**：单轮进入前克隆上下文与文件读取缓存副本；取消、模型报错或未修正的 `submit_result` 校验失败时仅记录对应终态而不推进模型检查点，防止半成品污染下一轮推理；上下文压缩仅推进检查点，**压缩前的历史对话原文永远留在 JSONL 中供 `getSessionMessages()` 完整查阅**。
 - **跨进程 OS 排他锁与崩溃清理**：持有持久化会话期间，Runtime 对 `.lock` 文件持有非阻塞排他锁（Linux/macOS 使用 `flock` 且设置 `FD_CLOEXEC` 防止工具子进程继承；Windows 使用 `LockFileEx`）。宿主崩溃后操作系统自动释放锁；只读查询会安全忽略末尾未完整换行的残片，由下次恢复打开时的 Runtime 负责截断尾部半行并补齐未封口 Turn 的 `interrupted` 终态。
 - **`workspaceRoot` 设为系统主目录时的保护**：全套工具严格阻断访问 `~/.loom/projects/agent-sdk/` 与 `~/.loom/agent-sdk/` 下任何账户日志与状态目录；仅放行当前会话自己的 `tool-results/` 与 `user-inputs/` 只读 `Read`。

@@ -128,7 +128,7 @@ void main()
 - [05. 事件流、消息格式与流式协议](docs/integration/05-events-and-message-formats.md)
 - [06. 内置工具参考与权限安全模型](docs/integration/06-tools-and-permissions.md)
 - [07. 人机交互：提问与审批回填](docs/integration/07-interactions-and-human-in-the-loop.md)
-- [08. 本机行业资料目录集成](docs/integration/08-domain-knowledge.md)
+- [08. 本机行业资料目录集成](docs/integration/08-domain-knowledge.md)（含与 `skillsDirs` 边界对比）
 - [09. 错误码参考、诊断与排错指南](docs/integration/09-errors-and-troubleshooting.md)
 - [10. Electron IPC 接线与目标环境验收](docs/integration/10-electron-ipc-and-deployment.md)
 - [11. 会话历史、恢复与多账户隔离](docs/integration/11-session-history-and-isolation.md)（重点推荐：历史列表、分页消息、`resume_only` 与 `userId` 隔离）

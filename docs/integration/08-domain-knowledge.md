@@ -112,7 +112,7 @@ export function handleDomainKnowledgeEvent(event: AgentEvent): void {
 }
 ```
 
-> 与本地技能（`skillsDirs`）的分工：`domainKnowledgeDir` 承载领域事实、术语与业务规范（每轮预载入口摘要，实读计入 `RunResult.referenceFiles`）；可复用分步工作流、检查清单与操作规程建议放入 `skillsDirs`（通过 `listSkills({ skillsDirs })` 枚举，模型经受控 `Skill` 工具按需加载或由宿主在 `send`/`run` 显式传入 `skill` 触发，实调计入 `RunResult.invokedSkills`）。二者完全正交且同为严格只读。
+> 与本地技能（`skillsDirs`）的分工：`domainKnowledgeDir` 承载单目录（递归最多 8 层）的领域事实、术语与业务规范，每轮自动预载入口摘要，实读计入 `RunResult.referenceFiles`；可复用分步工作流、检查清单与操作规程建议放入 `skillsDirs`（1–16 个显式只读目录，按 `<dir>/<skill-name>/SKILL.md` 扁平发现，每轮仅注入 <= 8 KiB 索引，按需加载 <= 32 KiB 正文并可通过 `listSkills({ skillsDirs })` 免 Runtime 枚举，实调计入 `RunResult.invokedSkills`）。二者完全正交且同为严格只读。本地技能完整契约见 [02. 初始化与配置 § 2](02-initialization-and-configuration.md#2-sessionoptions-配置参考)、[04. 输入与结果](04-inputs-outputs-and-results.md)、[05. 事件流 § 5.5](05-events-and-message-formats.md#55-上下文用量与诊断事件) 与 [06. 工具与权限 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用)。
 
 ---
 
