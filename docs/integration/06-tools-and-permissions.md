@@ -59,7 +59,7 @@
 
 ### 3.2 POSIX 与 Windows 专项防御
 
-- **POSIX 符号链接逃逸拦截**：所有文件读写与 `submit_result` 均同时校验「未解析的字面路径」和「`realpathSync` 解析后的真实物理路径」。即使符号链接文件本身放在 `workspaceRoot/link.md`、`domainKnowledgeDir/doc.md` 或 `skillsDirs` 内，只要指向允许目录外，就会触发越界审批或直接拒绝；此外技能目录中的 `SKILL.md` 禁止自身为符号链接，并以 `O_RDONLY | O_NOFOLLOW` 打开，伴随文件同样校验 `realpath` 留在所属 `skillsDir` 内。
+- **POSIX 符号链接逃逸拦截**：所有文件读写与 `submit_result` 均同时校验「未解析的字面路径」和「`realpathSync` 解析后的真实物理路径」。即使符号链接文件本身放在 `workspaceRoot/link.md`、`domainKnowledgeDir/doc.md` 或 `skillsDirs` 内，只要指向允许目录外，就会触发越界审批或直接拒绝；此外技能目录中的 `SKILL.md` 禁止为符号链接或非普通文件（如 FIFO/目录），并以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 非阻塞打开防止 TOCTOU 阻塞，伴随文件同样校验 `realpath` 留在所属 `skillsDir` 内。
 - **Windows 本地路径硬拒绝（`deny`）**：在 `win32` 环境下，文件工具直接拒绝以下高风险路径：
   - UNC 网络路径与设备命名空间路径（如 `\\server\share`、`//server/share`、`\\?\...`、`\\.\...`）
   - NTFS 备用数据流（包含非盘符冒号 `:`）与尾部带点或空格路径（含 `...` 等连续点路径段）
@@ -185,7 +185,7 @@ SDK 会将其归一化为公开类型 `PendingInteraction` (`kind: 'question'`) 
 | args | string | 否 | 传给技能正文的可选参数文本（用于替换正文中的 $ARGUMENTS，或未出现占位符时追加在正文末尾） |
 
 - **权限与并发**：只读、并发安全且免审批（仅在配置 `skillsDirs` 时注册到工具池；不接受未在 `skillsDirs` 中发现的技能名）。
-- **正文预算与变量替换**：读取 `<skill-name>/SKILL.md` 时使用 `O_RDONLY | O_NOFOLLOW` 并校验 `realpath` 未逃逸与非受保护路径；正文按 UTF-8 边界截断至最多 **32 KiB**（单次工具结果上限 `40,000` 字符）；自动将 `${LOOM_SKILL_DIR}` 替换为该技能目录绝对路径并按需展开 `$ARGUMENTS`，**禁止**任何内联 `!` shell 命令宏。
+- **正文预算与变量替换**：读取 `<skill-name>/SKILL.md` 前先拒绝符号链接与非普通文件，打开时使用 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 并校验 `fstat` 普通文件及 `realpath` 未逃逸与非受保护路径；正文按 UTF-8 边界截断至最多 **32 KiB**（单次工具结果上限 `40,000` 字符）；自动将 `${LOOM_SKILL_DIR}` 替换为该技能目录绝对路径并按需展开 `$ARGUMENTS`，**禁止**任何内联 `!` shell 命令宏。
 - **调用边界与追踪**：若技能 frontmatter 声明了 `disable-model-invocation: true`，模型调用 `Skill` 工具会返回错误（但宿主仍可通过 `send`/`run` 的 `input.skill` 显式触发）。调用成功后写入本轮 `RunResult.invokedSkills`（`trigger: 'model'`）。
 - **典型 `tool.started.input`**：`{ "skill": "code-review", "args": "src/sessionOwner.ts" }`
 

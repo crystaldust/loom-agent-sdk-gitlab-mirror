@@ -1,4 +1,17 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -16,6 +29,7 @@ import {
   loadSkillBodySafe,
   MAX_SKILL_BODY_BYTES,
   MAX_SKILLS_INDEX_BYTES,
+  OPEN_SKILL_FILE_FLAGS,
   parseSkillFrontmatter,
   scanSkillsDirectories,
   validateSkillInvocationInput,
@@ -269,6 +283,51 @@ describe('skills validation, scanning, precedence, and safe loading', () => {
     const protectedStateDir = join(fakeHome, '.loom', 'agent-sdk')
     mkdirSync(protectedStateDir, { recursive: true })
     expect(() => validateSkillsDirsInput([protectedStateDir], fakeHome)).toThrow(/protected SDK storage/)
+  })
+
+  it('rejects non-regular SKILL.md entries (directories and POSIX FIFOs) without blocking', async () => {
+    const dir = makeTempDir('sdk-skills-nonregular-')
+    writeSkill(dir, 'healthy', '---\ndescription: Healthy skill\n---\nBody text')
+
+    // Directory masquerading as SKILL.md
+    mkdirSync(join(dir, 'dir-as-skill', 'SKILL.md'), { recursive: true })
+
+    let fifoPath: string | undefined
+    if (process.platform !== 'win32') {
+      const fifoSkillDir = join(dir, 'fifo-skill')
+      mkdirSync(fifoSkillDir, { recursive: true })
+      fifoPath = join(fifoSkillDir, 'SKILL.md')
+      execFileSync('mkfifo', [fifoPath])
+    }
+
+    const status = await listLocalSkills({ skillsDirs: [dir] })
+    expect(status.status).toBe('loaded')
+    expect(status.skills.map((s) => s.name)).toEqual(['healthy'])
+    expect(
+      status.warnings.some((w) => w.code === 'invalid_skill' && w.path?.endsWith(join('dir-as-skill', 'SKILL.md'))),
+    ).toBe(true)
+
+    if (fifoPath) {
+      expect(
+        status.warnings.some((w) => w.code === 'invalid_skill' && w.path?.endsWith(join('fifo-skill', 'SKILL.md'))),
+      ).toBe(true)
+
+      // Post-scan TOCTOU: replacing a scanned skill file with a FIFO must reject immediately.
+      const scan = scanSkillsDirectories({ directories: [dir] })
+      const healthyEntry = scan.entriesByName.get('healthy')!
+      unlinkSync(healthyEntry.skillFile)
+      execFileSync('mkfifo', [healthyEntry.skillFile])
+      expect(() => loadSkillBodySafe(healthyEntry)).toThrow(/not a regular file/)
+
+      // Verify open flags themselves are non-blocking on POSIX to defend against lstat-to-open TOCTOU.
+      expect(OPEN_SKILL_FILE_FLAGS & constants.O_NONBLOCK).not.toBe(0)
+      const fd = openSync(fifoPath, OPEN_SKILL_FILE_FLAGS)
+      try {
+        expect(fstatSync(fd).isFile()).toBe(false)
+      } finally {
+        closeSync(fd)
+      }
+    }
   })
 })
 

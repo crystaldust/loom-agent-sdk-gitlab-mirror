@@ -71,10 +71,10 @@ function decodeUtf8Prefix(buffer: Buffer, truncated: boolean): string {
   return buffer.subarray(0, end).toString('utf8')
 }
 
-const OPEN_READONLY_NOFOLLOW =
-  typeof constants.O_NOFOLLOW === 'number'
-    ? constants.O_RDONLY | constants.O_NOFOLLOW
-    : constants.O_RDONLY
+export const OPEN_SKILL_FILE_FLAGS =
+  constants.O_RDONLY |
+  (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0) |
+  (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0)
 
 export interface ScannedSkillEntry extends SkillSummary {
   realRoot: string
@@ -446,6 +446,9 @@ function readRegularFileSafe(
   if (lst.isSymbolicLink()) {
     throw new Error('SKILL.md cannot be a symbolic link')
   }
+  if (!lst.isFile()) {
+    throw new Error('SKILL.md is not a regular file')
+  }
   const realFile = realpathCanonical(filePath)
   if (!isPathInsideRoot(realFile, realRoot)) {
     throw new Error('SKILL.md escapes configured skillsDir')
@@ -453,7 +456,7 @@ function readRegularFileSafe(
   if (isProtectedPath(filePath) || isProtectedPath(realFile)) {
     throw new Error('SKILL.md resides inside protected SDK storage')
   }
-  const fd = openSync(realFile, OPEN_READONLY_NOFOLLOW)
+  const fd = openSync(realFile, OPEN_SKILL_FILE_FLAGS)
   try {
     const st = fstatSync(fd)
     if (!st.isFile()) {
