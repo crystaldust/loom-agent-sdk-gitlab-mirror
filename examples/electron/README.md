@@ -1,6 +1,6 @@
 # Electron 基础聊天与历史隔离示例
 
-本目录是一个可直接构建运行的 Electron 浅色双栏桌面示例，演示在主进程接入 `@loom/agent-sdk` 并通过隔离 IPC 与渲染层完成流式对话、工具审批、提问交互、历史列表分页查询、跨进程恢复、`userId` 账户隔离与安全退出回收。
+本目录是一个可直接构建运行的 Electron 浅色双栏桌面示例，演示在主进程接入 `@loom/agent-sdk` 并通过隔离 IPC 与渲染层完成流式对话、工具审批、提问交互、历史列表分页查询、跨进程恢复、`userId` 账户隔离与安全退出回收（注：v0.3.0 新增的 `skillsDirs`、`listSkills()` 与显式 `skill` 触发接线请参考主接入文档 [10. Electron IPC 接线与目标环境验收](../../docs/integration/10-electron-ipc-and-deployment.md)，本示例暂未内置技能选择器界面）。
 
 ## 目录结构导览
 
@@ -19,7 +19,7 @@
 npm run pack:delivery
 
 cd examples/electron
-npm install --no-save --package-lock=false ../../dist/delivery/loom-agent-sdk-0.2.0.tgz
+npm install --no-save --package-lock=false ../../dist/delivery/loom-agent-sdk-0.3.0.tgz
 ```
 
 命令直接使用本次构建的归档，并保留仓库里的依赖清单和锁文件。锁文件可能记录同版本旧归档的完整性摘要。
@@ -65,6 +65,6 @@ npm run start:smoke
 
 ## 历史与凭证存储特性
 
-- **历史与续聊**。左侧边栏按当前 `User ID` 分页拉取历史。点击卡片可只读预览，点击「继续对话」用 `manager.resumeSession()` 领取恢复后首页和游标。
+- **历史与续聊**：左侧边栏按当前 `User ID` 分页拉取历史。点击卡片可只读预览，点击卡片上的「继续对话」或预览区横幅的「继续该会话」均通过 `manager.resumeSession()` 领取恢复后首页和游标。
 - **主进程凭据安全**：Windows 通过 Electron `safeStorage`（DPAPI）加密保存并自动迁移旧明文，不可用时支持内存运行或拒绝明文保存；macOS / Linux 使用 `0600` 原子替换；`bootstrap` 返回数据仅向渲染层提供脱敏掩码。
-- **二次打包提示**：打包宿主应用时须将 `@loom/agent-sdk` 设为 `external` 并配置 `asarUnpack: ["node_modules/@loom/agent-sdk/bin/**"]`。
+- **二次打包提示**：打包宿主应用时须将 `@loom/agent-sdk` 设为 `external` 并配置 `asarUnpack: ["node_modules/@loom/agent-sdk/bin/**"]`；若宿主随包分发只读 `skillsDirs` 或 `domainKnowledgeDir`，须通过 `extraResources` 释放为物理目录，避免打入 `app.asar`。

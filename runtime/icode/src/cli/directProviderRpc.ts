@@ -10,9 +10,11 @@ import {
   inspectRelativeChainReadOnly,
   isValidEphemeralArtifactsLeaf,
   normalizeAccountKeyInput,
+  realpathCanonical,
   type SdkStoragePaths,
   validateSessionIdInput,
 } from '../../../../src/internalDeps.js'
+import { isProtectedSdkPath } from './directProviderState.js'
 import {
   APP_SERVER_METHODS,
   APP_SERVER_PROTOCOL_VERSION,
@@ -169,6 +171,35 @@ export function validateDirectProviderRpc(
         return { ok: false, code: field === 'domainKnowledgeDir' ? 'domain_knowledge_unavailable' : 'invalid_params',
           message: `Configured ${field} directory is unavailable or inaccessible` }
       }
+    }
+
+    if (Array.isArray(params.skillsDirs)) {
+      const normalizedSkillsDirs: string[] = []
+      const seenSkillRoots = new Set<string>()
+      for (const rawDir of params.skillsDirs as string[]) {
+        try {
+          const absDir = resolve(rawDir)
+          if (getWindowsLocalPathIssue(rawDir, absDir)) throw new Error('Expected a local directory without links')
+          if (!statSync(absDir).isDirectory()) throw new Error('Expected a directory')
+          accessSync(absDir, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK)
+          const realDir = realpathCanonical(absDir)
+          if (isProtectedSdkPath(absDir) || isProtectedSdkPath(realDir)) {
+            throw new Error('Configured skillsDir overlaps protected SDK storage')
+          }
+          const key = process.platform === 'win32' || process.platform === 'darwin' ? realDir.toLowerCase() : realDir
+          if (seenSkillRoots.has(key)) continue
+          seenSkillRoots.add(key)
+          // Preserve absDir so turn-time rescan can detect symlink target swaps against cached realSkillsDirs.
+          normalizedSkillsDirs.push(absDir)
+        } catch {
+          return {
+            ok: false,
+            code: 'skills_unavailable',
+            message: 'Configured skillsDirs directory is unavailable or inaccessible',
+          }
+        }
+      }
+      params.skillsDirs = normalizedSkillsDirs
     }
 
     let sdkPaths: SdkStoragePaths | undefined

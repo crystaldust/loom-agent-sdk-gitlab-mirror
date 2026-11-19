@@ -4,9 +4,11 @@ import {
   deriveSdkStoragePathsFromAccountKey,
   inspectHomeDirReadOnly,
   normalizeAccountKeyInput,
+  realpathCanonical,
   type SdkStoragePaths,
 } from '../../../../src/internalDeps.js'
 import { ModelConfigSchema, type WireModelConfig } from '../../../../src/protocol/v1.js'
+import type { ScannedSkillEntry } from '../../../../src/skillsStore.js'
 import { getWindowsLocalPathIssue } from '../../../../src/windowsLocalPath.js'
 import type { ValidationResult } from '../Tool.js'
 
@@ -26,6 +28,9 @@ export interface DirectProviderThreadState {
   realOutputDir?: string
   domainKnowledgeDir?: string
   realDomainKnowledgeDir?: string
+  skillsDirs?: string[]
+  realSkillsDirs?: string[]
+  activeSkillCatalog?: Map<string, ScannedSkillEntry>
   persistenceMode: DirectProviderPersistenceMode
   projectKey?: string
   journalFile?: string
@@ -97,6 +102,7 @@ export function setDirectProviderThreadState(state: {
   workspaceRoot: string
   outputDir?: string
   domainKnowledgeDir?: string
+  skillsDirs?: string[]
   persistenceMode?: DirectProviderPersistenceMode
   projectKey?: string
   journalFile?: string
@@ -110,6 +116,16 @@ export function setDirectProviderThreadState(state: {
   const realWorkspaceRoot = safeRealpath(state.workspaceRoot)
   const realOutputDir = state.outputDir ? safeRealpath(state.outputDir) : undefined
   const realDomainKnowledgeDir = state.domainKnowledgeDir ? safeRealpath(state.domainKnowledgeDir) : undefined
+  const skillsDirs = state.skillsDirs && state.skillsDirs.length > 0
+    ? state.skillsDirs.map((dir) => resolve(dir))
+    : undefined
+  const realSkillsDirs = skillsDirs?.map((dir) => {
+    try {
+      return realpathCanonical(dir)
+    } catch {
+      return safeRealpath(dir)
+    }
+  })
   const disablePersistence = state.disablePersistence ?? true
   const persistenceMode: DirectProviderPersistenceMode = state.persistenceMode ?? (disablePersistence ? 'disabled' : 'create_or_resume')
   const sdkPaths = resolveSdkPathsBestEffort()
@@ -130,6 +146,8 @@ export function setDirectProviderThreadState(state: {
     realOutputDir,
     domainKnowledgeDir: state.domainKnowledgeDir ? resolve(state.domainKnowledgeDir) : undefined,
     realDomainKnowledgeDir,
+    skillsDirs,
+    realSkillsDirs,
     persistenceMode,
     projectKey: state.projectKey,
     journalFile: state.journalFile ? resolve(state.journalFile) : undefined,

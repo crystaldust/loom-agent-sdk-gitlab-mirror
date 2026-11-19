@@ -5,6 +5,7 @@ const SDK_ERROR_CODES: Record<AgentErrorCode, true> = {
   runtime_unavailable: true,
   protocol_mismatch: true,
   domain_knowledge_unavailable: true,
+  skills_unavailable: true,
   session_busy: true,
   session_closed: true,
   session_not_found: true,
@@ -61,6 +62,9 @@ export function mapRuntimeErrorCode(rawCode?: string, message?: string): AgentEr
   }
   if (msg.includes('domain_knowledge_unavailable')) {
     return 'domain_knowledge_unavailable'
+  }
+  if (msg.includes('skills_unavailable')) {
+    return 'skills_unavailable'
   }
   if (msg.includes('invalid_result_submission')) {
     return 'invalid_result_submission'

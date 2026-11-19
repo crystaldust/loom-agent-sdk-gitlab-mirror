@@ -8,8 +8,8 @@
 export interface AgentSession {
   readonly sessionId: string
 
-  send(input: { text: string }): Promise<{ runId: string }>
-  run(input: { text: string }): Promise<RunResult>
+  send(input: RunInput): Promise<{ runId: string }>
+  run(input: RunInput): Promise<RunResult>
   getState(): SessionState
   respond(input: InteractionResponse): Promise<ResponseReceipt>
   cancel(): Promise<{ confirmed: boolean }>
@@ -45,10 +45,12 @@ export interface SessionState {
     }>
     pendingInteraction?: PendingInteraction
     pendingInteractions: PendingInteraction[]
+    invokedSkills: InvokedSkillRef[]
     compacting: boolean
   } | null
   persistence: SessionPersistenceState
   domainKnowledge?: DomainKnowledgeStatus
+  skills?: SkillsStatus
   lastResult?: RunResult
 }
 ```
@@ -96,7 +98,7 @@ stateDiagram-v2
   waiting_approval --> cancelling : 调用 cancel() → interaction.resolved(cancelled) + run.state(cancelling)
 
   running --> completed : 正常收敛 → run.completed(completed)
-  running --> failed : 模型 / 资料 / 提交错误或协议失配 → run.completed(failed)
+  running --> failed : 模型 / 资料 / 技能 / 提交错误或协议失配 → run.completed(failed)
   waiting_input --> failed : 致命错误或协议失配 → run.completed(failed)
   waiting_approval --> failed : 致命错误或协议失配 → run.completed(failed)
 
@@ -122,20 +124,21 @@ stateDiagram-v2
 
 ## 3. 方法行为与并发契约
 
-### 3.1 `session.send({ text })`
+### 3.1 `session.send(input)`
 
 - **宿主前置校验（任一失败直接 reject）**：
   - `lifecycle === 'closed'` 抛出 `AgentSdkError('session_closed')`（含 `dispose()` 进行期间）。
   - `lifecycle === 'unavailable'` 抛出 `AgentSdkError('runtime_crashed')`。
   - 持久化落盘异常锁定抛出 `AgentSdkError('session_persistence_failed')`（需 `dispose()` 后恢复会话）。
   - `activeRun !== null` 抛出 `AgentSdkError('session_busy')`（含等待交互与取消阶段）。
-  - `text` 非字符串或 `trim().length === 0` 抛出 `AgentSdkError('invalid_config')`。
+  - `input` 非对象、`text` 非字符串或 `trim().length === 0` 抛出 `AgentSdkError('invalid_config')`。
+  - 传入可选 `input.skill` 时：若当前会话未配置 `skillsDirs`，或技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、对象包含除 `name`/`args` 外的未知字段、`args` 非字符串或超过 16 KiB UTF-8，均同步抛出 `AgentSdkError('invalid_config')`。
 - **接纳与完成边界**：resolve `{ runId }` 仅代表已接纳进入队列，不代表执行结束；宿主在收到 `run.completed` 事件后再发送下一条，不会触发 `session_busy`（内部协议要等到 Runtime 完成事务提交与 `turn_finished` 并对 RPC ACK 后才清理 `activeRun` 并发出 `run.completed`）。
 
 ### 3.2 `session.getState()`
 
-- 同步返回独立快照。`sessionInstanceId` 标识当前 SDK 实例，`sequence` 是该实例最新已发布的事件序号，初始为 0。
-- `activeRun` 提供接纳后的用户消息、已收到的助手文本、运行中工具的入参与末尾最多 1000 字符的进度预览，以及按到达顺序排列的全部 `pendingInteractions`。`pendingInteraction` 是第一项的兼容字段。历史正文通过宿主展示缓存或历史 API 获取。
+- 同步返回独立快照。`sessionInstanceId` 标识当前 SDK 实例，`sequence` 是该实例最新已发布的事件序号，初始为 0；顶层同时暴露 `domainKnowledge` 与 `skills` 最新扫描状态。
+- `activeRun` 提供接纳后的用户消息、已收到的助手文本、运行中工具的入参与末尾最多 1000 字符的进度预览、本轮已激活的 `invokedSkills` 列表，以及按到达顺序排列的全部 `pendingInteractions`。`pendingInteraction` 是第一项的兼容字段。历史正文通过宿主展示缓存或历史 API 获取。
 - 持久化轮次在等待准入时也可能占用 `activeRun`，此时尚无 `userMessage`。窗口重载后以 `userMessage` 或后续的 `run.state(started)` 确认为已接纳。准入失败通过发起调用的 Promise 报告。
 
 ### 3.3 `session.cancel()`
@@ -152,13 +155,13 @@ stateDiagram-v2
 ### 3.4 `session.dispose()`
 
 1. **单飞入口**：首次调用**同步将 `lifecycle` 设为 `'closed'`** 并立刻拒绝后续 `send()`；重复并发调用共享同一回收 Promise；若同时伴随子进程异常退出，SDK 先收敛退出处理并阻止再发 `'unavailable'`，再清理临时目录与租约。
-2. **终止在途 Run**。先撤销该轮的挂起交互。已接纳的轮次交付 `run.completed(status='interrupted', error.code='session_closed')`，尚未接纳的轮次以 `session_closed` 拒绝原调用。
+2. **终止在途 Run**：先撤销该轮的挂起交互。已接纳的轮次交付 `run.completed(status='interrupted', error.code='session_closed')`，尚未接纳的轮次以 `session_closed` 拒绝原调用。
 3. **优雅退场与强制回收时序**：
-   - **Linux / macOS（最坏约 9 秒）**：`thread/stop`（最多 `1.5s`）-> 关闭 `stdin` 等待整棵进程树退出（最多 `5s`）-> 对 `-pid` 进程组发 `SIGTERM`（最多 `2s`）-> 升级 `SIGKILL` 确认退出（最多 `0.5s`）。
-   - **Windows（最坏约 5.5 秒）**：依赖 `process.env.SystemRoot` 调用 `taskkill.exe /PID <pid> /T /F` 强制清理整棵子进程树并等待确认退出。
+   - **Linux / macOS（最坏约 9.5 秒）**：`thread/stop`（最多 `1.5s`）-> 关闭 `stdin` 等待整棵进程树退出（最多 `5s`）-> 对 `-pid` 进程组发 `SIGTERM`（主进程等待最多 `0.5s` + 进程组退出等待最多 `2s`）-> 升级 `SIGKILL` 确认退出（最多 `0.5s`）。
+   - **Windows（最坏约 12 秒）**：`thread/stop`（最多 `1.5s`）-> 关闭 `stdin` 等待优雅退出（最多 `5s`）-> 超时后依赖 `process.env.SystemRoot` 调用 `taskkill.exe /PID <pid> /T /F`（超时 `5s`）强制清理整棵子进程树并等待确认退出（最多 `0.5s`）。
 4. **收尾通知**：清理完成后发出 `session.state(state='closed')`。进程树回收失败时 `dispose()` 拒绝，可再次调用重试。SDK 在确认回收后释放本地租约。
 
-### 3.5 `session.run({ text })`
+### 3.5 `session.run(input)`
 
 与 `send()` 共用输入校验、持久化准入和单轮互斥。准入失败时拒绝 Promise。准入成功后返回与唯一 `run.completed` 事件一致的 `RunResult`，通过 `status` 判定完成、失败、取消或中断。交互仍由 `onEvent` 交给宿主，宿主按需回填或发起取消。
 

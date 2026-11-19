@@ -22,6 +22,7 @@ import { enumerateSdkProjectDirs } from './journalFiles.js'
 import {
   DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
   ModelConfigSchema,
+  SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
   type ServerEvent,
 } from './protocol/v1.js'
@@ -32,6 +33,10 @@ import {
   resolvePersistedOpenPlan,
   validateHistoryLimitTurns,
 } from './sessionStore.js'
+import {
+  validateSkillInvocationInput,
+  validateSkillsDirsInput,
+} from './skillsStore.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 import type {
   AgentErrorCode,
@@ -40,17 +45,20 @@ import type {
   ArtifactFileRef,
   DomainKnowledgeStatus,
   InteractionResponse,
+  InvokedSkillRef,
   PendingInteraction,
   QuestionItem,
   ResponseReceipt,
   ResumeAgentSessionOptions,
   ResumedAgentSession,
+  RunInput,
   RunResult,
   SessionOptions,
   SessionPermissionMode,
   SessionPersistenceMode,
   SessionPersistenceState,
   SessionState,
+  SkillsStatus,
 } from './types.js'
 
 interface InternalPendingInteraction {
@@ -84,6 +92,8 @@ interface ActiveRunState {
   candidateFiles: ArtifactFileRef[]
   referenceFiles: string[]
   referenceFilesSet: Set<string>
+  invokedSkills: InvokedSkillRef[]
+  invokedSkillsSet: Set<string>
   unresolvedSubmitError?: string
   lastErrorMessage?: string
   inputTokens: number
@@ -281,7 +291,7 @@ function prepareOutputDirectory(dirPath: string, create = false): string | undef
   }
 }
 
-export function validateSessionOptions(options: SessionOptions) {
+export function validateSessionOptions(options: SessionOptions, homeDir?: string) {
   if (!options || typeof options.onEvent !== 'function') {
     throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
   }
@@ -319,9 +329,10 @@ export function validateSessionOptions(options: SessionOptions) {
   const domainKnowledgeDir = options.domainKnowledgeDir
     ? validateDirectoryReadable(options.domainKnowledgeDir, 'domain_knowledge_unavailable', 'domainKnowledgeDir')
     : undefined
+  const skillsDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   return {
     persistenceMode, permissionMode, sessionId, accountKey,
-    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir,
+    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir, skillsDirs,
   }
 }
 
@@ -405,6 +416,7 @@ export class SessionOwner implements AgentSession {
   private cancelledInteractions = new Set<string>()
   private respondingInteractions = new Map<string, Promise<ResponseReceipt>>()
   private domainKnowledge?: DomainKnowledgeStatus
+  private skills?: SkillsStatus
   private lastResult?: RunResult
   private persistenceState: SessionPersistenceState
   private sdkPaths: SdkStoragePaths
@@ -479,8 +491,8 @@ export class SessionOwner implements AgentSession {
   ): Promise<Result> {
     const {
       persistenceMode, permissionMode, sessionId: requestedId, accountKey,
-      model: normalizedModel, workspaceRoot, domainKnowledgeDir,
-    } = validateSessionOptions(options)
+      model: normalizedModel, workspaceRoot, domainKnowledgeDir, skillsDirs,
+    } = validateSessionOptions(options, internalDeps?.homeDir)
     const sessionId = requestedId ?? randomUUID()
     const runtimePath = resolveRuntimePath(internalDeps?.runtimePath)
     const ripgrepPath = internalDeps?.ripgrepPath
@@ -569,6 +581,7 @@ export class SessionOwner implements AgentSession {
           workspaceRoot,
           outputDir,
           domainKnowledgeDir,
+          ...(skillsDirs ? { skillsDirs } : {}),
           sessionId,
           persistence: persistenceMode,
           permissionMode,
@@ -604,6 +617,7 @@ export class SessionOwner implements AgentSession {
         cwd: workspaceRoot,
         env,
         apiKeyForRedaction: normalizedModel.apiKey,
+        requireSkillsCapability: Boolean(skillsDirs && skillsDirs.length > 0),
         onEvent: (threadId, event) => owner.handleServerEvent(threadId, event),
         onExit: (info) => owner.handleRuntimeExit(info),
         onDiagnostic: (level, message) => owner.emitDiagnostic(level, message),
@@ -621,6 +635,7 @@ export class SessionOwner implements AgentSession {
         permissionMode,
         instructions: owner.options.instructions,
         domainKnowledgeDir,
+        ...(skillsDirs ? { skillsDirs } : {}),
         outputDir,
         persistenceMode,
         ...(sdkPaths.accountKey ? { accountKey: sdkPaths.accountKey } : {}),
@@ -635,7 +650,7 @@ export class SessionOwner implements AgentSession {
               artifactsDir: ephemeralArtifactsDir,
             }),
         disablePersistence: persistenceMode === 'disabled',
-        allowedTools: [...SDK_ALLOWED_TOOLS],
+        allowedTools: skillsDirs ? [...SDK_ALL_ALLOWED_TOOLS] : [...SDK_ALLOWED_TOOLS],
       })
       if (started.threadId !== owner.threadId || owner.lifecycle !== 'ready') {
         throw new AgentSdkError('protocol_mismatch', 'Runtime returned an unexpected thread identity or exited during startup')
@@ -691,18 +706,18 @@ export class SessionOwner implements AgentSession {
     return result
   }
 
-  async send(input: { text: string }): Promise<{ runId: string }> {
+  async send(input: RunInput): Promise<{ runId: string }> {
     return this.startRun(input)
   }
 
-  async run(input: { text: string }): Promise<RunResult> {
+  async run(input: RunInput): Promise<RunResult> {
     let resolveResult!: (result: RunResult) => void
     const result = new Promise<RunResult>(resolve => { resolveResult = resolve })
     await this.startRun(input, resolveResult)
     return result
   }
 
-  private startRun(input: { text: string }, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
+  private startRun(input: RunInput, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
     if (this.lifecycle === 'closed') {
       throw new AgentSdkError('session_closed', 'Session is closed')
     }
@@ -721,6 +736,13 @@ export class SessionOwner implements AgentSession {
     const text = input?.text
     if (typeof text !== 'string' || text.trim().length === 0) {
       throw new AgentSdkError('invalid_config', 'send({ text }) requires a non-empty string')
+    }
+    const skillInvocation = validateSkillInvocationInput(input?.skill)
+    if (skillInvocation && (!this.options.skillsDirs || this.options.skillsDirs.length === 0)) {
+      throw new AgentSdkError(
+        'invalid_config',
+        `Explicit skill invocation ("${skillInvocation.name}") requires SessionOptions.skillsDirs`,
+      )
     }
 
     const runId = randomUUID()
@@ -758,6 +780,8 @@ export class SessionOwner implements AgentSession {
       candidateFiles: [],
       referenceFiles: [],
       referenceFilesSet: new Set(),
+      invokedSkills: [],
+      invokedSkillsSet: new Set(),
       inputTokens: 0,
       outputTokens: 0,
       estimatedContextTokens: 0,
@@ -783,6 +807,12 @@ export class SessionOwner implements AgentSession {
         threadId: this.threadId,
         text,
         messageId: runId,
+        ...(skillInvocation
+          ? {
+              skill: skillInvocation.name,
+              ...(skillInvocation.args !== undefined ? { skillArgs: skillInvocation.args } : {}),
+            }
+          : {}),
       })
       .then(() => {
         if (this.activeRun !== run) return
@@ -889,11 +919,13 @@ export class SessionOwner implements AgentSession {
             activeTools: Array.from(run.activeTools.values()),
             ...(pendingInteraction ? { pendingInteraction } : {}),
             pendingInteractions,
+            invokedSkills: [...run.invokedSkills],
             compacting: run.compacting,
           }
         : null,
       persistence: { ...this.persistenceState },
       ...(this.domainKnowledge ? { domainKnowledge: { ...this.domainKnowledge } } : {}),
+      ...(this.skills ? { skills: this.skills } : {}),
       ...(this.lastResult ? { lastResult: { ...this.lastResult } } : {}),
     })
   }
@@ -1350,6 +1382,43 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'skills_status': {
+        if (!run) break
+        const status: SkillsStatus = {
+          directories: event.directories,
+          status: event.status,
+          skills: event.skills,
+          totalSkills: event.totalSkills,
+          truncated: event.truncated,
+          warnings: event.warnings,
+          ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
+        }
+        this.skills = status
+        this.emit({
+          type: 'context.skills',
+          sessionId: this.sessionId,
+          runId: run.runId,
+          timestamp: Date.now(),
+          skills: status,
+        })
+        break
+      }
+
+      case 'skill_invoked': {
+        if (!run) break
+        const dedupeKey = `${event.name}:${event.trigger}`
+        if (!run.invokedSkillsSet.has(dedupeKey)) {
+          run.invokedSkillsSet.add(dedupeKey)
+          run.invokedSkills.push({
+            name: event.name,
+            skillDir: event.skillDir,
+            skillFile: event.skillFile,
+            trigger: event.trigger,
+          })
+        }
+        break
+      }
+
       case 'submit_result_candidate': {
         if (!run) break
         run.candidateData = event.data
@@ -1587,6 +1656,7 @@ export class SessionOwner implements AgentSession {
       ...(run.candidateData !== undefined ? { data: run.candidateData } : {}),
       files: outcome.status === 'completed' ? run.candidateFiles : [],
       referenceFiles: [...run.referenceFiles],
+      invokedSkills: [...run.invokedSkills],
       ...(outcome.error ? { error: outcome.error } : {}),
     }
 

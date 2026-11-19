@@ -598,7 +598,7 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     sessionState.persistence.mode = 'create_or_resume'
     sessionState.activeRun = {
       runId: 'unadmitted-smoke-run', status: 'running', assistantMessages: [],
-      activeTools: [], compacting: false, pendingInteractions: [],
+      activeTools: [], compacting: false, pendingInteractions: [], invokedSkills: [],
     }
   }
   await reload()

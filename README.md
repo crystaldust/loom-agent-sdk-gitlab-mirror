@@ -10,10 +10,10 @@
 # Linux / macOS 分别校验摘要后本地安装
 sha256sum -c SHA256SUMS        # Linux
 shasum -a 256 -c SHA256SUMS     # macOS
-npm install ./loom-agent-sdk-0.2.0.tgz
+npm install ./loom-agent-sdk-0.3.0.tgz
 ```
 
-Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.2.0.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.2.0.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
+Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.3.0.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.3.0.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
 
 ## 快速开始
 
@@ -100,8 +100,8 @@ void main()
 
 ### 包根导出与历史查询入口
 
-- **ESM / TS**：`import { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } from '@loom/agent-sdk'`
-- **CommonJS**：`const { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } = require('@loom/agent-sdk')`
+- **ESM / TS**：`import { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } from '@loom/agent-sdk'`
+- **CommonJS**：`const { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } = require('@loom/agent-sdk')`
 
 `session.run()` 直接返回单轮结果，`session.send()` 返回接纳后的 `runId` 供交互式 UI 使用。Electron 主进程可用 `createSessionManager()` 管理单个活跃会话。续聊时通过 `resumeAgentSession()` 或 `manager.resumeSession()` 一次取得会话与历史首页。
 
@@ -113,7 +113,7 @@ void main()
 ## 核心安全与运行边界摘要
 
 - **凭证与协议隔离**：`model.baseUrl` 不含 `/v1/messages`；`apiKey` 通过管道注入 Runtime 内存，不进入环境变量、事件流与脱敏报错；出站请求关闭 thinking 与实验性扩展头以直连兼容端点。
-- **固定工具与权限**：仅开放 `Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`（Windows x64 暂不开放）、`AskUserQuestion`、`submit_result`；工作区与 `outputDir` 自动放行读写，`domainKnowledgeDir` 严格只读，受保护 `~/.loom/projects/agent-sdk` 与 `~/.loom/agent-sdk` 目录禁止模型枚举与写入。
+- **固定工具与权限**：基础 8 工具为 `Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`（Windows x64 暂不开放）、`AskUserQuestion`、`submit_result`；显式配置 `skillsDirs` 时按会话额外开放只读 `Skill` 工具（支持模型按需调用与 `send`/`run` 显式触发，禁止内联 shell 与权限/模型覆写）。工作区与 `outputDir` 自动放行读写，`domainKnowledgeDir` 与 `skillsDirs` 严格只读，受保护 `~/.loom/projects/agent-sdk` 与 `~/.loom/agent-sdk` 目录禁止模型枚举与写入。
 - **会话持久化与多账户隔离**：默认开启本地 JSONL 日志落盘并受 OS 排他锁保护，支持 `listSessions()` / `getSessionMessages()` 分页免模型查阅历史及按可选 `userId` 做多账户隔离；详见 [11. 会话历史、恢复与多账户隔离](docs/integration/11-session-history-and-isolation.md)。
 - **退出清理与验收边界**：使用托管器的 Electron 应用在 `before-quit` 等待 `manager.dispose()` 完成，独立持有会话时等待 `session.dispose()`。本机已完成 Apple Silicon macOS 可控 HTTP/SSE 与真实子进程集成校验。Linux x64 目标机（glibc/指令集/`noexec`/ELF 策略）、Windows 原生 Electron 及真实 DeepSeek 生产端点仍需目标环境实机验收。
 
@@ -128,7 +128,7 @@ void main()
 - [05. 事件流、消息格式与流式协议](docs/integration/05-events-and-message-formats.md)
 - [06. 内置工具参考与权限安全模型](docs/integration/06-tools-and-permissions.md)
 - [07. 人机交互：提问与审批回填](docs/integration/07-interactions-and-human-in-the-loop.md)
-- [08. 本机行业资料目录集成](docs/integration/08-domain-knowledge.md)
+- [08. 本机行业资料目录集成](docs/integration/08-domain-knowledge.md)（含与 `skillsDirs` 边界对比）
 - [09. 错误码参考、诊断与排错指南](docs/integration/09-errors-and-troubleshooting.md)
 - [10. Electron IPC 接线与目标环境验收](docs/integration/10-electron-ipc-and-deployment.md)
 - [11. 会话历史、恢复与多账户隔离](docs/integration/11-session-history-and-isolation.md)（重点推荐：历史列表、分页消息、`resume_only` 与 `userId` 隔离）

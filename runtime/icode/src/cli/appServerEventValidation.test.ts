@@ -41,6 +41,8 @@ const VALID_SAMPLES: Record<string, Record<string, unknown>> = {
   session_changes: { type: 'session_changes', snapshot: {} },
   domain_knowledge_status: { type: 'domain_knowledge_status', directory: '/tmp/dk', status: 'loaded', entryFiles: [], totalMarkdownFiles: 1, truncated: false },
   domain_knowledge_read: { type: 'domain_knowledge_read', filePath: 'README.md' },
+  skills_status: { type: 'skills_status', directories: ['/tmp/skills'], status: 'loaded', skills: [], totalSkills: 0, truncated: false, warnings: [] },
+  skill_invoked: { type: 'skill_invoked', name: 'demo', skillDir: '/tmp/skills/demo', skillFile: '/tmp/skills/demo/SKILL.md', trigger: 'model' },
   submit_result_candidate: { type: 'submit_result_candidate', files: [] },
   submit_result_failed: { type: 'submit_result_failed', reason: 'invalid' },
   turn_accepted: { type: 'turn_accepted', logId: 'log-1', runId: 'run-1' },

@@ -1,6 +1,6 @@
 # 05. 事件流、消息格式与流式协议
 
-本章说明 `SessionOptions.onEvent` 的投递契约、14 种事件、轮次时序，以及历史、快照和实时增量的衔接。
+本章说明 `SessionOptions.onEvent` 的投递契约、15 种事件、轮次时序，以及历史、快照和实时增量的衔接。
 
 ## 1. 事件投递契约与基础结构
 
@@ -24,7 +24,7 @@ export interface EventBase {
 4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致。
 5. **实例内排序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增，`getState().sequence` 是该快照的事件衔接位置。
 
-## 2. 14 种 `AgentEvent` 速查矩阵
+## 2. 15 种 `AgentEvent` 速查矩阵
 
 | 分组 | 事件 type | 触发时机 | 前端核心动作 |
 |---|---|---|---|
@@ -38,7 +38,8 @@ export interface EventBase {
 | 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功/失败并展示 <= 1000 字符纯文本预览 |
 | 人机交互 | interaction.requested | 需要提问（question）或审批（approval） | 以 interactionId 登记并展示交互卡片 |
 | 人机交互 | interaction.resolved | 交互已回填、被取消、过期或超时撤销 | 按 interactionId 立即关闭卡片；无剩余挂起项时恢复运行态 |
-| 上下文与诊断 | context.domain_knowledge | 每次 send() 模型请求前目录预扫完毕 | 展示资料加载状态或异常告警 |
+| 上下文与诊断 | context.domain_knowledge | 每次 send()/run() 模型请求前目录预扫完毕 | 展示资料加载状态或异常告警 |
+| 上下文与诊断 | context.skills | 配置 skillsDirs 时每次 send()/run() 模型请求前目录重扫完毕 | 展示可用技能清单、告警或目录异常 |
 | 上下文与诊断 | context.compaction | 自动上下文压缩开始或结束 | compacting 为 true 时显示「正在压缩上下文…」提示 |
 | 上下文与诊断 | usage.updated | 每轮模型响应 message_stop 及 Run 结束前 | 更新输入输出累计 token 与本地上下文占用进度条 |
 | 上下文与诊断 | diagnostic | API 重试（如 429）、root 无沙盒权限降级或异常诊断通知 | 记录脱敏诊断日志，按需弱提示重试或权限降级告警 |
@@ -48,7 +49,7 @@ export interface EventBase {
 以下展示一个包含「资料加载 -> 快工具 `Read` -> 需审批 `Bash` -> `submit_result` -> 流式输出」的典型时序：
 
 1. `run.state` (`status: 'started'`)
-2. `context.domain_knowledge` (`status: 'loaded'`)
+2. `context.domain_knowledge` (`status: 'loaded'`)；若会话配置了 `skillsDirs`，紧随其后并在首次模型请求前发出 `context.skills` (`status: 'loaded' | 'empty' | 'error'`)
 3. `tool.started` (`toolName: 'Read'`, `toolUseId: 'tu_1'`)
 4. `tool.completed` (`toolUseId: 'tu_1'`, `isError: false`) —— 快工具可能早于该轮 `usage.updated` 结束
 5. `usage.updated` —— 首轮模型调用在 `message_stop` 时推送累计服务端用量
@@ -169,7 +170,8 @@ type RunCompletedEvent = EventBase & {
     ],
     "referenceFiles": [
       "/opt/domain-docs/protocol.md"
-    ]
+    ],
+    "invokedSkills": []
   }
 }
 ```
@@ -249,7 +251,7 @@ type ToolStartedEvent = EventBase & {
 ```
 
 #### `tool.progress`
-当前版本仅 `Bash` 工具在执行命令期间触发 `tool.progress`（标准输出与合并后的 stderr 增量推送）；其余 7 个内置工具不产生进度推送。
+当前版本仅 `Bash` 工具在执行命令期间触发 `tool.progress`（标准输出与合并后的 stderr 增量推送）；其余内置工具（含 `Skill`）不产生进度推送。
 
 ```ts
 type ToolProgressEvent = EventBase & {
@@ -337,7 +339,7 @@ type InteractionResolvedEvent = EventBase & {
   "reason": "User approved command in UI"
 }
 ```
-常见 `reason` 取值：用户提交的自定义 `reason`（`responded`）、`run_cancelled`、`session_disposed`、`runtime_crashed`、`run_ended`、`timeout`（权限等待超时配置生效时）及 `aborted`。
+常见 `reason` 取值：审批响应（`kind: 'approval'` 且 `resolution: 'responded'`）中宿主提交的自定义 `reason`（`question` 类型响应无 `reason` 字段）；撤销/失效场景下的 `run_cancelled`、`session_disposed`、`runtime_crashed`、`run_ended`、`timeout`（权限等待超时配置生效时）及 `aborted`。
 
 ### 5.5 上下文、用量与诊断事件
 
@@ -367,6 +369,43 @@ type DomainKnowledgeEvent = EventBase & {
 }
 ```
 
+#### `context.skills`
+```ts
+type SkillsContextEvent = EventBase & {
+  type: 'context.skills'
+  runId: string
+  skills: SkillsStatus
+}
+```
+```json
+{
+  "type": "context.skills",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 12,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000001080,
+  "skills": {
+    "directories": ["/opt/app/skills"],
+    "status": "loaded",
+    "skills": [
+      {
+        "name": "code-review",
+        "description": "Structured code review checklist",
+        "sourceDir": "/opt/app/skills",
+        "skillDir": "/opt/app/skills/code-review",
+        "skillFile": "/opt/app/skills/code-review/SKILL.md",
+        "userInvocable": true,
+        "disableModelInvocation": false
+      }
+    ],
+    "totalSkills": 1,
+    "truncated": false,
+    "warnings": []
+  }
+}
+```
+
 #### `context.compaction`
 ```ts
 type CompactionEvent = EventBase & {
@@ -380,7 +419,7 @@ type CompactionEvent = EventBase & {
   "type": "context.compaction",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 12,
+  "sequence": 13,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007200,
   "compacting": true
@@ -403,7 +442,7 @@ type UsageUpdatedEvent = EventBase & {
   "type": "usage.updated",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 13,
+  "sequence": 14,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007900,
   "inputTokens": 4280,
@@ -428,7 +467,7 @@ type DiagnosticEvent = EventBase & {
   "type": "diagnostic",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 14,
+  "sequence": 15,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000008400,
   "level": "warn",

@@ -46,7 +46,7 @@ import {
   type OpenJournalOptions,
 } from './sessionJournal.js'
 import { SessionRecoveryError } from './threadRecovery.js'
-import { SDK_SERVER_CAPABILITY_JOURNAL } from '../../../../src/protocol/v1.js'
+import { SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS } from '../../../../src/protocol/v1.js'
 
 /**
  * Phase 6 / Phase 2c：app-server daemon 控制面（北极星多会话）。
@@ -104,6 +104,8 @@ export type TurnRunner = (input: {
   text: string
   messageId?: string
   images?: { mediaType: string; data: string }[]
+  skill?: string
+  skillArgs?: string
   abortController: AbortController
 }) => AsyncIterable<TurnEvent>
 
@@ -312,7 +314,7 @@ export async function runAppServerDispatch(
               version: options.serverVersion ?? '0.0.0',
             },
             capabilities: isDirectProviderMode()
-              ? ['thread-api', SDK_SERVER_CAPABILITY_JOURNAL]
+              ? ['thread-api', SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
           if (isDirectProviderMode()) directInitialized = true
@@ -418,6 +420,9 @@ export async function runAppServerDispatch(
           }
           const instructions = typeof req.params?.instructions === 'string' ? req.params.instructions : undefined
           const domainKnowledgeDir = typeof req.params?.domainKnowledgeDir === 'string' ? req.params.domainKnowledgeDir : undefined
+          const skillsDirs = Array.isArray(req.params?.skillsDirs)
+            ? req.params.skillsDirs.filter((d): d is string => typeof d === 'string')
+            : undefined
           const outputDir = typeof req.params?.outputDir === 'string' ? req.params.outputDir : undefined
           const disablePersistence = typeof req.params?.disablePersistence === 'boolean' ? req.params.disablePersistence : isDirectProviderMode()
           const persistenceMode = (typeof req.params?.persistenceMode === 'string'
@@ -558,6 +563,7 @@ export async function runAppServerDispatch(
                   workspaceRoot: cwd,
                   outputDir,
                   domainKnowledgeDir,
+                  skillsDirs,
                   persistenceMode,
                   projectKey,
                   journalFile,
@@ -804,6 +810,8 @@ export async function runAppServerDispatch(
         case M.turnSend: {
           const threadId = String(req.params?.threadId ?? '')
           const text = typeof req.params?.text === 'string' ? req.params.text : ''
+          const skill = typeof req.params?.skill === 'string' ? req.params.skill : undefined
+          const skillArgs = typeof req.params?.skillArgs === 'string' ? req.params.skillArgs : undefined
           const images = Array.isArray(req.params?.images)
             ? (req.params.images as { mediaType: string; data: string }[])
             : undefined
@@ -941,7 +949,7 @@ export async function runAppServerDispatch(
                 })
               }
               rt.normalizer.resetForNewTurn(runId)
-              for await (const ev of runTurn({ threadId, text, images, messageId, abortController: rt.abortController })) {
+              for await (const ev of runTurn({ threadId, text, images, messageId, skill, skillArgs, abortController: rt.abortController })) {
                 flushThreadSdkEvents()
                 logResultErrorDiagnostic(threadId, ev as Record<string, unknown>)
                 emitNormalized(ev as Record<string, unknown>)

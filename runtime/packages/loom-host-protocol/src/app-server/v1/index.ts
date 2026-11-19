@@ -64,6 +64,7 @@ export const KNOWN_SERVER_CAPABILITIES = [
   "integration-delegation-policy-v1", // per-thread restriction with kernel-confirmed effective value
   "session-changes-v1", // 内核支持会话净差异域（对偶 KNOWN_HOST_CAPABILITIES 同名项）
   "session-journal-v1", // 独立 SDK 会话日志与封口协议
+  "sdk-skills-v1", // 受控 SDK 本地技能目录与 Skill 工具协议
 ] as const
 export type KnownServerCapability = (typeof KNOWN_SERVER_CAPABILITIES)[number]
 
