@@ -5,14 +5,14 @@
 ## 源码目录结构
 
 - `src/`：公开 TypeScript API、`SessionOwner`、单会话托管器、只读会话历史存储（`sessionStore.ts`）、受控本地技能扫描与加载（`skillsStore.ts`）、进程组清理、环境隔离与协议 schema
-- `runtime/`：提取的 Agent Runtime 内核源码闭包及 `@loom/*` 内部依赖（含 JSONL 日志与 OS 文件锁）
+- `runtime/`：提取的 Agent Runtime 内核源码闭包及 `@loom/host-protocol` 最小协议子包（含 JSONL 日志与 OS 文件锁）
 - `scripts/`：`build-sdk.mjs`（压缩单文件 ESM/CJS 构建与声明聚合）、`build-runtime.mjs`（Runtime 与静态 `rg` 编译打包）、`bump-version.mjs` / `version-lib.mjs`（版本升级与一致性校验）与 `pack-delivery.mjs`（交付物打包与路径/来源门禁）
 - `examples/electron/`：Electron 浅色双栏对话示例（主进程持有会话、历史列表与 `userId` 隔离、`before-quit` 回收）
 - `tests/`：单元测试、交付包/品牌洁净门禁与真实 Runtime + 可控 HTTP/SSE 端到端集成测试
 
 ## 构建与验证命令
 
-交付包须在 macOS 或 Linux 上构建以保留 Unix 可执行权限。构建依赖 Node.js、npm、Bun 与 tar（macOS 使用系统 `codesign`，从 Linux 构建 macOS 制品使用 `rcodesign`）。首次拉仓或执行 `npm run clean` 后，应**先运行 `npm run pack:delivery`** 再跑全量 `npm test`（交付门禁与品牌门禁依赖已构建的 `dist/` 与 `bin/`）：
+交付包须在 macOS 或 Linux 上构建以保留 Unix 可执行权限。构建依赖 Node.js、npm、Bun 与 tar（macOS 使用系统 `codesign`，从 Linux 构建 macOS 制品使用 `rcodesign`）。首次拉仓须先在仓库根目录执行 `npm install`，并按 [runtime/icode/README.md](runtime/icode/README.md) 安装 Bun 依赖与内部软链接；在干净工作区或执行 `npm run clean` 后，应**先运行 `npm run pack:delivery`**（当前版本交付包已存在时，本地同版本调试传 `--allow-same-version`，新交付传 `--bump`）再跑全量 `npm test`（交付门禁与品牌门禁依赖已构建的 `dist/`、`bin/` 与 `dist/delivery/`）：
 
 ```bash
 npm run clean                   # 清理 dist/esm、dist/cjs、dist/delivery 与 bin/
@@ -26,8 +26,8 @@ npm run pack:delivery -- --allow-same-version # 仅用于本地开发同版本�
 npm run version:bump -- minor   # 仅升级 package.json 并同步锁文件、文档与 Electron 示例引用（不立即打包）
 npm run version:sync            # 将锁文件、文档与 Electron 示例引用对齐到当前 package.json 版本
 npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
-npm run test:unit               # 仅运行 tests/unit/
-npm run test:integration        # 仅运行 tests/integration/
+npm run test:unit               # 运行 tests/unit/（含依赖 pack:delivery 的交付与品牌门禁；定向单测可用 npx vitest run tests/unit/<file>）
+npm run test:integration        # 运行 tests/integration/（加载 dist/runtime/<platform>-<arch>/ 宿主 Runtime）
 ```
 
 > 文档编写约束：`pack-delivery.mjs` 会对交付包内所有 `.md` 文件执行构建机绝对路径泄漏门禁。编写示例路径时**禁止**使用 `/Users/<name>/...` 或 `C:\Users\<name>\...`，请统一使用 `/opt/...`、`/workspace/...`、`D:\projects\...` 或 `~/.loom/...`。
