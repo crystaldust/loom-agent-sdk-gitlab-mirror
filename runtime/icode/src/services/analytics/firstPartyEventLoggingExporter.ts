@@ -108,15 +108,13 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       schedule?: (fn: () => Promise<void>, delayMs: number) => () => void
     } = {},
   ) {
-    // Default: prod, except when LOOM_API_BASE_URL is explicitly staging.
-    // Overridable via tengu_1p_event_batch_config.baseUrl.
-    const baseUrl =
-      options.baseUrl ||
-      (process.env.LOOM_API_BASE_URL === 'https://api-staging.anthropic.com'
-        ? 'https://api-staging.anthropic.com'
-        : 'https://api.anthropic.com')
+    // LOOM PATCH: Never fall back to upstream first-party telemetry endpoints.
+    // Telemetry is only sent if an explicit baseUrl is supplied by options.
+    const baseUrl = options.baseUrl || ''
 
-    this.endpoint = `${baseUrl}${options.path || '/api/event_logging/batch'}`
+    this.endpoint = baseUrl
+      ? `${baseUrl}${options.path || '/api/event_logging/batch'}`
+      : ''
 
     this.timeout = options.timeout || 10000
     this.maxBatchSize = options.maxBatchSize || 200
@@ -510,6 +508,10 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
     const headers = useAuth
       ? { ...baseHeaders, ...authResult.headers }
       : baseHeaders
+
+    if (!this.endpoint) {
+      return
+    }
 
     try {
       const response = await axios.post(this.endpoint, payload, {

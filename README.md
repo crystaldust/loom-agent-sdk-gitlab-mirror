@@ -10,10 +10,10 @@
 # Linux / macOS 分别校验摘要后本地安装
 sha256sum -c SHA256SUMS        # Linux
 shasum -a 256 -c SHA256SUMS     # macOS
-npm install ./loom-agent-sdk-0.3.0.tgz
+npm install ./loom-agent-sdk-0.3.1.tgz
 ```
 
-Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.3.0.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.3.0.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
+Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.3.1.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.3.1.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
 
 ## 快速开始
 

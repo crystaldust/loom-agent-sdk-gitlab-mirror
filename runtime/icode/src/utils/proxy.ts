@@ -295,7 +295,7 @@ export function getWebSocketProxyUrl(url: string): string | undefined {
  *   env var is set by `claude ssh` on the remote CLI to route API calls through
  *   an ssh -R forwarded unix socket to a local auth proxy. It MUST NOT leak
  *   into non-Anthropic-API fetch paths (MCP HTTP/SSE transports, etc.) or those
- *   requests get misrouted to api.anthropic.com. Only the Anthropic SDK client
+ *   requests get misrouted to the upstream model API. Only the model SDK client
  *   should pass `true` here.
  */
 export function getProxyFetchOptions(opts?: { forAnthropicAPI?: boolean }): {

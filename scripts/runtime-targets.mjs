@@ -27,6 +27,15 @@ export const RUNTIME_TARGETS = {
 
 export const DELIVERY_TARGETS = ['linux-x64', 'win32-x64', 'darwin-arm64']
 
+// Staging, internal-only, and upstream first-party domains that must never appear in delivered customer binaries or bundles.
+export const FORBIDDEN_INTERNAL_DOMAINS = [
+  'loom-staging.aicoda.tech',
+  'downloads.loom.aicoda.tech',
+  'ant.dev',
+  'fedstart.com',
+  'anthropic.com',
+]
+
 export const REQUIRED_INTEGRATION_DOCS = [
   '01-overview-and-architecture.md',
   '02-initialization-and-configuration.md',

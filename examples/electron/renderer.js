@@ -1,9 +1,11 @@
 (() => {
   const modeBadge = document.getElementById('modeBadge')
   const newSessionBtn = document.getElementById('newSessionBtn')
-  const accountScopeBadge = document.getElementById('accountScopeBadge')
-  const userIdInput = document.getElementById('userIdInput')
-  const switchUserBtn = document.getElementById('switchUserBtn')
+  const userSelect = document.getElementById('userSelect')
+  const addUserBtn = document.getElementById('addUserBtn')
+  const removeUserBtn = document.getElementById('removeUserBtn')
+  const addUserForm = document.getElementById('addUserForm')
+  const newUserIdInput = document.getElementById('newUserIdInput')
   const historyHeading = document.getElementById('historyHeading')
   const historyBtn = document.getElementById('historyBtn')
   const historyBar = document.getElementById('historyBar')
@@ -11,15 +13,25 @@
   const statusDot = document.getElementById('statusDot')
   const statusEl = document.getElementById('sessionStatusText')
   const usageEl = document.getElementById('usageText')
+  const permissionModeBadge = document.getElementById('permissionModeBadge')
   const toggleCfgBtn = document.getElementById('toggleCfgBtn')
   const connectBtn = document.getElementById('connectBtn')
 
   const settingsDrawer = document.getElementById('settingsDrawer')
+  const closeCfgBtn = document.getElementById('closeCfgBtn')
+  const startFromSettingsBtn = document.getElementById('startFromSettingsBtn')
+  const settingsFeedback = document.getElementById('settingsFeedback')
   const baseUrlInput = document.getElementById('baseUrlInput')
   const modelInput = document.getElementById('modelInput')
   const apiKeyInput = document.getElementById('apiKeyInput')
   const workspaceInput = document.getElementById('workspaceInput')
+  const permissionModeInput = document.getElementById('permissionModeInput')
+  const permissionModeWarning = document.getElementById('permissionModeWarning')
   const dkInput = document.getElementById('dkInput')
+  const skillsDirsInput = document.getElementById('skillsDirsInput')
+  const demoSkillsBtn = document.getElementById('demoSkillsBtn')
+  const scanSkillsBtn = document.getElementById('scanSkillsBtn')
+  const skillsScanStatus = document.getElementById('skillsScanStatus')
   const ephemeralCheckbox = document.getElementById('ephemeralCheckbox')
   const saveCfgBtn = document.getElementById('saveCfgBtn')
 
@@ -27,6 +39,10 @@
   const promptInput = document.getElementById('promptInput')
   const cancelBtn = document.getElementById('cancelBtn')
   const sendBtn = document.getElementById('sendBtn')
+  const skillControls = document.getElementById('skillControls')
+  const skillSelect = document.getElementById('skillSelect')
+  const skillArgsInput = document.getElementById('skillArgsInput')
+  const activeSkillStatus = document.getElementById('activeSkillStatus')
 
   const HISTORY_LIST_PAGE_SIZE = 8
   const PREVIEW_TURN_PAGE_SIZE = 2
@@ -35,6 +51,8 @@
   let running = false
   let switchingSession = false
   let historyListOpSeq = 0
+  let previewOpSeq = 0
+  let composingPrompt = false
   let statusHintText = ''
   let activeSessionId = null
   let activeSessionInstanceId = null
@@ -45,12 +63,70 @@
   let previewState = null
   let liveHistoryState = null
   let cachedHistoryItems = []
+  let demoSkillsDir = ''
+  let activeSkills
+
+  function getSkillsDirs() {
+    return skillsDirsInput.value.split(/\r?\n/).map(dir => dir.trim()).filter(Boolean)
+  }
+
+  function skillCatalogMessage(status) {
+    if (!status) return ''
+    if (status.status === 'error') return status.errorMessage || '技能目录不可用'
+    if (status.status === 'empty') return '未发现可用技能'
+    const count = status.warnings.length
+    return `已发现 ${status.totalSkills} 个技能${count ? ` · ${count} 条告警` : ''}`
+  }
+
+  function updateSkillSelection() {
+    const selected = activeSkills?.skills.find(skill => skill.name === skillSelect.value)
+    skillArgsInput.hidden = !selected
+    if (!selected) skillArgsInput.value = ''
+    skillArgsInput.placeholder = selected?.argumentHint || '技能参数（可选）'
+    activeSkillStatus.textContent = selected?.description || skillCatalogMessage(activeSkills)
+  }
+
+  function renderSkillCatalog(status, reset = false) {
+    const selected = reset ? '' : skillSelect.value
+    if (reset) skillArgsInput.value = ''
+    activeSkills = status
+    const options = status?.skills.filter(skill => skill.userInvocable) ?? []
+    skillSelect.replaceChildren(
+      new Option('由模型按需选用', ''),
+      ...options.map(skill => new Option(skill.name + (skill.disableModelInvocation ? '（仅显式）' : ''), skill.name)),
+    )
+    skillSelect.value = options.some(skill => skill.name === selected) ? selected : ''
+    updateSkillSelection()
+  }
+
+  function renderInvokedSkills(runId, skills) {
+    if (!skills?.length) return
+    const invocations = skills.map(skill => `${skill.name}（${skill.trigger === 'explicit' ? '显式' : '模型调用'}）`)
+    appendMessage(`skills-${runId}`, 'system', `已调用技能：${invocations.join('、')}`)
+  }
   let cachedHistoryNextCursor = null
 
+  const accountStorageKey = 'loom-example-accounts'
+  let savedAccounts
+  try {
+    savedAccounts = JSON.parse(localStorage.getItem(accountStorageKey))
+  } catch {
+    savedAccounts = null
+  }
+  const userIds = new Set(Array.isArray(savedAccounts?.users)
+    ? savedAccounts.users.filter(id => typeof id === 'string' && id && id.trim() === id && id !== 'default')
+    : [])
+  userSelect.append(...Array.from(userIds, id => new Option(id, id)))
+  userSelect.value = userIds.has(savedAccounts?.selected) ? savedAccounts.selected : ''
+  const accountDrafts = new Map()
+  let draftAccount = userSelect.value
+
   function currentUserId() {
-    if (!userIdInput) return undefined
-    const trimmed = userIdInput.value.trim()
-    return trimmed === '' ? undefined : trimmed
+    return userSelect.value || undefined
+  }
+
+  function isLiveAccountSelected() {
+    return (currentUserId() ?? null) === activeUserId
   }
 
   function setStatus(text, kind = 'idle') {
@@ -67,23 +143,27 @@
   }
 
   function setDrawerOpen(open) {
-    if (!settingsDrawer || !toggleCfgBtn) return
-    settingsDrawer.classList.toggle('is-collapsed', !open)
-    toggleCfgBtn.textContent = open ? '收起配置 ▴' : '配置 ▾'
+    if (settingsDrawer.open === open) return
+    if (open) settingsDrawer.showModal()
+    else settingsDrawer.close()
+    toggleCfgBtn.setAttribute('aria-expanded', String(open))
   }
 
-  function updateAccountBadge() {
-    const scope = currentUserId()
-    if (!accountScopeBadge) return
-    if (scope !== undefined) {
-      accountScopeBadge.textContent = `userId: ${scope}`
-      accountScopeBadge.className = 'badge accent'
-    } else {
-      accountScopeBadge.textContent = '默认空间'
-      accountScopeBadge.className = 'badge'
-    }
+  function setSettingsFeedback(text, isError = false) {
+    settingsFeedback.textContent = text
+    settingsFeedback.classList.toggle('is-error', isError)
   }
 
+  function renderPermissionMode(mode) {
+    const bypass = mode === 'bypassPermissions'
+    permissionModeBadge.hidden = !mode
+    permissionModeBadge.textContent = bypass ? '权限：免审批' : '权限：按需审批'
+    permissionModeBadge.classList.toggle('permission-bypass', bypass)
+  }
+
+  function updatePermissionModeWarning() {
+    permissionModeWarning.hidden = permissionModeInput.value !== 'bypassPermissions'
+  }
   function basenameOf(path) {
     const parts = String(path || '').split(/[\\/]/).filter(Boolean)
     return parts.length > 0 ? parts[parts.length - 1] : String(path || '')
@@ -130,9 +210,8 @@
     for (const turn of turns || []) {
       for (const msg of turn.messages || []) {
         if (messageNodes.has(msg.messageId)) continue
-        const node = document.createElement('div')
-        node.className = `msg ${msg.role}`
-        node.textContent = msg.text
+        const node = createMessageNode(msg.role)
+        messageTextNode(node).textContent = msg.text
         messageNodes.set(msg.messageId, node)
         fragment.appendChild(node)
         appended += 1
@@ -196,7 +275,7 @@
       resumeBtn.onclick = () => { void resumeHistoricalSession(options.sessionId, options.userId) }
       actions.appendChild(resumeBtn)
 
-      if (sessionReady && activeSessionId) {
+      if (sessionReady && activeSessionId && isLiveAccountSelected()) {
         const backBtn = document.createElement('button')
         backBtn.className = 'btn-secondary btn-xs'
         backBtn.textContent = '回到当前会话'
@@ -276,15 +355,18 @@
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, nextCursor, userId }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, nextCursor, userId, initialSkills }, events, keepPreview = false) {
+    const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
     activeUserId = userId ?? null
     const run = sessionState?.activeRun
     sessionReady = sessionState?.lifecycle === 'ready'
+    renderPermissionMode(sessionReady && isLiveAccountSelected() ? sessionState.permissionMode : undefined)
     // An admission rejected after a reload only settles the old document's send promise.
     running = Boolean(run?.userMessage)
+    renderSkillCatalog(sessionState?.skills ?? initialSkills, instanceChanged)
     liveHistoryState = sessionState && nextCursor
       ? { sessionId: sessionState.sessionId, userId, nextCursor, loadingOlder: false }
       : null
@@ -293,12 +375,21 @@
       previewState = null
       messagesEl.replaceChildren()
       messageNodes.clear()
+      if (sessionState && !isLiveAccountSelected()) {
+        showEmptyState('此用户暂无打开的会话', '可以新建会话，或从左侧选择历史。')
+        replaySessionEvents(events)
+        updateControls()
+        return
+      }
       for (const item of history) appendMessage(item.id, item.role, item.text)
       if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
+      const lastResult = sessionState?.lastResult
+      if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
       if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
       for (const message of run?.assistantMessages ?? []) appendMessage(message.messageId, 'assistant', message.text)
       for (const tool of run?.activeTools ?? []) renderActiveTool(tool.toolUseId, tool.toolName, tool.progressPreview)
       for (const interaction of run?.pendingInteractions ?? []) appendInteractionCard(interaction)
+      if (run) renderInvokedSkills(run.runId, run.invokedSkills)
       if (sessionState) {
         setStatus(
           statusHintText || `当前会话 #${activeSessionId.slice(0, 8)}${activeUserId !== null ? ` (${activeUserId})` : ''}`,
@@ -320,7 +411,7 @@
       if (keepPreview && (!boot.sessionState || boot.sessionState.sessionInstanceId === activeSessionInstanceId)) return
       if (boot.sessionState?.sessionInstanceId !== activeSessionInstanceId) statusHintText = ''
       restoreLiveSession(boot, events, keepPreview)
-      if (!previewState) {
+      if (!previewState && isLiveAccountSelected()) {
         if (!boot.sessionState) {
           setStatus('当前无活跃会话', 'idle')
         } else if (!messagesEl.hasChildNodes()) {
@@ -335,16 +426,54 @@
     }
   }
 
+  function messageTextNode(node) {
+    return node?.querySelector('.msg-text') ?? node
+  }
+
+  function createMessageNode(role) {
+    const node = document.createElement('div')
+    node.className = `msg ${role}`
+    if (role !== 'user' && role !== 'assistant') return node
+
+    const body = document.createElement('div')
+    body.className = 'msg-text'
+    const copy = document.createElement('button')
+    copy.type = 'button'
+    copy.className = 'msg-copy'
+    const copyLabel = role === 'user' ? '复制问题' : '复制回答'
+    copy.title = copyLabel
+    copy.setAttribute('aria-label', copyLabel)
+    let resetCopyFeedback
+    copy.onclick = async () => {
+      try {
+        await window.agentChat.copyMessage(body.textContent ?? '')
+        copy.dataset.state = 'copied'
+        copy.title = '已复制'
+      } catch {
+        copy.dataset.state = 'error'
+        copy.title = '复制失败'
+      }
+      clearTimeout(resetCopyFeedback)
+      copy.setAttribute('aria-label', copy.title)
+      resetCopyFeedback = setTimeout(() => {
+        delete copy.dataset.state
+        copy.title = copyLabel
+        copy.setAttribute('aria-label', copyLabel)
+      }, 1600)
+    }
+    node.append(body, copy)
+    return node
+  }
+
   function appendMessage(id, role, text) {
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
-      node = document.createElement('div')
-      node.className = `msg ${role}`
+      node = createMessageNode(role)
       messagesEl.appendChild(node)
       messageNodes.set(id, node)
     }
-    node.textContent = text
+    messageTextNode(node).textContent = text
     scrollToBottom()
     return node
   }
@@ -534,10 +663,18 @@
   }
 
   function updateControls() {
-    sendBtn.disabled = !sessionReady || switchingSession || running || Boolean(previewState)
+    const liveAccountSelected = isLiveAccountSelected()
+    sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
+    skillControls.hidden = !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
+    skillSelect.disabled = sendBtn.disabled || skillSelect.options.length < 2
+    skillArgsInput.disabled = skillSelect.disabled
     cancelBtn.disabled = !running
     if (newSessionBtn) newSessionBtn.disabled = switchingSession || running
-    if (connectBtn) connectBtn.disabled = switchingSession || running
+    connectBtn.disabled = startFromSettingsBtn.disabled = switchingSession || running
+    userSelect.disabled = addUserBtn.disabled = switchingSession || running
+    removeUserBtn.disabled = userSelect.disabled || !currentUserId()
+    addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
+    permissionModeInput.disabled = switchingSession
   }
 
   function applyLiveEvent(ev) {
@@ -551,12 +688,31 @@
     }
     if (ev.sequence <= lastSequence) return
     lastSequence = ev.sequence
+    if (!isLiveAccountSelected()) {
+      if (ev.type === 'session.state') {
+        sessionReady = ev.state === 'ready'
+        if (!sessionReady) {
+          running = false
+          statusHintText = ''
+          renderPermissionMode(undefined)
+        }
+        updateControls()
+      } else if (ev.type === 'run.state') {
+        running = true
+        updateControls()
+      } else if (ev.type === 'run.completed') {
+        running = false
+        updateControls()
+      }
+      return
+    }
     switch (ev.type) {
       case 'session.state':
         sessionReady = ev.state === 'ready'
         if (!sessionReady) {
           running = false
           statusHintText = ''
+          renderPermissionMode(undefined)
         }
         if (!previewState) {
           if (ev.state === 'ready' && statusHintText) {
@@ -583,7 +739,7 @@
         break
       case 'message.delta': {
         if (previewState) break
-        const existing = messageNodes.get(ev.messageId)?.textContent ?? ''
+        const existing = messageTextNode(messageNodes.get(ev.messageId))?.textContent ?? ''
         appendMessage(ev.messageId, 'assistant', existing + ev.delta)
         break
       }
@@ -616,6 +772,10 @@
           'system',
           `行业资料: ${ev.knowledge.status}, 文件数=${ev.knowledge.totalMarkdownFiles}`,
         )
+        break
+      case 'context.skills':
+        renderSkillCatalog(ev.skills)
+        updateControls()
         break
       case 'interaction.requested':
         if (previewState) break
@@ -653,6 +813,7 @@
               `结构化成果: ${JSON.stringify({ data: ev.result.data, files: ev.result.files, referenceFiles: ev.result.referenceFiles })}`,
             )
           }
+          renderInvokedSkills(ev.runId, ev.result.invokedSkills)
         }
         updateControls()
         void refreshHistoryBar()
@@ -665,15 +826,55 @@
     else applyLiveEvent(ev)
   })
 
-  if (toggleCfgBtn && settingsDrawer) {
-    toggleCfgBtn.onclick = () => {
-      const collapsed = settingsDrawer.classList.contains('is-collapsed')
-      setDrawerOpen(collapsed)
+  toggleCfgBtn.onclick = () => setDrawerOpen(true)
+  closeCfgBtn.onclick = () => setDrawerOpen(false)
+  permissionModeInput.addEventListener('change', updatePermissionModeWarning)
+  settingsDrawer.addEventListener('close', () => {
+    toggleCfgBtn.setAttribute('aria-expanded', String(settingsDrawer.open))
+  })
+  settingsDrawer.addEventListener('click', (event) => {
+    if (event.target !== settingsDrawer) return
+    const bounds = settingsDrawer.getBoundingClientRect()
+    if (event.clientX < bounds.left || event.clientX >= bounds.right) setDrawerOpen(false)
+  })
+
+  demoSkillsBtn.onclick = () => {
+    skillsDirsInput.value = demoSkillsDir
+    skillsDirsInput.dispatchEvent(new Event('input'))
+  }
+  skillsDirsInput.addEventListener('input', () => { skillsScanStatus.textContent = '' })
+  scanSkillsBtn.onclick = async () => {
+    const draft = skillsDirsInput.value
+    const directories = getSkillsDirs()
+    if (!directories.length) {
+      skillsScanStatus.textContent = '请填写技能目录'
+      return
+    }
+    scanSkillsBtn.disabled = true
+    skillsScanStatus.textContent = '正在扫描…'
+    try {
+      const status = await window.agentChat.listSkills(directories)
+      if (skillsDirsInput.value !== draft) return
+      const names = status.skills.slice(0, 12).map(skill => skill.name).join('、')
+      const warnings = status.warnings.slice(0, 3).map(warning => warning.message)
+      skillsScanStatus.textContent = [
+        skillCatalogMessage(status) + (names ? ` · ${names}${status.skills.length > 12 ? '…' : ''}` : ''),
+        ...warnings,
+      ].join('\n')
+    } catch (err) {
+      if (skillsDirsInput.value === draft) skillsScanStatus.textContent = `扫描失败：${err.message || err}`
+    } finally {
+      scanSkillsBtn.disabled = false
     }
   }
+  skillSelect.addEventListener('change', () => {
+    skillArgsInput.value = ''
+    updateSkillSelection()
+  })
 
   saveCfgBtn.onclick = async () => {
     saveCfgBtn.disabled = true
+    setSettingsFeedback('正在保存配置…')
     try {
       const saved = await window.agentChat.saveSettings({
         baseUrl: baseUrlInput.value,
@@ -681,14 +882,19 @@
         apiKey: apiKeyInput.value,
         workspaceRoot: workspaceInput.value,
         domainKnowledgeDir: dkInput.value,
+        skillsDirs: getSkillsDirs(),
       })
       if (saved.hasSavedApiKey) {
         apiKeyInput.value = ''
         apiKeyInput.placeholder = `已保存 (${saved.apiKeyMask})，留空即沿用`
       }
-      setStatus('配置已保存到本机，点击「+ 新建会话」或「启动会话」即可使用', sessionReady ? 'ready' : 'idle')
+      const message = '配置已保存，下次启动会话时生效'
+      setSettingsFeedback(message)
+      setStatus(message, sessionReady ? 'ready' : 'idle')
     } catch (err) {
-      setStatus(`保存失败: ${err.message || err}`, 'error')
+      const message = `保存失败: ${err.message || err}`
+      setSettingsFeedback(message, true)
+      setStatus(message, 'error')
     } finally {
       saveCfgBtn.disabled = false
     }
@@ -698,11 +904,14 @@
     if (switchingSession || running) return
     const resuming = sessionId !== undefined
     const persistence = resuming ? 'resume_only' : ephemeralCheckbox?.checked ? 'disabled' : 'create_or_resume'
+    const permissionMode = permissionModeInput.value
     switchingSession = true
     const events = bufferSessionEvents()
     updateControls()
     statusHintText = ''
-    setStatus(resuming ? '正在恢复会话...' : '正在启动新会话...', 'idle')
+    const message = resuming ? '正在恢复会话…' : '正在启动新会话…'
+    setSettingsFeedback(message)
+    setStatus(message, 'idle')
     try {
       const view = await window.agentChat.configure({
         baseUrl: baseUrlInput.value,
@@ -710,8 +919,10 @@
         apiKey: apiKeyInput.value,
         workspaceRoot: workspaceInput.value,
         domainKnowledgeDir: dkInput.value || undefined,
+        skillsDirs: getSkillsDirs(),
         sessionId,
         userId,
+        permissionMode,
         persistence,
       })
       if (view.savedApiKeyMask) {
@@ -724,7 +935,13 @@
       statusHintText = resuming
         ? '已恢复会话 #' + shortId + ' (' + account + ') · 上下文 ' + state.persistence.restoredMessageCount + ' 条'
         : '当前会话 #' + shortId + ' (' + account + ')' + (persistence === 'disabled' ? ' · 临时' : '')
+      if (permissionMode === 'bypassPermissions' && state.permissionMode === 'default') {
+        statusHintText += ' · Runtime 已降级为按需审批'
+      }
+      permissionModeInput.value = 'default'
+      updatePermissionModeWarning()
       restoreLiveSession(view, events)
+      setSettingsFeedback('')
       setDrawerOpen(false)
       if (!messagesEl.hasChildNodes()) {
         showEmptyState(
@@ -744,7 +961,9 @@
         replaySessionEvents(events)
       }
       setDrawerOpen(true)
-      setStatus((resuming ? '恢复历史失败: ' : '启动失败: ') + (err.message || err), 'error')
+      const message = (resuming ? '恢复历史失败: ' : '启动失败: ') + (err.message || err)
+      setSettingsFeedback(message, true)
+      setStatus(message, 'error')
       renderSidebarHistory()
     } finally {
       finishSessionSync(events)
@@ -755,7 +974,7 @@
     return configureLiveSession(undefined, currentUserId())
   }
 
-  connectBtn.onclick = () => { void startNewSession() }
+  connectBtn.onclick = startFromSettingsBtn.onclick = () => { void startNewSession() }
   if (newSessionBtn) {
     newSessionBtn.onclick = () => { void startNewSession() }
   }
@@ -889,7 +1108,6 @@
     if (!historyBar || !window.agentChat.listSessions) return
     const listOp = ++historyListOpSeq
     const scopeUserId = currentUserId()
-    updateAccountBadge()
     try {
       const { sessions, nextCursor } = await window.agentChat.listSessions({
         limit: HISTORY_LIST_PAGE_SIZE,
@@ -924,13 +1142,14 @@
     }
     if (!window.agentChat.getSessionMessages) return
     const instanceId = activeSessionInstanceId
+    const previewOp = ++previewOpSeq
     try {
       const page = await window.agentChat.getSessionMessages({
         sessionId,
         ...(scopeUserId !== undefined ? { userId: scopeUserId } : {}),
         limitTurns: PREVIEW_TURN_PAGE_SIZE,
       })
-      if (switchingSession || running || instanceId !== activeSessionInstanceId) return
+      if (previewOp !== previewOpSeq || switchingSession || running || instanceId !== activeSessionInstanceId) return
       messagesEl.innerHTML = ''
       messageNodes.clear()
       previewState = {
@@ -952,7 +1171,7 @@
       updateControls()
       renderSidebarHistory()
     } catch (err) {
-      setStatus(`读取历史消息失败: ${err.message || err}`, 'error')
+      if (previewOp === previewOpSeq) setStatus(`读取历史消息失败: ${err.message || err}`, 'error')
     }
   }
 
@@ -963,28 +1182,97 @@
   if (historyBtn) {
     historyBtn.onclick = () => { void refreshHistoryBar() }
   }
-  if (switchUserBtn) {
-    switchUserBtn.onclick = () => { void refreshHistoryBar() }
+  function selectAccount() {
+    accountDrafts.set(draftAccount, promptInput.value)
+    draftAccount = userSelect.value
+    promptInput.value = accountDrafts.get(draftAccount) ?? ''
+    previewOpSeq += 1
+    previewState = null
+    liveHistoryState = null
+    cachedHistoryItems = []
+    cachedHistoryNextCursor = null
+    statusHintText = ''
+    usageEl.textContent = 'Tokens: 0 in / 0 out'
+    renderPermissionMode(undefined)
+    showEmptyState('此用户暂无打开的会话', '可以新建会话，或从左侧选择历史。')
+    setStatus(`当前用户: ${currentUserId() ?? 'default'}`)
+    try {
+      localStorage.setItem(accountStorageKey, JSON.stringify({ users: [...userIds], selected: userSelect.value }))
+    } catch {
+      setStatus('当前用户已切换，但用户列表无法保存到本机', 'error')
+    }
+    renderSidebarHistory()
+    updateControls()
+    void refreshHistoryBar()
+    if (activeSessionId && isLiveAccountSelected()) void returnToLiveSession()
   }
-  if (userIdInput) {
-    userIdInput.addEventListener('change', () => { void refreshHistoryBar() })
-    userIdInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault()
-        void refreshHistoryBar()
+
+  userSelect.addEventListener('change', selectAccount)
+  addUserBtn.onclick = () => {
+    addUserForm.hidden = false
+    newUserIdInput.setCustomValidity('')
+    newUserIdInput.focus()
+  }
+  document.getElementById('cancelAddUserBtn').onclick = () => {
+    addUserForm.hidden = true
+    newUserIdInput.value = ''
+    addUserBtn.focus()
+  }
+  newUserIdInput.oninput = () => newUserIdInput.setCustomValidity('')
+  addUserForm.onsubmit = async (event) => {
+    event.preventDefault()
+    const id = newUserIdInput.value.trim()
+    const previousAccount = userSelect.value
+    if (userSelect.disabled) return
+    if (!id || id === 'default' || userIds.has(id)) {
+      newUserIdInput.setCustomValidity('请输入新的 User ID，default 为保留名称')
+      newUserIdInput.reportValidity()
+      return
+    }
+    try {
+      // Reuse the host's userId validation before adding a history scope.
+      await window.agentChat.listSessions({ userId: id, limit: 1 })
+      if (userSelect.disabled || userSelect.value !== previousAccount || addUserForm.hidden ||
+          newUserIdInput.value.trim() !== id || userIds.has(id)) return
+      userIds.add(id)
+      userSelect.add(new Option(id, id))
+      userSelect.value = id
+      newUserIdInput.value = ''
+      addUserForm.hidden = true
+      selectAccount()
+      userSelect.focus()
+    } catch (err) {
+      if (!addUserForm.hidden && newUserIdInput.value.trim() === id) {
+        newUserIdInput.setCustomValidity(err.message || String(err))
+        newUserIdInput.reportValidity()
       }
-    })
+    }
+  }
+  removeUserBtn.onclick = () => {
+    const id = currentUserId()
+    if (!id || userSelect.disabled) return
+    userIds.delete(id)
+    userSelect.remove(userSelect.selectedIndex)
+    userSelect.value = ''
+    selectAccount()
+    accountDrafts.delete(id)
+    userSelect.focus()
   }
 
   async function doSend() {
     const text = promptInput.value.trim()
-    if (!text || !sessionReady || switchingSession || running || previewState) return
+    if (!text || sendBtn.disabled) return
     const instanceId = activeSessionInstanceId
+    const skill = skillSelect.value ? { name: skillSelect.value, args: skillArgsInput.value || undefined } : undefined
     promptInput.value = ''
     running = true
     updateControls()
     try {
-      await window.agentChat.send(text)
+      await window.agentChat.send({ text, skill })
+      if (skill && instanceId === activeSessionInstanceId) {
+        skillSelect.value = ''
+        updateSkillSelection()
+      }
     } catch (err) {
       if (instanceId !== activeSessionInstanceId) return
       running = false
@@ -1005,7 +1293,11 @@
       appendMessage(`cancel-err-${Date.now()}`, 'system', `停止失败: ${err.message || err}`)
     }
   }
+  promptInput.addEventListener('compositionstart', () => { composingPrompt = true })
+  promptInput.addEventListener('compositionend', () => { composingPrompt = false })
+  promptInput.addEventListener('blur', () => { composingPrompt = false })
   promptInput.addEventListener('keydown', (e) => {
+    if (composingPrompt || e.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       void doSend()
@@ -1020,6 +1312,8 @@
     modelInput.value = boot.defaults.model
     workspaceInput.value = boot.defaults.workspaceRoot
     dkInput.value = boot.defaults.domainKnowledgeDir
+    skillsDirsInput.value = boot.defaults.skillsDirs.join('\n')
+    demoSkillsDir = boot.defaults.demoSkillsDir
 
     if (modeBadge) {
       modeBadge.textContent = boot.defaults.mockMode ? 'Mock 模式' : '真实模型'

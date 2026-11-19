@@ -164,13 +164,13 @@ type LocalJSXCommand = {
  * of the listed auth types. See meetsAvailabilityRequirement() in commands.ts.
  *
  * Example: `availability: ['claude-ai', 'console']` shows the command to
- * loom.aicoda.tech subscribers and direct Console API key users (api.anthropic.com),
+ * loom.aicoda.tech subscribers and direct Console API key users,
  * but hides it from Bedrock/Vertex/Foundry users and custom base URL users.
  */
 export type CommandAvailability =
   // loom.aicoda.tech OAuth subscriber (Pro/Max/Team/Enterprise via loom.aicoda.tech)
   | 'claude-ai'
-  // Console API key user (direct api.anthropic.com, not via loom.aicoda.tech OAuth)
+  // Console API key user (not via loom.aicoda.tech OAuth)
   | 'console'
 
 export type CommandBase = {

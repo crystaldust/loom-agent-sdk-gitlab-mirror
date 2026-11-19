@@ -26,12 +26,17 @@ export const DOCUMENTATION_URLS = {
 } as const
 
 // commit trailer 的 Co-Authored-By 邮箱域名，必须用织灵自家邮箱
-// 而非 anthropic.com —— 否则 loom-cli 产的 commit 表面看像 Anthropic 出品
+// 而非上游厂商域名 —— 否则 loom-cli 产的 commit 表面看像上游出品
 export const LOOM_PRODUCT_EMAIL = 'noreply@aicoda.tech'
 
 // Loom Remote session URLs
 export const LOOM_AI_BASE_URL = 'https://loom.aicoda.tech'
-export const LOOM_AI_STAGING_BASE_URL = 'https://loom-staging.aicoda.tech'
+// LOOM PATCH: Gate staging origin behind USER_TYPE === 'ant' so external SDK
+// binaries do not embed internal staging domains.
+export const LOOM_AI_STAGING_BASE_URL =
+  process.env.USER_TYPE === 'ant'
+    ? 'https://loom-staging.aicoda.tech'
+    : LOOM_AI_BASE_URL
 export const LOOM_AI_LOCAL_BASE_URL = 'http://localhost:4000'
 
 /**

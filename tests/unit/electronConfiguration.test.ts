@@ -34,6 +34,7 @@ async function fixture(
   const encryptedKeys = new Map<string, string>()
   const exitCodes: number[] = []
   const errors: unknown[][] = []
+  const copiedTexts: string[] = []
   let historyReads = 0
   const historyPage: { turns: PersistedTurn[]; nextCursor: string | null } = {
     turns: [{ runId: 'r-prev', status: 'completed', messages: [{ messageId: 'm-1', role: 'user', text: 'hello history', timestamp: 1 }] }],
@@ -54,6 +55,9 @@ async function fixture(
       whenReady: () => Promise.resolve(), getPath: () => dir, setPath: () => {},
       on: (event: string, callback: (...args: any[]) => Promise<any>) => appEvents.set(event, callback),
       quit: () => {}, exit: (code: number) => { exitCodes.push(code) },
+    },
+    clipboard: {
+      writeText: (text: string) => { copiedTexts.push(text) },
     },
     ipcMain: { handle: (channel: string, callback: (...args: any[]) => Promise<any>) => handlers.set(channel, callback) },
     safeStorage: {
@@ -99,7 +103,9 @@ async function fixture(
       : name === 'node:fs' && smokeCleanup ? {
           ...require(name), mkdtempSync: () => mkdtempSync(join(dir, 'smoke-')), rmSync: smokeCleanup,
         }
-      : name === './settings' ? settings : require(name),
+      : name === './settings' ? settings
+      : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
+      : require(name),
     exports: {}, process: { env: {}, argv: smokeCleanup ? ['--smoke'] : [], platform, arch: 'x64' }, __dirname: exampleDir,
     console: { ...console, error: (...args: unknown[]) => errors.push(args) }, Buffer, Error, setTimeout, clearTimeout,
   }, { filename: join(exampleDir, 'main.ts') })
@@ -109,7 +115,7 @@ async function fixture(
     baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
   })
   return {
-    configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, errors, create, saved: () => settings.loadSettings(settingsPath),
+    configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, errors, copiedTexts, create, saved: () => settings.loadSettings(settingsPath),
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
     getWebContentsListeners: () => webContentsListeners,
@@ -358,6 +364,14 @@ describe('Electron configuration persistence', () => {
       await expect(
         f.handlers.get('agent:saveSettings')!(f.trustedEvent, { model: 123 }),
       ).rejects.toThrow(/expected string/i)
+      await expect(
+        Promise.resolve().then(() => f.handlers.get('agent:copyMessage')!({ sender: {}, senderFrame: f.mainFrame }, 'secret')),
+      ).rejects.toThrow(/Untrusted IPC sender/i)
+      await expect(
+        Promise.resolve().then(() => f.handlers.get('agent:copyMessage')!(f.trustedEvent, 123)),
+      ).rejects.toThrow(/复制内容必须是文本/)
+      f.handlers.get('agent:copyMessage')!(f.trustedEvent, 'copied reply')
+      expect(f.copiedTexts).toEqual(['copied reply'])
       await expect(f.handlers.get('agent:getState')!(f.trustedEvent)).resolves.toBeNull()
 
       // In implicit create_or_resume mode the host reads the display page once.

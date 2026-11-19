@@ -9,19 +9,26 @@ export interface SavedSettings {
   encryptedApiKey?: string
   workspaceRoot?: string
   domainKnowledgeDir?: string
+  skillsDirs?: string[]
 }
 
 const fields = ['baseUrl', 'model', 'apiKey', 'encryptedApiKey', 'workspaceRoot', 'domainKnowledgeDir'] as const
+
+export function isSkillDirectoryList(value: unknown): value is string[] {
+  return Array.isArray(value) && Array.from(value).every(dir => typeof dir === 'string' && dir.trim().length > 0)
+}
 
 export function loadSettings(path: string): SavedSettings {
   try {
     const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+    const raw = value as Record<string, unknown>
     const settings: SavedSettings = {}
     for (const field of fields) {
-      const item = (value as Record<string, unknown>)[field]
+      const item = raw[field]
       if (typeof item === 'string') settings[field] = item
     }
+    if (isSkillDirectoryList(raw.skillsDirs)) settings.skillsDirs = raw.skillsDirs
     return settings
   } catch {
     return {}

@@ -212,8 +212,7 @@ export function getToolSearchBetaHeader(): string {
  * These are betas that are only available on firstParty provider
  * and may not be supported by proxies or other providers.
  *
- * Additional gate (Loom fork): LOOM_API_BASE_URL 指向非 api.anthropic.com 的
- * 代理时也关闭。代理后端（如 LBS → LiteLLM/openai-compatible）即使被识别为
+ * Additional gate (Loom fork): LOOM_API_BASE_URL 指向自定义代理端点时也关闭。代理后端（如 LBS → LiteLLM/openai-compatible）即使被识别为
  * firstParty provider，也不实现这些 firstParty-only beta 的 schema
  * （anti_distillation / task_budget 等改请求体；REDACT_THINKING /
  * CONTEXT_MANAGEMENT / AFK_MODE 等改 beta header + 返回 schema），
@@ -233,8 +232,7 @@ export function shouldIncludeFirstPartyOnlyBetas(): boolean {
  * GrowthBook never bucketed Foundry users into the rollout experiment — the
  * treatment data is firstParty-only.
  *
- * Additional gate (Loom fork): LOOM_API_BASE_URL 指向非 api.anthropic.com 的
- * 代理时也关闭。代理后端（如 LBS → LiteLLM/openai-compatible）通常不实现 global
+ * Additional gate (Loom fork): LOOM_API_BASE_URL 指向自定义代理端点时也关闭。代理后端（如 LBS → LiteLLM/openai-compatible）通常不实现 global
  * cache 的「tools 必须同 scope 才能作为合法 prefix」校验或 PROMPT_CACHING_SCOPE
  * beta 的语义，会以 400 拒绝整个请求（cache_control.scope: "global" is only
  * valid when every preceding block is also globally scoped）。与

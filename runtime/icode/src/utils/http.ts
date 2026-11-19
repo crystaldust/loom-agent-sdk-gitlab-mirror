@@ -4,6 +4,7 @@
 
 import axios from 'axios'
 import { OAUTH_BETA_HEADER } from '../constants/oauth.js'
+import { LOOM_PRODUCT_NAME, PRODUCT_URL } from '../constants/product.js'
 import {
   getAnthropicApiKey,
   getClaudeAIOAuthTokens,
@@ -49,12 +50,9 @@ export function getMCPUserAgent(): string {
   return `claude-code/${MACRO.VERSION}${suffix}`
 }
 
-// User-Agent for WebFetch requests to arbitrary sites. `Claude-User` is
-// Anthropic's publicly documented agent for user-initiated fetches (what site
-// operators match in robots.txt); the claude-code suffix lets them distinguish
-// local CLI traffic from loom.aicoda.tech server-side fetches.
+// LOOM PATCH: Use Loom product branding instead of upstream support URL for WebFetch UA.
 export function getWebFetchUserAgent(): string {
-  return `Claude-User (${getClaudeCodeUserAgent()}; +https://support.anthropic.com/)`
+  return `${LOOM_PRODUCT_NAME}-User (${getClaudeCodeUserAgent()}; +${PRODUCT_URL})`
 }
 
 export type AuthHeaders = {

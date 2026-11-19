@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { DELIVERY_TARGETS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
+import { DELIVERY_TARGETS, FORBIDDEN_INTERNAL_DOMAINS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
 
 const ROOT = process.cwd()
 
@@ -49,9 +49,9 @@ function listSourceFiles(dir: string): string[] {
 }
 
 describe('Brand cleanliness gates (P5)', () => {
-  it('contains zero CLAUDE_*/ANTHROPIC_*/CLAUDECODE variables or claude.ai URLs in project source files', () => {
+  it('contains zero CLAUDE_*/ANTHROPIC_*/CLAUDECODE variables or claude.ai/anthropic.com URLs in project source files', () => {
     const varRegex = /\b(CLAUDE_CODE_[A-Z0-9_]+|CLAUDE_[A-Z0-9_]+|ANTHROPIC_[A-Z0-9_]+|CLAUDECODE)\b/g
-    const urlRegex = /claude\.ai|claude-ai\.staging/i
+    const urlRegex = /claude\.ai|claude-ai\.staging|anthropic\.com\b/i
     const violations: string[] = []
 
     for (const dir of SCAN_DIRS) {
@@ -59,14 +59,24 @@ describe('Brand cleanliness gates (P5)', () => {
         const original = readFileSync(file, 'utf8')
         // Allow only the single exact neutralization-list entry, never a read
         // or assignment of the inherited environment flag.
-        const text = file === join(ROOT, 'src', 'env.ts')
+        let text = file === join(ROOT, 'src', 'env.ts')
           ? original.replace("  'CLAUDECODE',", '') : original
+        // Allow the forbidden-domain gate list and build-time strip plugin patterns themselves.
+        if (file === join(ROOT, 'scripts', 'runtime-targets.mjs')) {
+          text = text.replace("  'anthropic.com',", '')
+        } else if (file === join(ROOT, 'scripts', 'build-runtime.mjs')) {
+          text = text
+            .replace(/https:\\\/\\\/api\\\.anthropic\\\.com/g, '')
+            .replace(/https:\\\/\\\/docs\\\.anthropic\\\.com/g, '')
+            .replace(/\/anthropic\\\.com\\b\/i/g, '')
+            .replace(/\/anthropic\\\.com\\b\|platform\\\.claude\\\.com\\b\/i/g, '')
+        }
         const matches = text.match(varRegex)
         if (matches) {
           violations.push(`${file}: ${Array.from(new Set(matches)).join(', ')}`)
         }
         if (urlRegex.test(text)) {
-          violations.push(`${file}: contains claude.ai domain`)
+          violations.push(`${file}: contains forbidden upstream domain`)
         }
       }
     }
@@ -89,6 +99,9 @@ describe('Brand cleanliness gates (P5)', () => {
       expect(unexpected).toEqual([])
       const domainHits = Array.from(new Set(output.match(/claude\.ai|claude-ai\.staging/gi) ?? []))
       expect(domainHits).toEqual([])
+      const lower = output.toLowerCase()
+      const leakedInternalDomains = FORBIDDEN_INTERNAL_DOMAINS.filter((domain) => lower.includes(domain))
+      expect(leakedInternalDomains).toEqual([])
     }
   })
 
@@ -100,6 +113,8 @@ describe('Brand cleanliness gates (P5)', () => {
       const neutralizerRemoved = text.replace(/(['"])CLAUDECODE\1/, '')
       expect(neutralizerRemoved.match(/\b(?:CLAUDE_[A-Z0-9_]+|ANTHROPIC_[A-Z0-9_]+|CLAUDECODE)\b/g) ?? []).toEqual([])
       expect(text).not.toMatch(/claude\.ai|claude-ai\.staging/i)
+      const lower = text.toLowerCase()
+      expect(FORBIDDEN_INTERNAL_DOMAINS.filter((domain) => lower.includes(domain))).toEqual([])
     }
   })
 })

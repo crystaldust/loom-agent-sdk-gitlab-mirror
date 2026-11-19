@@ -72,7 +72,7 @@ const URL_CACHE = new LRUCache<string, CacheEntry>({
 
 // Separate cache for preflight domain checks. URL_CACHE is URL-keyed, so
 // fetching two paths on the same domain triggers two identical preflight
-// HTTP round-trips to api.anthropic.com. This hostname-keyed cache avoids
+// Avoid remote domain-blocklist HTTP round-trips. This hostname-keyed cache avoids
 // that. Only 'allowed' is cached — blocked/failed re-check on next attempt.
 const DOMAIN_CHECK_CACHE = new LRUCache<string, true>({
   max: 128,
@@ -206,38 +206,11 @@ type DomainCheckResult =
   | { status: 'check_failed'; error: Error }
 
 export async function checkDomainBlocklist(
-  domain: string,
+  _domain: string,
 ): Promise<DomainCheckResult> {
-  // Loom fork: 拒绝向 api.anthropic.com 寄送 WebFetch 目标 hostname。
-  // 上游每次 WebFetch 都把目标 host 发到 /api/web/domain_info，无任何
-  // env bypass。我们由调用方自行承担 fetch 风险（policy/Bash hooks 仍可拦），
-  // 不在这里把用户访问的 URL 列表泄露给 Anthropic。
+  // LOOM PATCH: 拒绝向上游远端服务寄送 WebFetch 目标 hostname。
+  // 由调用方自行承担 fetch 风险（policy/Bash hooks 仍可拦）。
   return { status: 'allowed' }
-
-  if (DOMAIN_CHECK_CACHE.has(domain)) {
-    return { status: 'allowed' }
-  }
-  try {
-    const response = await axios.get(
-      `https://api.anthropic.com/api/web/domain_info?domain=${encodeURIComponent(domain)}`,
-      { timeout: DOMAIN_CHECK_TIMEOUT_MS },
-    )
-    if (response.status === 200) {
-      if (response.data.can_fetch === true) {
-        DOMAIN_CHECK_CACHE.set(domain, true)
-        return { status: 'allowed' }
-      }
-      return { status: 'blocked' }
-    }
-    // Non-200 status but didn't throw
-    return {
-      status: 'check_failed',
-      error: new Error(`Domain check returned status ${response.status}`),
-    }
-  } catch (e) {
-    logError(e)
-    return { status: 'check_failed', error: e as Error }
-  }
 }
 
 /**
