@@ -3,6 +3,7 @@ export type AgentErrorCode =
   | 'runtime_unavailable'
   | 'protocol_mismatch'
   | 'domain_knowledge_unavailable'
+  | 'skills_unavailable'
   | 'session_busy'
   | 'session_closed'
   | 'session_not_found'
@@ -43,6 +44,7 @@ export interface SessionOptions {
   model: ModelConfig
   instructions?: string
   domainKnowledgeDir?: string
+  skillsDirs?: string[]
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode
@@ -50,11 +52,21 @@ export interface SessionOptions {
   onEvent: (event: AgentEvent) => void
 }
 
+export interface SkillInvocationInput {
+  name: string
+  args?: string
+}
+
+export interface RunInput {
+  text: string
+  skill?: string | SkillInvocationInput
+}
+
 export interface AgentSession {
   readonly sessionId: string
 
-  send(input: { text: string }): Promise<{ runId: string }>
-  run(input: { text: string }): Promise<RunResult>
+  send(input: RunInput): Promise<{ runId: string }>
+  run(input: RunInput): Promise<RunResult>
   getState(): SessionState
   respond(input: InteractionResponse): Promise<ResponseReceipt>
   cancel(): Promise<{ confirmed: boolean }>
@@ -136,6 +148,50 @@ export interface DomainKnowledgeStatus {
   errorMessage?: string
 }
 
+export type SkillWarningCode =
+  | 'duplicate_skill'
+  | 'invalid_skill'
+  | 'unsupported_frontmatter'
+  | 'inline_shell_disabled'
+  | 'truncated'
+
+export interface SkillWarning {
+  code: SkillWarningCode
+  message: string
+  skillName?: string
+  path?: string
+}
+
+export interface SkillSummary {
+  name: string
+  description: string
+  sourceDir: string
+  skillDir: string
+  skillFile: string
+  userInvocable: boolean
+  disableModelInvocation: boolean
+  whenToUse?: string
+  argumentHint?: string
+  version?: string
+}
+
+export interface SkillsStatus {
+  directories: string[]
+  status: 'loaded' | 'empty' | 'error'
+  skills: SkillSummary[]
+  totalSkills: number
+  truncated: boolean
+  warnings: SkillWarning[]
+  errorMessage?: string
+}
+
+export interface InvokedSkillRef {
+  name: string
+  skillDir: string
+  skillFile: string
+  trigger: 'model' | 'explicit'
+}
+
 export interface ArtifactFileRef {
   path: string
   name: string
@@ -149,6 +205,7 @@ export interface RunResult {
   data?: unknown
   files: ArtifactFileRef[]
   referenceFiles: string[]
+  invokedSkills: InvokedSkillRef[]
   error?: {
     code: AgentErrorCode
     message: string
@@ -224,6 +281,11 @@ export type AgentEvent =
       knowledge: DomainKnowledgeStatus
     })
   | (EventBase & {
+      type: 'context.skills'
+      runId: string
+      skills: SkillsStatus
+    })
+  | (EventBase & {
       type: 'context.compaction'
       runId: string
       compacting: boolean
@@ -262,10 +324,12 @@ export interface SessionState {
     }>
     pendingInteraction?: PendingInteraction
     pendingInteractions: PendingInteraction[]
+    invokedSkills: InvokedSkillRef[]
     compacting: boolean
   } | null
   persistence: SessionPersistenceState
   domainKnowledge?: DomainKnowledgeStatus
+  skills?: SkillsStatus
   lastResult?: RunResult
 }
 

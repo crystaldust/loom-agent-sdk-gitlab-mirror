@@ -50,7 +50,7 @@ flowchart TB
 
 | 责任方 | 负责内容 | 明确不负责 / 排除项 |
 |---|---|---|
-| @loom/agent-sdk 与 Runtime | 会话与进程生命周期、模型直连协议净化、行业资料扫描与只读守卫、8 工具执行与审批挂起、取消收敛、进程树回收、结构化成果基础校验、可选按 sessionId 的 Turn 级模型上下文持久化与重启恢复 | 前端 UI 聊天记录展示库、用户账号登录、多宿主插件/MCP/Skills、在途 Run 断点续跑、多 Agent 团队编排、跨机器文件传输、操作界面 |
+| @loom/agent-sdk 与 Runtime | 会话与进程生命周期、模型直连协议净化、行业资料与本地受控技能（skillsDirs）扫描及只读守卫、8 基础工具与按需 Skill 工具执行及审批挂起、取消收敛、进程树回收、结构化成果基础校验、可选按 sessionId 的 Turn 级模型上下文持久化与重启恢复 | 前端 UI 聊天记录展示库、用户账号登录、多宿主插件/MCP/远端技能市场、在途 Run 断点续跑、多 Agent 团队编排、跨机器文件传输、操作界面 |
 | 接入产品（Electron / Node 宿主） | 界面呈现、IPC 通道与发送方鉴权、API Key 安全保存（加密或受控权限文件）、UI 展示历史与交互卡片持久化、窗口重载恢复、产物预览与导出 | 不解析 Runtime raw stdout、不篡改内部控制协议、不绕过一次性审批 |
 | 业务适配层 | instructions 业务提示词、维护 domainKnowledgeDir 行业 Markdown、定义业务 JSON Schema 并对 RunResult.data 做领域验收 | 不把客户业务 Markdown 当作系统权限覆写规则 |
 
@@ -67,7 +67,7 @@ flowchart TB
 
 | 文件或目录 | 说明 |
 |---|---|
-| loom-agent-sdk-0.2.0.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
+| loom-agent-sdk-0.3.0.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
 | INTEGRATION.md | 主对接入口文档 |
 | integration/ | 按模块拆分的 11 份完整技术文档 |
 | SHA256SUMS | 交付 tarball 的 SHA-256 摘要文件 |
@@ -100,13 +100,13 @@ shasum -a 256 -c SHA256SUMS
 
 ```powershell
 # Windows PowerShell 验证后人工比对 SHA256SUMS 内容
-Get-FileHash .\loom-agent-sdk-0.2.0.tgz -Algorithm SHA256
+Get-FileHash .\loom-agent-sdk-0.3.0.tgz -Algorithm SHA256
 ```
 
 校验通过后在业务项目中安装：
 
 ```bash
-npm install ./loom-agent-sdk-0.2.0.tgz
+npm install ./loom-agent-sdk-0.3.0.tgz
 ```
 
 ### 4.2 ESM 与 CommonJS 导入

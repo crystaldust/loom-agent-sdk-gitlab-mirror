@@ -112,6 +112,8 @@ export function handleDomainKnowledgeEvent(event: AgentEvent): void {
 }
 ```
 
+> 与本地技能（`skillsDirs`）的分工：`domainKnowledgeDir` 承载领域事实、术语与业务规范（每轮预载入口摘要，实读计入 `RunResult.referenceFiles`）；可复用分步工作流、检查清单与操作规程建议放入 `skillsDirs`（通过 `listSkills({ skillsDirs })` 枚举，模型经受控 `Skill` 工具按需加载或由宿主在 `send`/`run` 显式传入 `skill` 触发，实调计入 `RunResult.invokedSkills`）。二者完全正交且同为严格只读。
+
 ---
 
 上一章：[07. 人机交互：提问与审批回填](07-interactions-and-human-in-the-loop.md) | 下一章：[09. 错误码参考、诊断与排错指南](09-errors-and-troubleshooting.md)

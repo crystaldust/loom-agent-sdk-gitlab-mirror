@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { MAX_SKILL_ARGS_BYTES, MAX_SKILLS_DIRS, SKILL_NAME_PATTERN } from '../skillsStore.js'
 
 export const APP_SERVER_PROTOCOL_VERSION = 'v1' as const
 
@@ -13,6 +14,7 @@ export const APP_SERVER_METHODS = {
 } as const
 
 export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
+export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
 
@@ -25,6 +27,10 @@ export const DEFAULT_GRACEFUL_SHUTDOWN_WAIT_MS = 5_000
 export const SDK_ALLOWED_TOOLS = [
   'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion', 'submit_result',
 ] as const
+
+export const SDK_SKILL_TOOL = 'Skill' as const
+
+export const SDK_ALL_ALLOWED_TOOLS = [...SDK_ALLOWED_TOOLS, SDK_SKILL_TOOL] as const
 
 const AbsolutePathSchema = z.string().min(1).refine(
   value => !/^[\\/]{2}/.test(value) && (value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)),
@@ -85,6 +91,7 @@ export const ThreadStartParamsSchema = z.object({
   permissionMode: z.enum(['default', 'bypassPermissions']).default('default'),
   instructions: z.string().optional(),
   domainKnowledgeDir: AbsolutePathSchema.optional(),
+  skillsDirs: z.array(AbsolutePathSchema).min(1).max(MAX_SKILLS_DIRS).optional(),
   outputDir: AbsolutePathSchema.optional(),
   persistenceMode: z.enum(['disabled', 'create_or_resume', 'resume_only']).default('disabled'),
   journalFile: AbsolutePathSchema.optional(),
@@ -93,10 +100,23 @@ export const ThreadStartParamsSchema = z.object({
   projectKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   disablePersistence: z.boolean().default(true),
-  allowedTools: z.array(z.enum(SDK_ALLOWED_TOOLS)).length(SDK_ALLOWED_TOOLS.length)
-    .refine(tools => new Set(tools).size === SDK_ALLOWED_TOOLS.length, 'Expected each SDK tool exactly once')
-    .default([...SDK_ALLOWED_TOOLS]),
+  allowedTools: z.array(z.enum(SDK_ALL_ALLOWED_TOOLS)).optional(),
 }).strict().superRefine((params, ctx) => {
+  const expectedTools = params.skillsDirs ? SDK_ALL_ALLOWED_TOOLS : SDK_ALLOWED_TOOLS
+  const actualTools = params.allowedTools ?? [...expectedTools]
+  if (
+    actualTools.length !== expectedTools.length ||
+    new Set(actualTools).size !== expectedTools.length ||
+    !expectedTools.every((tool) => actualTools.includes(tool))
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['allowedTools'],
+      message: params.skillsDirs
+        ? 'allowedTools must include the 8 base SDK tools plus Skill when skillsDirs is configured'
+        : 'allowedTools must contain exactly the 8 base SDK tools when skillsDirs is omitted',
+    })
+  }
   if (params.model !== undefined && params.model !== params.modelConfig.model) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['model'], message: 'Must match modelConfig.model' })
   }
@@ -133,7 +153,11 @@ export const ThreadStartParamsSchema = z.object({
       }
     }
   }
-}).transform(params => ({ ...params, model: params.modelConfig.model }))
+}).transform(params => ({
+  ...params,
+  model: params.modelConfig.model,
+  allowedTools: params.allowedTools ?? (params.skillsDirs ? [...SDK_ALL_ALLOWED_TOOLS] : [...SDK_ALLOWED_TOOLS]),
+}))
 export type ThreadStartParams = z.input<typeof ThreadStartParamsSchema>
 
 export const ThreadStartResultSchema = z.object({
@@ -154,7 +178,17 @@ export const TurnSendParamsSchema = z.object({
   threadId: z.string().min(1),
   text: z.string().refine(value => value.trim().length > 0, 'Expected non-empty text'),
   messageId: z.string().min(1),
-}).strict()
+  skill: z.string().regex(SKILL_NAME_PATTERN).optional(),
+  skillArgs: z.string().refine(value => Buffer.byteLength(value, 'utf8') <= MAX_SKILL_ARGS_BYTES, 'skillArgs too large').optional(),
+}).strict().superRefine((params, ctx) => {
+  if (params.skillArgs !== undefined && params.skill === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['skillArgs'],
+      message: 'skillArgs requires skill to be specified',
+    })
+  }
+})
 export type TurnSendParams = z.infer<typeof TurnSendParamsSchema>
 
 export const TurnInterruptParamsSchema = z.object({
@@ -315,6 +349,45 @@ export const DomainKnowledgeReadEventSchema = z.object({
   filePath: z.string(),
 })
 
+export const SkillWarningSchema = z.object({
+  code: z.enum(['duplicate_skill', 'invalid_skill', 'unsupported_frontmatter', 'inline_shell_disabled', 'truncated']),
+  message: z.string(),
+  skillName: z.string().optional(),
+  path: z.string().optional(),
+})
+
+export const SkillSummarySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  sourceDir: z.string(),
+  skillDir: z.string(),
+  skillFile: z.string(),
+  userInvocable: z.boolean(),
+  disableModelInvocation: z.boolean(),
+  whenToUse: z.string().optional(),
+  argumentHint: z.string().optional(),
+  version: z.string().optional(),
+})
+
+export const SkillsStatusEventSchema = z.object({
+  type: z.literal('skills_status'),
+  directories: z.array(z.string()),
+  status: z.enum(['loaded', 'empty', 'error']),
+  skills: z.array(SkillSummarySchema),
+  totalSkills: z.number(),
+  truncated: z.boolean(),
+  warnings: z.array(SkillWarningSchema),
+  errorMessage: z.string().optional(),
+})
+
+export const SkillInvokedEventSchema = z.object({
+  type: z.literal('skill_invoked'),
+  name: z.string(),
+  skillDir: z.string(),
+  skillFile: z.string(),
+  trigger: z.enum(['model', 'explicit']),
+})
+
 export const SubmitResultCandidateEventSchema = z.object({
   type: z.literal('submit_result_candidate'),
   data: z.unknown().optional(),
@@ -365,6 +438,8 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   TokenUsageEventSchema,
   DomainKnowledgeStatusEventSchema,
   DomainKnowledgeReadEventSchema,
+  SkillsStatusEventSchema,
+  SkillInvokedEventSchema,
   SubmitResultCandidateEventSchema,
   SubmitResultFailedEventSchema,
   TurnAcceptedEventSchema,

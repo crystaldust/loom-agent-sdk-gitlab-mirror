@@ -20,6 +20,7 @@ import {
   JsonRpcResponseSchema,
   OkResultSchema,
   SDK_SERVER_CAPABILITY_JOURNAL,
+  SDK_SERVER_CAPABILITY_SKILLS,
   ServerNotificationSchema,
   SessionDeleteResultSchema,
   ThreadStartResultSchema,
@@ -50,6 +51,7 @@ export interface AppServerClientOptions {
   cwd: string
   env: NodeJS.ProcessEnv
   apiKeyForRedaction?: string
+  requireSkillsCapability?: boolean
   onEvent: (threadId: string, event: ServerEvent) => void
   onExit: (info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }) => void
   onDiagnostic?: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -238,6 +240,9 @@ export class AppServerClient {
       }
       if (!parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_JOURNAL)) {
         throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_JOURNAL} capability`)
+      }
+      if (this.opts.requireSkillsCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_SKILLS)) {
+        throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_SKILLS} capability`)
       }
       this.initialized = true
       return parsed.data

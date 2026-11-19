@@ -93,8 +93,14 @@ import {
   getDirectProviderThreadState,
   isDirectProviderMode,
   isPathInsideRealRoot,
+  isProtectedSdkPath,
   safeRealpath,
 } from './directProviderState.js'
+import {
+  buildSkillsSystemPrompt,
+  loadSkillBodySafe,
+  scanSkillsDirectories,
+} from '../../../../src/skillsStore.js'
 import {
   openOrCreateSessionJournal,
   SessionPersistenceError,
@@ -108,6 +114,7 @@ import {
   scanAndPrepareDomainKnowledge,
 } from './domainKnowledge.js'
 import { registerFileReadListener } from '../tools/FileReadTool/FileReadTool.js'
+import { SdkSkillTool } from '../tools/SdkSkillTool/SdkSkillTool.js'
 
 const DIRECT_PROVIDER_ALLOWED_TOOLS = new Set([
   'Read',
@@ -921,7 +928,7 @@ export function createProductionTurnRunner(
     }
   }
 
-  const runTurnForThread: TurnRunner = async function* ({ threadId, text, images, messageId, abortController }) {
+  const runTurnForThread: TurnRunner = async function* ({ threadId, text, images, messageId, skill, skillArgs, abortController }) {
     // dispatch loop 已 runInThread({threadId}) 包裹本调用 → 内核 accessor（getCwdState 等）路由到本 thread State。
     // LOOM PATCH (multimodal): turn 起点发一帧能力快照（spec 2026-08-04 §5 投递机制）——
     // SDK 事件队列按 thread drain 且只在 turn 事件流内 flush，turn 边界是唯一送得到宿主的时机。
@@ -981,9 +988,13 @@ export function createProductionTurnRunner(
       (tool, index, all) => all.findIndex(candidate => candidate.name === tool.name) === index,
     )
     const dpState = getDirectProviderThreadState(threadId)
-    const tools = dpState?.allowedTools
+    const filteredTools = dpState?.allowedTools
       ? rawTools.filter((tool) => dpState.allowedTools!.has(tool.name))
       : rawTools
+    const tools =
+      dpState?.skillsDirs && dpState.skillsDirs.length > 0 && dpState.allowedTools?.has(SdkSkillTool.name)
+        ? [...filteredTools.filter((tool) => tool.name !== SdkSkillTool.name), SdkSkillTool]
+        : filteredTools
     const commandsWithMcp = runtime.mcp.commands.length > 0 ? [...commands, ...runtime.mcp.commands] : commands
     // 兜底 resize（LOOM PATCH）：客户端（webview/loomx）已压缩到 1MB base64 目标，这里只兜
     // 「宿主漏接压缩」的图——超预算才触发 sharp，常见路径零开销；fail-open 见 inboundImageResize.ts。
@@ -1017,7 +1028,89 @@ export function createProductionTurnRunner(
       domainKnowledgeContextPrefix = scan.contextBlock
     }
 
-    const effectiveText = domainKnowledgeContextPrefix ? `${domainKnowledgeContextPrefix}\n\n${text}` : text
+    // 每轮首次模型请求前重扫受控本地 skillsDirs（无全局缓存，fail-closed）
+    let skillsAppendPrompt: string | undefined
+    let explicitSkillContextPrefix: string | undefined
+    if (dpState?.skillsDirs && dpState.skillsDirs.length > 0) {
+      const skillScan = scanSkillsDirectories({
+        directories: dpState.skillsDirs,
+        expectedRealRoots: dpState.realSkillsDirs,
+        isProtectedPath: (candidate) => isProtectedSdkPath(candidate, dpState),
+      })
+      emit(threadId, {
+        type: 'skills_status',
+        directories: skillScan.status.directories,
+        status: skillScan.status.status,
+        skills: skillScan.status.skills,
+        totalSkills: skillScan.status.totalSkills,
+        truncated: skillScan.status.truncated,
+        warnings: skillScan.status.warnings,
+        ...(skillScan.status.errorMessage ? { errorMessage: skillScan.status.errorMessage } : {}),
+      } as unknown as TurnEvent)
+      if (skillScan.status.status === 'error') {
+        const errMsg = skillScan.status.errorMessage ?? 'skillsDirs unavailable'
+        emit(threadId, {
+          type: 'error',
+          code: 'skills_unavailable',
+          message: errMsg,
+          fatal: true,
+        } as unknown as TurnEvent)
+        return
+      }
+      dpState.activeSkillCatalog = skillScan.entriesByName
+      skillsAppendPrompt = buildSkillsSystemPrompt(skillScan)
+
+      if (skill) {
+        const entry = skillScan.entriesByName.get(skill)
+        if (!entry) {
+          emit(threadId, {
+            type: 'error',
+            code: 'skills_unavailable',
+            message: `skills_unavailable: Requested skill "${skill}" was not found in configured skillsDirs`,
+            fatal: true,
+          } as unknown as TurnEvent)
+          return
+        }
+        try {
+          const loaded = loadSkillBodySafe(entry, {
+            args: skillArgs,
+            isProtectedPath: (candidate) => isProtectedSdkPath(candidate, dpState),
+          })
+          emit(threadId, {
+            type: 'skill_invoked',
+            name: entry.name,
+            skillDir: entry.skillDir,
+            skillFile: entry.skillFile,
+            trigger: 'explicit',
+          } as unknown as TurnEvent)
+          explicitSkillContextPrefix = [
+            `<invoked_skill name="${entry.name}" dir="${entry.skillDir}" trigger="explicit">`,
+            loaded.content,
+            '</invoked_skill>',
+          ].join('\n')
+        } catch (err) {
+          emit(threadId, {
+            type: 'error',
+            code: 'skills_unavailable',
+            message: `skills_unavailable: Failed to load requested skill "${skill}": ${err instanceof Error ? err.message : String(err)}`,
+            fatal: true,
+          } as unknown as TurnEvent)
+          return
+        }
+      }
+    } else if (skill) {
+      emit(threadId, {
+        type: 'error',
+        code: 'invalid_config',
+        message: `Explicit skill invocation ("${skill}") requires SessionOptions.skillsDirs`,
+        fatal: true,
+      } as unknown as TurnEvent)
+      return
+    }
+
+    const effectiveText = [domainKnowledgeContextPrefix, explicitSkillContextPrefix, text]
+      .filter((part): part is string => Boolean(part))
+      .join('\n\n')
 
     const unregisterFileRead = dpState?.realDomainKnowledgeDir
       ? registerFileReadListener((readPath) => {
@@ -1065,7 +1158,7 @@ export function createProductionTurnRunner(
       includePartialMessages: true,
       userSpecifiedModel: typeof threadModel === 'string' ? threadModel : undefined,
       ...(() => {
-        const combinedAppendPrompt = [session.appendSystemPrompt, domainKnowledgeAppendPrompt, session.forkResourcePrompt]
+        const combinedAppendPrompt = [session.appendSystemPrompt, domainKnowledgeAppendPrompt, skillsAppendPrompt, session.forkResourcePrompt]
           .filter(Boolean)
           .join('\n\n')
         return combinedAppendPrompt ? { appendSystemPrompt: combinedAppendPrompt } : {}
@@ -1581,6 +1674,7 @@ export function createProductionTurnRunner(
     if (dpState) {
       dpState.unresolvedSubmitError = undefined
       dpState.turnFatalError = undefined
+      dpState.activeSkillCatalog = undefined
     }
     mcpPoolDisposer.beginUse()
     try {

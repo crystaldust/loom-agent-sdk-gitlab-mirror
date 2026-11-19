@@ -10,6 +10,7 @@ export type {
   EventBase,
   HistoryRunStatus,
   InteractionResponse,
+  InvokedSkillRef,
   ModelConfig,
   PendingInteraction,
   PersistedMessage,
@@ -20,6 +21,7 @@ export type {
   ResponseReceipt,
   ResumeAgentSessionOptions,
   ResumedAgentSession,
+  RunInput,
   RunResult,
   RunStatus,
   SessionOptions,
@@ -27,6 +29,11 @@ export type {
   SessionPersistenceMode,
   SessionPersistenceState,
   SessionState,
+  SkillInvocationInput,
+  SkillsStatus,
+  SkillSummary,
+  SkillWarning,
+  SkillWarningCode,
 } from './types.js'
 
 import {
@@ -39,6 +46,7 @@ import {
   listPersistedSessions,
   readSessionMessages,
 } from './sessionStore.js'
+import { listLocalSkills } from './skillsStore.js'
 import type {
   AgentSession,
   AgentSessionManager,
@@ -47,6 +55,7 @@ import type {
   ResumeAgentSessionOptions,
   ResumedAgentSession,
   SessionOptions,
+  SkillsStatus,
 } from './types.js'
 
 export async function createAgentSession(options: SessionOptions): Promise<AgentSession> {
@@ -90,4 +99,10 @@ export async function deletePersistedSession(options: {
   userId?: string
 }): Promise<boolean> {
   return deletePersistedSessionState(options)
+}
+
+export async function listSkills(options: {
+  skillsDirs: string[]
+}): Promise<SkillsStatus> {
+  return listLocalSkills(options)
 }

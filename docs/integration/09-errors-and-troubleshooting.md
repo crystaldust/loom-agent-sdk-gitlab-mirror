@@ -1,6 +1,6 @@
 # 09. 错误码参考、诊断与排错指南
 
-本章按职责域分表说明 `@loom/agent-sdk` 的全部 17 个公开错误码、同步异常与运行终态双通道、脱敏规范及常见故障排查流程。
+本章按职责域分表说明 `@loom/agent-sdk` 的全部 18 个公开错误码、同步异常与运行终态双通道、脱敏规范及常见故障排查流程。
 
 ## 1. 错误传播双通道
 
@@ -30,6 +30,7 @@ export function classifyErrorAction(
     case 'model_auth_error':
     case 'model_request_error':
     case 'domain_knowledge_unavailable':
+    case 'skills_unavailable':
     case 'invalid_result_submission':
     case 'session_not_found':
     case 'session_recovery_failed':
@@ -58,7 +59,7 @@ export function extractRunFailure(result: RunResult): string | null {
 }
 ```
 
-## 2. 全部 17 个 `AgentErrorCode` 分组参考
+## 2. 全部 18 个 `AgentErrorCode` 分组参考
 
 ### 2.1 配置与入参校验
 
@@ -99,6 +100,7 @@ export function extractRunFailure(result: RunResult): string | null {
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
 | domain_knowledge_unavailable | Promise reject（createAgentSession）或 run.completed | 非空 domainKnowledgeDir 不存在、非目录、不可读或含 Win32 非法链接；运行中目录或入口文档失效/逃逸 | 创建时失败；运行中单轮失败 | 检查行业资料路径、权限及入口 Markdown 是否损坏 |
+| skills_unavailable | Promise reject（createAgentSession、listSkills）或 run.completed | skillsDirs 中存在不存在、非目录、不可读或 Win32 非法链接路径；运行中目录失效/realpath 漂移；显式指定触发的 skill 不存在或文件不可读 | 创建/枚举失败；运行中单轮失败 | 核对 skillsDirs 路径、权限及目标 SKILL.md 状态后重试 |
 | tool_execution_error | run.completed | 非模型/网络类的任务级工具故障（如缺少同级 rg 二进制导致无法检索） | 保持 ready | 检查 Runtime 同级 rg 完整性与权限 |
 | invalid_result_submission | run.completed | 本轮调用 submit_result 校验失败且直至结束未被有效提交覆写（且未先发生取消或致命错） | 保持 ready | 根据 error.message 核对文件存在性与路径位置后重试 |
 

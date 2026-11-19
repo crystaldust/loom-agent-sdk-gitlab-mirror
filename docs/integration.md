@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.2.0 开发与对接文档
+# Loom Agent SDK 0.3.0 开发与对接文档
 
 `@loom/agent-sdk` 是面向 Electron 主进程与 Node.js（>= 20.0.0）宿主的本机 Agent SDK。宿主通过公开 API 创建并持有会话，SDK 为每个会话启动独占的本机 Runtime 子进程，由 Runtime 直连 Anthropic Messages 兼容模型端点并执行受控工具；同时提供免 Runtime 的只读历史会话管理与可选多账户隔离能力。
 
@@ -36,11 +36,11 @@ flowchart LR
 | 02 初始化与配置 | [初始化、配置项与环境隔离](integration/02-initialization-and-configuration.md) | createAgentSession 启动流、SessionOptions、ModelConfig、请求净化与子进程环境隔离 |
 | 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | 单会话托管、send/run/getState/cancel/dispose 与崩溃自保 |
 | 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 与 run 的输入约束、RunResult 契约、submit_result 校验与同轮自愈状态机 |
-| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 14 种事件、轮次时序和快照与实时事件的衔接 |
-| 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个内置工具入参/可见输出边界与 UI 映射、default 与 bypassPermissions 权限矩阵及路径守卫 |
+| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 15 种事件、轮次时序和快照与实时事件的衔接 |
+| 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个基础工具与受控 Skill 工具、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
 | 08 行业资料 | [本机行业资料目录集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫与 referenceFiles |
-| 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 17 个 AgentErrorCode 分组速查、错误双通道、凭证脱敏与常见故障排查 |
+| 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 18 个 AgentErrorCode 分组速查、错误双通道、凭证脱敏与常见故障排查 |
 | 10 Electron 与验收 | [Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md) | 主进程/Preload 安全接线、历史与多账户 IPC 通道、渲染层恢复与上线验收清单 |
 | 11 历史与账户隔离 | [会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) | listSessions、getSessionMessages 游标分页、resume_only、userId 隔离与实时流合并 |
 
@@ -55,12 +55,12 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.2.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
+| loom-agent-sdk-0.3.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 11 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.2.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.3.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts
@@ -72,6 +72,7 @@ import {
   getSessionMessages,
   hasPersistedSession,
   deletePersistedSession,
+  listSkills,
   AgentSdkError,
   APP_SERVER_PROTOCOL_VERSION,
 } from '@loom/agent-sdk'
@@ -86,6 +87,7 @@ const {
   getSessionMessages,
   hasPersistedSession,
   deletePersistedSession,
+  listSkills,
   AgentSdkError,
   APP_SERVER_PROTOCOL_VERSION,
 } = require('@loom/agent-sdk')

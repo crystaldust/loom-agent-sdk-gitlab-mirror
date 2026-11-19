@@ -61,6 +61,7 @@ export interface SessionOptions {
   model: ModelConfig
   instructions?: string
   domainKnowledgeDir?: string
+  skillsDirs?: string[]
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode
@@ -80,6 +81,7 @@ export interface SessionOptions {
 | permissionMode | SessionPermissionMode | 否 | 可选 default（默认，按目录守卫及 Bash 逐次触发一次性审批）或 bypassPermissions（免审批执行常规文件读写、目录外操作与 Bash；AskUserQuestion、.git 等 safetyCheck 敏感路径仍需审批，domainKnowledgeDir 只读与 ~/.loom 内部存储硬拒绝，POSIX root 且未设 IS_SANDBOX=1 时自动降级为 default 并告警）；详见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
 | domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
+| skillsDirs | string[] | 否 | 显式挂载的本地只读技能目录数组（1 至 16 项，先声明优先，不隐式扫描个人配置目录）；格式非法抛出 invalid_config，目录不可读或命中 Windows 非法链接抛出 skills_unavailable；配置后自动开放受控 Skill 工具与 send/run 显式触发，宿主也可通过 listSkills({ skillsDirs }) 免 Runtime 枚举 |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要

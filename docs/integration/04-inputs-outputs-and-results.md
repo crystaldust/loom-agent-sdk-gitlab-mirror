@@ -4,18 +4,19 @@
 
 ## 1. 任务输入规范
 
-`send()` 和 `run()` 都接收纯文本指令。
+`send()` 和 `run()` 接收文本指令，并在会话配置了 `skillsDirs` 时支持可选的显式技能触发 `skill`。
 
 ```ts
-import type { AgentSession } from '@loom/agent-sdk'
+import type { AgentSession, RunInput } from '@loom/agent-sdk'
 
-type SendFn = AgentSession['send'] // (input: { text: string }) => Promise<{ runId: string }>
-type RunFn = AgentSession['run'] // (input: { text: string }) => Promise<RunResult>
+type SendFn = AgentSession['send'] // (input: RunInput) => Promise<{ runId: string }>
+type RunFn = AgentSession['run'] // (input: RunInput) => Promise<RunResult>
 ```
 
 | 规则项 | 行为说明 |
 |---|---|
 | 文本非空校验 | input 必须为对象且 input.text 经 trim() 后长度 > 0，否则抛出 AgentSdkError('invalid_config') |
+| 显式技能触发（可选） | input.skill 支持技能名字符串或 { name, args? }；仅在会话已配置 skillsDirs 时允许传入（否则抛出 invalid_config）；命中后 Runtime 在当轮直接注入该 SKILL.md 正文且持久化历史仍保留干净用户原文，目标技能缺失时以 skills_unavailable 失败 |
 | 多轮上下文 | 同一 AgentSession 内连续调用 send() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
 | 本机文件输入 | 不提供二进制附件上传 API、attachmentId 或远端文件传输；需要 Agent 读取本地文件时，直接在 text 中给出 workspaceRoot 或已配置目录内的文件路径即可 |
 | 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点追加写入 ~/.loom/projects/agent-sdk/ 下的 JSONL 日志；重开传入同一 sessionId（或显式使用 resume_only）即可同时接续模型推理上下文与读取完整历史正文，无需宿主拼接前序摘要；临时会话可显式传 disabled 关闭文本落盘 |
@@ -40,6 +41,7 @@ export interface RunResult {
   data?: unknown
   files: ArtifactFileRef[]
   referenceFiles: string[]
+  invokedSkills: InvokedSkillRef[]
   error?: {
     code: AgentErrorCode
     message: string
@@ -55,6 +57,7 @@ export interface RunResult {
 | data | unknown | 可选的结构化业务 JSON；仅当本轮通过了 submit_result 校验且传入 data 时存在 |
 | files | ArtifactFileRef[] | 本轮通过 submit_result 提交并校验通过的本机产物文件引用；注意仅当 status === 'completed' 时保留，其余终态一律为空数组 [] |
 | referenceFiles | string[] | 本轮期间 Agent 实际通过 Read 工具读取过的 domainKnowledgeDir 内 Markdown 文件真实绝对路径（按首次读取顺序去重） |
+| invokedSkills | InvokedSkillRef[] | 本轮实际激活的本地技能记录数组（含 name、skillDir、skillFile 与 trigger 为 model 或 explicit）；未配置或未调用时为空数组 [] |
 | error | 对象 | 仅在非正常完成（如 failed、interrupted）且存在错误时提供，含 AgentErrorCode 与已脱敏的错误消息 |
 
 ### 消费铁律

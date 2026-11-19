@@ -1091,6 +1091,53 @@ function checkDomainKnowledgeAccess(
   return { behavior: 'allow', updatedInput: undefined, decisionReason: { type: 'mode', mode: 'default' } }
 }
 
+function checkSkillsAccess(
+  path: string,
+  pathsToCheck: readonly string[],
+  write: boolean,
+): PermissionDecision | undefined {
+  if (!isDirectProviderMode()) return undefined
+  const state = getDirectProviderThreadState(currentThreadId())
+  if (!state?.skillsDirs || !state.realSkillsDirs || state.skillsDirs.length === 0) return undefined
+  const touchesRoot = process.platform === 'win32' || process.platform === 'darwin'
+    ? pathInWorkingPath
+    : isPathInsideRealRoot
+
+  const expanded = expandPath(path)
+  const parentReal = safeRealpath(dirname(expanded))
+  let matchedRealRoot: string | undefined
+  for (let i = 0; i < state.skillsDirs.length; i += 1) {
+    const literalRoot = state.skillsDirs[i]!
+    const realRoot = state.realSkillsDirs[i]!
+    const touchesSkillDir =
+      touchesRoot(parentReal, realRoot) ||
+      pathsToCheck.some((candidate) => touchesRoot(candidate, literalRoot) || touchesRoot(candidate, realRoot))
+    if (touchesSkillDir) {
+      matchedRealRoot = realRoot
+      break
+    }
+  }
+  if (!matchedRealRoot) return undefined
+  if (write) {
+    return {
+      behavior: 'deny',
+      message: `Write denied: skillsDirs is strictly read-only (${path})`,
+      decisionReason: { type: 'other', reason: 'skillsDirs is strictly read-only' },
+    }
+  }
+  if (
+    !isPathInsideRealRoot(safeRealpath(expanded), matchedRealRoot) ||
+    !pathsToCheck.every((candidate) => isPathInsideRealRoot(safeRealpath(candidate), matchedRealRoot!))
+  ) {
+    return {
+      behavior: 'deny',
+      message: `Access denied: symlink escapes read-only skillsDir (${path})`,
+      decisionReason: { type: 'other', reason: 'Symlink escapes read-only skillsDir' },
+    }
+  }
+  return { behavior: 'allow', updatedInput: undefined, decisionReason: { type: 'mode', mode: 'default' } }
+}
+
 function checkSessionArtifactsAccess(
   path: string,
   pathsToCheck: readonly string[],
@@ -1216,6 +1263,8 @@ export function checkReadPermissionForTool(
   if (artifactsAccess) return artifactsAccess.behavior === 'allow' ? { ...artifactsAccess, updatedInput: input } : artifactsAccess
   const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck, false)
   if (domainAccess) return domainAccess.behavior === 'allow' ? { ...domainAccess, updatedInput: input } : domainAccess
+  const skillsAccess = checkSkillsAccess(path, pathsToCheck, false)
+  if (skillsAccess) return skillsAccess.behavior === 'allow' ? { ...skillsAccess, updatedInput: input } : skillsAccess
 
   // 1. Defense-in-depth: Block UNC paths early (before other checks)
   // This catches paths starting with \\ or // that could access network resources
@@ -1418,6 +1467,8 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
   if (artifactsAccess) return artifactsAccess
   const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck, true)
   if (domainAccess) return domainAccess
+  const skillsAccess = checkSkillsAccess(path, pathsToCheck, true)
+  if (skillsAccess) return skillsAccess
   for (const pathToCheck of pathsToCheck) {
     const denyRule = matchingRuleForInput(
       pathToCheck,

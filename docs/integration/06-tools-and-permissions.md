@@ -6,11 +6,12 @@
 
 为确保桌面宿主环境下的行为可控且可审计，SDK 在启动与 `thread/start` 阶段强制执行严格工具白名单：
 
-- **固定启用的 8 个内置工具**：`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`AskUserQuestion`、`submit_result`。
-- **平台临时限制**：在 **Windows (`win32-x64`)** 上，`Bash` 工具当前会被 Runtime 自动从工具池移除，直到能完全验证命令后代进程在壳退出后的可靠回收。其余 7 个工具正常可用。
+- **固定启用的 8 个基础内置工具**：`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`AskUserQuestion`、`submit_result`。
+- **按配置启用的受控 `Skill` 工具**：仅当 `SessionOptions.skillsDirs` 配置了非空本地只读技能目录时，Runtime 额外开放受控 `Skill` 工具（只读加载授权目录内 `<skill-name>/SKILL.md` 正文，单次上限 32 KiB，跳过 `disable-model-invocation: true` 技能；严格忽略 `allowed-tools`、`hooks`、`model`、`effort`、`context`、`agent`、`shell` 等越权 frontmatter，禁止内联 `!` shell 宏展开）。未配置 `skillsDirs` 时不开放该工具。
+- **平台临时限制**：在 **Windows (`win32-x64`)** 上，`Bash` 工具当前会被 Runtime 自动从工具池移除，直到能完全验证命令后代进程在壳退出后的可靠回收。其余工具正常可用。
 - **彻底禁用的能力（fail-closed）**：
   - 子代理与团队编排工具（`Agent`、`SendMessage`、`TaskOutput`、`TaskStop`、`TodoWrite`）
-  - 联网与外延工具（`WebFetch`、`WebSearch`、`NotebookEdit`、`Skill`、计划模式切换工具）
+  - 联网与外延工具（`WebFetch`、`WebSearch`、`NotebookEdit`、计划模式切换工具，以及未配置 `skillsDirs` 时的 `Skill`）
   - 后台命令能力：`LOOM_DISABLE_BACKGROUND_TASKS=1` 会从 `Bash` schema 中剔除 `run_in_background` 参数，并禁用超时自动转后台
   - 用户环境配置注入：彻底忽略工作区与用户目录中的 `.loom/settings.json`、hooks、MCP 服务器、自定义插件与个人斜杠命令，**任何外部配置文件都无法给该 SDK 增加权限**；SDK 也不提供永久放行规则编辑接口，仅支持在创建会话时通过 `SessionOptions.permissionMode` 显式配置 `'default'` 或 `'bypassPermissions'`。
 
@@ -22,6 +23,8 @@
 | workspaceRoot 或 outputDir 内的受保护路径写入 | 触发一次性审批（waiting_approval） | 检查危险目录与危险文件列表（详见第 3 节），防止通过修改配置实现代码执行或提权 |
 | domainKnowledgeDir 内的 Read / Glob / Grep | 自动只读允许（受保护 SDK 子树除外） | 字面路径与 realpath 均须位于 realpath(domainKnowledgeDir) 内；命中指向目录外的符号链接直接拒绝（deny）；若误将 domainKnowledgeDir 设为 ~/.loom 等包含 SDK 目录的父路径，SDK 受保护路径拦截优先于本规则 |
 | domainKnowledgeDir 内的 Edit / Write | 直接拒绝（deny） | 严格只读守卫优先于所有规则；即使用户愿意批准也绝不触发审批弹窗，不可覆盖 |
+| skillsDirs 内的 Read / Glob / Grep 与 Skill 工具 | 自动只读允许（受保护 SDK 子树除外） | 仅放行显式配置的 skillsDirs 内部只读访问与 SKILL.md 加载（O_NOFOLLOW + realpath 防逃逸）；不隐式读取 ~/.loom/skills |
+| skillsDirs 内的 Edit / Write | 直接拒绝（deny） | 严格只读守卫优先于 bypassPermissions 与所有规则，禁止模型篡改技能文件 |
 | 当前会话外置产物（tool-results 与 user-inputs） | 仅当前会话的对应子目录允许 Read，禁止 Edit/Write 与 Glob/Grep 枚举 | 优先级高于工作区与行业资料规则；涵盖持久化 artifacts/<sessionId>/ 与 disabled 模式 tmp/thread-<sessionId>.artifacts/；禁止子目录自身为符号链接或内部逃逸 |
 | 其余受保护 SDK 根目录（~/.loom/agent-sdk 与 ~/.loom/projects/agent-sdk） | 所有读写、提交（submit_result）一律拒绝；Glob/Grep 静默剔除 | 覆盖默认空间与所有 users/<accountKey>/ 子树；若在父目录如 ~ 执行 Glob/Grep，受保护子树会被静默排除过滤（可能返回空结果） |
 | 允许根目录之外的文件读取、搜索或写入 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 包括读取/写入 workspaceRoot、outputDir、domainKnowledgeDir 之外的文件（~/.loom 内部受保护状态与 Windows 非法路径仍硬拒绝）；default 下拒绝后不执行 |
@@ -186,6 +189,7 @@ SDK 会将其归一化为公开类型 `PendingInteraction` (`kind: 'question'`) 
 | Bash | 执行终端命令 | command、description、timeout | 必审工具；务必完整展示 command 原文（含管道与重定向），提示命令在本机真实执行、非沙箱隔离 |
 | AskUserQuestion | 请求用户输入 | 归一化后的 questions 列表 | 走提问交互卡片，而非工具审批 |
 | submit_result | 提交交付结果 | data、files | 自动执行，无需审批弹窗 |
+| Skill | 加载工作流技能 | skill、args | 仅在配置 skillsDirs 时启用，只读免审批 |
 
 ---
 

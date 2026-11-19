@@ -171,6 +171,30 @@ export function validateDirectProviderRpc(
       }
     }
 
+    if (Array.isArray(params.skillsDirs)) {
+      const normalizedSkillsDirs: string[] = []
+      const seenSkillRoots = new Set<string>()
+      for (const rawDir of params.skillsDirs as string[]) {
+        try {
+          if (getWindowsLocalPathIssue(rawDir)) throw new Error('Expected a local directory without links')
+          if (!statSync(rawDir).isDirectory()) throw new Error('Expected a directory')
+          accessSync(rawDir, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK)
+          const realDir = realpathSync(rawDir)
+          const key = normalizeCompare(realDir)
+          if (seenSkillRoots.has(key)) continue
+          seenSkillRoots.add(key)
+          normalizedSkillsDirs.push(realDir)
+        } catch {
+          return {
+            ok: false,
+            code: 'skills_unavailable',
+            message: 'Configured skillsDirs directory is unavailable or inaccessible',
+          }
+        }
+      }
+      params.skillsDirs = normalizedSkillsDirs
+    }
+
     let sdkPaths: SdkStoragePaths | undefined
     const requiresSdkHome =
       process.env.LOOM_AGENT_SDK_HOME !== undefined ||
