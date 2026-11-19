@@ -10,24 +10,20 @@
 | [src/cli/](src/cli/) | app-server 生命周期、turn 执行、模型直连、行业资料与事件归一化 |
 | [src/services/api/](src/services/api/) 和 [src/tools/](src/tools/) | 模型传输、流处理和工具实现 |
 | [shims/](shims/) 和 [vendor/](vendor/) | Bun 构建兼容层、原生适配与随 Runtime 构建复制的静态 ripgrep |
-| [smoke/](smoke/) | 内核工具和子系统的开发冒烟测试与本地 Mock fixture |
 
 当前 SDK 的公开接入入口是 `@loom/agent-sdk`。原独立 CLI 入口与交互式终端界面（`cli.tsx`、`main.tsx` 等）已移除并在 `bootstrap-entry.ts` 硬性禁止；直接运行 `loom-runtime`（含 `--version`、`--help` 等任意 CLI 参数）会立即报错退出。
 
 ## 源码构建与验证
 
-交付构建使用 Bun 1.3.11 验证。先从仓库根目录运行 `npm install` 安装 Node.js 开发依赖，再在本目录执行以下命令。共享配置包使用自己的锁文件安装运行依赖，软链接指向本仓库的共享源码和 Runner 复用的进程树实现。
+交付构建使用 Bun 1.3.11 验证。先从仓库根目录运行 `npm install` 安装 Node.js 开发依赖，再在本目录执行以下命令，建立指向本仓库最小 `@loom/*` 内部源码与进程树实现的软链接。
 
 ```bash
 bun install
-npm ci --omit=dev --prefix ../packages/loom-config
 mkdir -p node_modules/@loom/icode-sdk/dist ../packages/node_modules
-for package in acp-codec binary-env config host-protocol; do
-  link="node_modules/@loom/$package"
-  test -e "$link" || ln -s "../../../packages/loom-$package" "$link"
-done
-link=../packages/node_modules/@loom
-test -e "$link" || ln -s ../../icode/node_modules/@loom "$link"
+link="node_modules/@loom/host-protocol"
+test -e "$link" || ln -s "../../../packages/loom-host-protocol" "$link"
+link="../packages/node_modules/zod"
+test -e "$link" || ln -s "../../icode/node_modules/zod" "$link"
 link=node_modules/@loom/icode-sdk/dist/processTree.ts
 test -e "$link" || ln -s ../../../../../../src/processTree.ts "$link"
 ```

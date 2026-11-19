@@ -1,4 +1,0 @@
-{
-  "method": "session/close",
-  "params": { "sessionId": "S" }
-}

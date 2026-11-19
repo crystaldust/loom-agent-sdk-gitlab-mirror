@@ -47,10 +47,10 @@ import {
 import memoize from 'lodash-es/memoize.js'
 import { basename, dirname, join, relative, resolve, sep } from 'path'
 import { getInlinePlugins } from '../../bootstrap/state.js'
-import {
-  BUILTIN_MARKETPLACE_NAME,
-  getBuiltinPlugins,
-} from '../../plugins/builtinPlugins.js'
+const BUILTIN_MARKETPLACE_NAME = 'builtin'
+function getBuiltinPlugins(): { enabled: LoadedPlugin[]; disabled: LoadedPlugin[]; errors: never[] } {
+  return { enabled: [], disabled: [], errors: [] }
+}
 import type {
   LoadedPlugin,
   PluginComponent,

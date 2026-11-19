@@ -3,7 +3,7 @@ import type {
   ToolResultBlockParam,
   ToolUseBlock,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import type { CanUseToolFn } from './hooks/useCanUseTool.js'
+import type { CanUseToolFn } from './types/canUseTool.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import { createEditFileContentResolver } from './services/api/editRepetitionContext.js'
 import {
@@ -28,7 +28,7 @@ import { sanitizeToolNameForAnalytics } from './services/analytics/metadata.js'
 import { logOTelEvent } from './utils/telemetry/events.js'
 import { shouldInjectInterruptMarker } from './utils/abortReason.js'
 import { isTaskNotificationSuppressed } from './utils/taskContinuationContext.js'
-import { logPermissionDecision } from './hooks/toolPermission/permissionLogging.js'
+import { logPermissionDecision } from './utils/permissions/permissionLogging.js'
 import type { UUID } from 'crypto'
 import { ImageSizeError } from './utils/imageValidation.js'
 import { ImageResizeError } from './utils/imageResizer.js'

@@ -10,7 +10,7 @@ import {
 } from './messages.js'
 import type { UserMessage } from './messages.js'
 import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
-import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import type { CanUseToolFn } from '../types/canUseTool.js'
 import { runTools } from '../services/tools/toolOrchestration.js'
 import { findToolByName, type Tool, type Tools } from '../Tool.js'
 import { BASH_TOOL_NAME } from '../tools/BashTool/toolName.js'

@@ -1,7 +1,0 @@
-{
-  "method": "session/prompt",
-  "params": {
-    "sessionId": "S",
-    "prompt": [{ "type": "text", "text": "P" }]
-  }
-}

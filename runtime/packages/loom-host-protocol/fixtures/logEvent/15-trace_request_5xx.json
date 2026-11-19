@@ -1,1 +1,0 @@
-{"ts":1717891208500,"sessionId":"sess-001","type":"trace_request","traceId":"trace-002","method":"GET","urlHost":"api.example.com","urlPath":"/v1/status","statusCode":503,"latencyMs":2100,"attempt":2,"errorKind":"http-5xx"}

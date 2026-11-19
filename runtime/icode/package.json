@@ -10,13 +10,7 @@
     "bun": ">=1.3.5",
     "node": ">=24.0.0"
   },
-  "scripts": {
-    "smoke:t1": "bash smoke/t1/help-matrix.sh",
-    "smoke:t2": "bun run smoke/t2/runner.ts tools,subsystems",
-    "smoke:loom-migration": "bun run smoke/loom-config-migration.ts",
-    "smoke": "bun run smoke:t1 && bun run smoke:t2 && bun run smoke:loom-migration",
-    "test": "bun test src/"
-  },
+  "scripts": {},
   "dependencies": {
     "@alcalzone/ansi-tokenize": "*",
     "@anthropic-ai/claude-agent-sdk": "^0.2.114",

@@ -7,7 +7,6 @@ import memoize from 'lodash-es/memoize.js'
 import { getIsNonInteractiveSession } from 'src/bootstrap/state.js'
 import type { AttributedCounter } from '../bootstrap/state.js'
 import { getSessionCounter, setMeter } from '../bootstrap/state.js'
-import { shutdownLspServerManager } from '../services/lsp/manager.js'
 import { populateOAuthAccountInfoIfNeeded } from '../services/oauth/client.js'
 import {
   initializePolicyLimitsLoadingPromise,
@@ -173,9 +172,6 @@ export const init = memoize(async (): Promise<void> => {
     await initializeShellCapabilities()
     profileCheckpoint('init_shell_capabilities_ready')
 
-    // Register LSP manager cleanup (initialization happens in main.tsx after --plugin-dir is processed)
-    registerCleanup(shutdownLspServerManager)
-
     // gh-32730: teams created by subagents (or main agent without
     // explicit TeamDelete) were left on disk forever. Register cleanup
     // for all teams created this session. Lazy import: swarm code is
@@ -213,11 +209,11 @@ export const init = memoize(async (): Promise<void> => {
         return
       }
 
-      // Show the invalid config dialog with the error object and wait for it to complete
-      return import('../components/InvalidConfigDialog.js').then(m =>
-        m.showInvalidConfigDialog({ error }),
+      process.stderr.write(
+        `Configuration error in ${error.filePath}: ${error.message}\n`,
       )
-      // Dialog itself handles process.exit, so we don't need additional cleanup here
+      gracefulShutdownSync(1)
+      return
     } else {
       // For non-config errors, rethrow them
       throw error

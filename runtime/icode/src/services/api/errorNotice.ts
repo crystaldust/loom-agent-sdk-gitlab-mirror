@@ -8,7 +8,6 @@ import {
   routingGuardSuggestedAction,
 } from "../llmTunnel/routingGuardError.js"
 import { STREAM_REPETITION_ERROR_MESSAGE } from "./repetitionGuard.js"
-import { queueSharedIdentityRevalidation } from '../../authStore/runtimeGuard.js'
 
 export type ErrorNoticePayload = {
   error_code: string
@@ -231,7 +230,6 @@ export function* yieldErrorNotice(error: unknown): Generator<ErrorNoticeFrame, v
       : undefined
   const frame = errorNoticeFrame(status)
   if (frame) {
-    queueSharedIdentityRevalidation()
     yield frame
   }
 }

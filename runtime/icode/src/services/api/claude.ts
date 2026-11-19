@@ -240,10 +240,8 @@ import {
   markToolsSentToAPIState,
   pinCacheEdits,
 } from '../compact/microCompact.js'
-import { getInitializationStatus } from '../lsp/manager.js'
 import { isToolFromMcpServer } from '../mcp/utils.js'
 import { withStreamingVCR, withVCR } from '../vcr.js'
-import { isLlmTunnelConfigured } from '../llmTunnel/tunnelPool.js'
 import { isEmptyStreamApiError } from '../llmTunnel/emptyStream.js'
 import { isGatewayApiError } from '../llmTunnel/gatewayError.js'
 import { isLlmTunnelInternalApiError } from '../llmTunnel/internalError.js'
@@ -884,13 +882,8 @@ export async function* queryModelWithStreaming({
  * Determines if an LSP tool should be deferred (tool appears with defer_loading: true)
  * because LSP initialization is not yet complete.
  */
-function shouldDeferLspTool(tool: Tool): boolean {
-  if (!('isLsp' in tool) || !tool.isLsp) {
-    return false
-  }
-  const status = getInitializationStatus()
-  // Defer when pending or not started
-  return status.status === 'pending' || status.status === 'not-started'
+function shouldDeferLspTool(_tool: Tool): boolean {
+  return false
 }
 
 /**
@@ -2016,9 +2009,8 @@ async function* queryModel(
         // clientRequestId 供服务端归组；SDK options.headers 每次尝试重建同值，
         // tunnelFetch 读该头，不再每次 fetch 生成新 id。
         clientRequestId ??=
-          (getAPIProvider() === 'firstParty' &&
-            isFirstPartyAnthropicBaseUrl()) ||
-          isLlmTunnelConfigured()
+          getAPIProvider() === 'firstParty' &&
+          isFirstPartyAnthropicBaseUrl()
             ? randomUUID()
             : undefined
 

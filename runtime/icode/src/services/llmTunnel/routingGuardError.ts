@@ -1,4 +1,4 @@
-import { LlmTunnelRpcError } from './tunnelClient.js'
+import { LlmTunnelRpcError } from './rpcError.js'
 
 export const MODEL_ROUTING_RPC_CODES = {
   model_routing_stale: -32060,

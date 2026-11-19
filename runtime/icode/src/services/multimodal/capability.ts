@@ -4,9 +4,9 @@ import { parseUserSpecifiedModel } from '../../utils/model/model.js'
 import { enqueueSdkEvent } from '../../utils/sdkEventQueue.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 import { multimodalNotConfiguredNotice } from '../api/errorNotice.js'
-import { getSharedLlmTunnelPool } from '../llmTunnel/tunnelPool.js'
-import type { MultimodalSupport } from '../llmTunnel/tunnelClient.js'
 import { notifyMultimodalOnce } from './notices.js'
+
+export type MultimodalSupport = 'supported' | 'unsupported' | 'unknown'
 
 /**
  * 多模态能力的有效读数（spec 2026-08-04-multimodal-client-orchestration §5，2026-08-05 修订，
@@ -46,14 +46,14 @@ let forcedForTest: MultimodalSupport | null = null
  * 没有它，`prewarmMultimodalCapability` 在测试里恒走 `provider == null` 早退分支 ——
  * 针对 prewarm 内部行为的用例会**全部假绿**（实测：把已修的 bug 加回去，用例照样通过）。
  */
-type MultimodalProbe = Pick<
-  NonNullable<ReturnType<typeof getSharedLlmTunnelPool>>,
-  'available' | 'multimodalSupported'
->
+type MultimodalProbe = {
+  available: (signal?: AbortSignal) => Promise<boolean>
+  multimodalSupported: () => MultimodalSupport
+}
 let forcedProviderForTest: MultimodalProbe | null = null
 
 function currentProbe(): MultimodalProbe | null {
-  return forcedProviderForTest ?? getSharedLlmTunnelPool() ?? null
+  return forcedProviderForTest ?? null
 }
 
 function threadKey(): string {

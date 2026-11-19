@@ -1,7 +1,5 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import { randomUUID } from 'crypto';
-import * as React from 'react';
-import { BashModeProgress } from 'src/components/BashModeProgress.js';
 import type { SetToolJSXFn } from 'src/Tool.js';
 import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import type { AttachmentMessage, SystemMessage, UserMessage } from 'src/types/message.js';
@@ -34,12 +32,8 @@ export async function processBashCommand(inputString: string, precedingInputBloc
     })
   });
 
-  // ctrl+b to background indicator
-  let jsx: React.ReactNode;
-
-  // Just show initial UI
   setToolJSX({
-    jsx: <BashModeProgress input={inputString} progress={null} verbose={context.options.verbose} />,
+    jsx: null,
     shouldHidePromptInput: false
   });
   try {
@@ -61,21 +55,14 @@ export async function processBashCommand(inputString: string, precedingInputBloc
     }
     const bashModeContext: ProcessUserInputContext = {
       ...context,
-      // TODO: Clean up this hack
-      setToolJSX: _ => {
-        jsx = _?.jsx;
-      }
+      setToolJSX: () => {}
     };
 
-    // Progress UI — shared across both shell backends (both emit ShellProgress)
-    const onProgress = (progress: {
+    const onProgress = (_progress: {
       data: ShellProgress;
     }) => {
       setToolJSX({
-        jsx: <>
-            <BashModeProgress input={inputString!} progress={progress.data} verbose={context.options.verbose} />
-            {jsx}
-          </>,
+        jsx: null,
         shouldHidePromptInput: false,
         showSpinner: false
       });
