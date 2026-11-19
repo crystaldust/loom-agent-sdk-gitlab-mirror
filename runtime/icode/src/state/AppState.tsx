@@ -2,7 +2,6 @@ import { c as _c } from "react/compiler-runtime";
 import { feature } from 'bun:bundle';
 import React, { useContext, useEffect, useEffectEvent, useState, useSyncExternalStore } from 'react';
 import { MailboxProvider } from '../context/mailbox.js';
-import { useSettingsChange } from '../hooks/useSettingsChange.js';
 import { logForDebugging } from '../utils/debug.js';
 import { createDisabledBypassPermissionsContext, isBypassPermissionsModeDisabled } from '../utils/permissions/permissionSetup.js';
 import { applySettingsChange } from '../utils/settings/applySettingsChange.js';
@@ -88,7 +87,7 @@ export function AppStateProvider(t0) {
     t4 = $[7];
   }
   const onSettingsChange = useEffectEvent(t4);
-  useSettingsChange(onSettingsChange);
+  void onSettingsChange;
   let t5;
   if ($[8] !== children) {
     t5 = <MailboxProvider><VoiceProvider>{children}</VoiceProvider></MailboxProvider>;

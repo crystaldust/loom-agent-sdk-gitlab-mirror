@@ -29,7 +29,7 @@ import {
   buildCodeEditToolAttributes,
   isCodeEditingTool,
 } from '../../utils/permissions/permissionLogging.js'
-import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
+import type { CanUseToolFn } from '../../types/canUseTool.js'
 import {
   findToolByName,
   type Tool,
