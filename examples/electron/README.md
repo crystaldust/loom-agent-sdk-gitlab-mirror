@@ -19,7 +19,7 @@
 npm run pack:delivery
 
 cd examples/electron
-npm install --no-save --package-lock=false ../../dist/delivery/loom-agent-sdk-0.1.0.tgz
+npm install --no-save --package-lock=false ../../dist/delivery/loom-agent-sdk-0.2.0.tgz
 ```
 
 命令直接使用本次构建的归档，并保留仓库里的依赖清单和锁文件。锁文件可能记录同版本旧归档的完整性摘要。

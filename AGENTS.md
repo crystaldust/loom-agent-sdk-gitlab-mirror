@@ -32,4 +32,4 @@
 
 ## 命令与状态
 
-命令以本项目实际 package.json 和脚本为准，不能照抄 LoomX / LAC 的 install、verify 或发布命令。尚无构建脚本时只做适用的文档与配置检查；首次添加有效命令后更新 README，完成声明始终区分静态检查与真实 Linux / Electron / 模型验收。
+命令以本项目实际 package.json 和脚本为准，不能照抄 LoomX / LAC 的 install、verify 或发布命令。基于新代码再次生成交付包时必须升级版本号：优先执行 `npm run pack:delivery -- --bump patch|minor|major|<x.y.z>`（或先运行 `npm run version:bump -- <spec>` 再 `npm run pack:delivery`），同步更新锁文件、接入文档与 Electron 示例并清理 `dist/delivery/` 中的旧版本 `.tgz`；不复用已交付版本号覆盖旧包（本地同版本验证仅允许显式传 `--allow-same-version`）。尚无构建脚本时只做适用的文档与配置检查；首次添加有效命令后更新 README，完成声明始终区分静态检查与真实 Linux / Electron / 模型验收。

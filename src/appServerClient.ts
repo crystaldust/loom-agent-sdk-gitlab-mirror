@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
+import { SDK_VERSION } from './version.js'
 import {
   DETACH_FOR_PROCESS_GROUP,
   GRACEFUL_STDIN_EOF_EXIT_MS,
@@ -217,7 +218,7 @@ export class AppServerClient {
         APP_SERVER_METHODS.initialize,
         {
           protocolVersion: APP_SERVER_PROTOCOL_VERSION,
-          clientInfo: { name: 'loom-agent-sdk', version: '0.1.0', host: 'electron' },
+          clientInfo: { name: 'loom-agent-sdk', version: SDK_VERSION, host: 'electron' },
           capabilities: ['thread-api'],
         },
         DEFAULT_INITIALIZE_TIMEOUT_MS,

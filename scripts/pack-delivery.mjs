@@ -1,11 +1,21 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNoEmbeddedSourceMaps } from './runtime-sourcemap.mjs'
 import { DELIVERY_TARGETS, REQUIRED_INTEGRATION_DOCS, RUNTIME_TARGETS } from './runtime-targets.mjs'
+import {
+  assertDeliveryVersionUpgradeReady,
+  assertVersionSync,
+  parsePackDeliveryArgs,
+  readSdkVersion,
+  resolveNextVersion,
+  syncVersionFiles,
+  tarballNameForVersion,
+  updateElectronLockIntegrity,
+} from './version-lib.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -23,6 +33,26 @@ const bunMacDiagnostics = [
 if (process.platform === 'win32') {
   throw new Error('Build the multi-platform delivery tarball on macOS or Linux to preserve Unix executable modes.')
 }
+
+const { bump, allowSameVersion } = parsePackDeliveryArgs(process.argv.slice(2))
+let sdkVersion = readSdkVersion(ROOT)
+if (bump !== null) {
+  const nextVersion = resolveNextVersion(sdkVersion, bump)
+  assertDeliveryVersionUpgradeReady(ROOT, nextVersion)
+  const { modified } = syncVersionFiles(ROOT, nextVersion)
+  assertVersionSync(ROOT)
+  console.log(`Bumped @loom/agent-sdk version: ${sdkVersion} -> ${nextVersion}`)
+  if (modified.length > 0) {
+    console.log('Updated version references:', modified.join(', '))
+  }
+  sdkVersion = nextVersion
+} else {
+  sdkVersion = assertVersionSync(ROOT)
+  if (!allowSameVersion) {
+    assertDeliveryVersionUpgradeReady(ROOT, sdkVersion)
+  }
+}
+const expectedTgzName = tarballNameForVersion(sdkVersion)
 
 execFileSync('npm', ['run', 'typecheck'], { cwd: ROOT, stdio: 'inherit' })
 execFileSync('npm', ['run', 'build'], { cwd: ROOT, stdio: 'inherit' })
@@ -65,6 +95,9 @@ try {
   const tgzName = packInfo[0]?.filename
   if (typeof tgzName !== 'string' || basename(tgzName) !== tgzName || !tgzName.endsWith('.tgz')) {
     throw new Error(`Unexpected npm pack output: ${packStdout}`)
+  }
+  if (tgzName !== expectedTgzName) {
+    throw new Error(`Unexpected delivery tarball name: expected ${expectedTgzName}, got ${tgzName}`)
   }
   const tgzPath = join(staged, tgzName)
 
@@ -153,8 +186,17 @@ try {
 
   mkdirSync(DELIVERY_DIR, { recursive: true })
   rmSync(join(DELIVERY_DIR, 'integration'), { recursive: true, force: true })
+  for (const existing of readdirSync(DELIVERY_DIR)) {
+    if (/^loom-agent-sdk-.+\.tgz$/.test(existing) && existing !== tgzName) {
+      rmSync(join(DELIVERY_DIR, existing), { force: true })
+    }
+  }
   for (const file of ['INTEGRATION.md', 'integration', 'SHA256SUMS', tgzName]) {
     renameSync(join(staged, file), join(DELIVERY_DIR, file))
+  }
+  const deliveredTgzPath = join(DELIVERY_DIR, tgzName)
+  if (updateElectronLockIntegrity(ROOT, sdkVersion, deliveredTgzPath, { onlyIfMissing: bump === null })) {
+    console.log('Updated examples/electron/package-lock.json integrity for', tgzName)
   }
 
   console.log('\nDelivery artifacts ready in dist/delivery/:')

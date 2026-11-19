@@ -20,7 +20,11 @@ npm run typecheck               # TypeScript 类型检查
 npm run build                   # 编译压缩后的 ESM (dist/esm) 与 CJS (dist/cjs) 单文件导出及类型声明
 npm run build:runtime:host      # 编译当前宿主平台 Runtime 与静态 rg 到 dist/runtime/<platform>-<arch>/
 npm run build:runtime:linux-x64 # 交叉编译目标 Linux x64 (baseline) Runtime 与静态 rg 到 dist/runtime/linux-x64/
-npm run pack:delivery           # 构建并校验 dist/delivery/ 产物（.tgz、INTEGRATION.md、integration/、SHA256SUMS）
+npm run pack:delivery           # 校验版本一致性后构建并校验 dist/delivery/ 产物（若当前版本已存在交付包会阻断）
+npm run pack:delivery -- --bump patch # 升级版本号（支持 patch / minor / major / <x.y.z>）、同步文档与锁文件并打包
+npm run pack:delivery -- --allow-same-version # 仅用于本地开发同版本重打，不升级版本号
+npm run version:bump -- minor   # 仅升级 package.json 并同步锁文件、文档与 Electron 示例引用（不立即打包）
+npm run version:sync            # 将锁文件、文档与 Electron 示例引用对齐到当前 package.json 版本
 npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
 npm run test:unit               # 仅运行 tests/unit/
 npm run test:integration        # 仅运行 tests/integration/
