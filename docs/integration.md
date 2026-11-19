@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.1.0 开发与对接文档
+# Loom Agent SDK 0.2.0 开发与对接文档
 
 `@loom/agent-sdk` 是面向 Electron 主进程与 Node.js（>= 20.0.0）宿主的本机 Agent SDK。宿主通过公开 API 创建并持有会话，SDK 为每个会话启动独占的本机 Runtime 子进程，由 Runtime 直连 Anthropic Messages 兼容模型端点并执行受控工具；同时提供免 Runtime 的只读历史会话管理与可选多账户隔离能力。
 
@@ -9,18 +9,21 @@
 ```mermaid
 flowchart LR
   Renderer["渲染层 UI / Webview"] <-->|"宿主自有 IPC"| Main["Electron 主进程 / Node.js"]
-  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (SessionOwner)"]
-  SDK <-->|"私有 NDJSON JSON-RPC + 存活管道"| Runtime["独占本机 Runtime (loom-runtime)"]
+  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (SessionManager / SessionOwner / sessionStore)"]
+  SDK <-->|"私有 NDJSON JSON-RPC v1 + 存活守卫"| Runtime["独占本机 Runtime (loom-runtime)"]
+  SDK -.->|"免 Runtime 只读历史查询"| Journal["本机持久化会话日志 (~/.loom)"]
+  Runtime <-->|"持锁写入与跨进程恢复"| Journal
   Runtime <-->|"Anthropic Messages HTTP / SSE"| Model["兼容模型端点 (如 DeepSeek)"]
-  Runtime <-->|"受控 8 工具白名单 + rg"| FS["本机工作区 / 产物目录 / 只读行业资料"]
+  Runtime <-->|"受控文件 / 检索 / 命令工具 + 静态 rg"| FS["本机工作区 / 产物目录 / 只读行业资料"]
 ```
 
-### 核心概念与五类标识符速览
+### 核心标识符速览
 
 | 标识符 | 作用域与生成方 | 用途 |
 |---|---|---|
-| sessionId | 会话级，可由宿主指定合规标识或由 SDK 生成 | 标识独占会话与所有事件归属；持久化模式下作为跨进程日志、历史读取与删除的主键 |
-| runId | 任务级，每次 send() 接纳时由 SDK 生成 | 标识单次在途任务，用于关联 run.state、流式消息、工具与 run.completed；同时作为持久化用户消息的 messageId |
+| sessionId | 会话级，可由宿主指定合规标识或由 SDK 生成 | 标识逻辑会话。持久化模式下与 userId 一起确定日志、历史读取和删除的归属 |
+| sessionInstanceId | 每次打开会话时由 SDK 生成 | 对齐快照与事件，区分同一 sessionId 的不同实例 |
+| runId | 轮次级，由 SDK 生成 | 关联 run.state、流式消息、工具与 run.completed，也作为用户消息的 messageId |
 | messageId | 消息块级，按 Turn 与文本块分配 | 关联同一条助手回复块的 message.delta、message.completed 与持久化历史消息 |
 | toolUseId | 工具调用级，由模型工具块生成 | 在并行或连续调用多个工具时唯一标识单个工具卡片与进度 |
 | interactionId | 交互级，由 Runtime 请求生成 | 唯一标识一次审批或提问卡片，调用 session.respond() 时原样回填 |
@@ -31,9 +34,9 @@ flowchart LR
 |---|---|---|
 | 01 架构与交付 | [架构、平台与交付打包](integration/01-overview-and-architecture.md) | 进程边界、责任矩阵、三平台交付物、安装包校验、external 与 asarUnpack、寻址规则 |
 | 02 初始化与配置 | [初始化、配置项与环境隔离](integration/02-initialization-and-configuration.md) | createAgentSession 启动流、SessionOptions、ModelConfig、请求净化与子进程环境隔离 |
-| 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | SessionLifecycle、RunStatus、send/getState/cancel/dispose 与崩溃自保 |
-| 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 输入约束、RunResult 契约、submit_result 校验与同轮自愈状态机 |
-| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 14 事件速查矩阵、Run 时序、含历史水合的前端归并器参考与全量 Schema |
+| 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | 单会话托管、send/run/getState/cancel/dispose 与崩溃自保 |
+| 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 与 run 的输入约束、RunResult 契约、submit_result 校验与同轮自愈状态机 |
+| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 14 种事件、轮次时序和快照与实时事件的衔接 |
 | 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个内置工具入参/可见输出边界与 UI 映射、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
 | 08 行业资料 | [本机行业资料目录集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫与 referenceFiles |
@@ -52,17 +55,19 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.1.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
+| loom-agent-sdk-0.2.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 11 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.1.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.2.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts
 import {
   createAgentSession,
+  resumeAgentSession,
+  createSessionManager,
   listSessions,
   getSessionMessages,
   hasPersistedSession,
@@ -75,6 +80,8 @@ import {
 ```js
 const {
   createAgentSession,
+  resumeAgentSession,
+  createSessionManager,
   listSessions,
   getSessionMessages,
   hasPersistedSession,
@@ -107,10 +114,6 @@ async function main() {
   mkdirSync(workspaceRoot, { recursive: true })
 
   let session: AgentSession | undefined
-  let resolveRun!: () => void
-  const runDone = new Promise<void>((resolve) => {
-    resolveRun = resolve
-  })
 
   function onEvent(event: AgentEvent): void {
     switch (event.type) {
@@ -144,15 +147,7 @@ async function main() {
       case 'session.state':
         if (event.state === 'unavailable') {
           console.error('Session unavailable:', event.error)
-          resolveRun()
         }
-        break
-      case 'run.completed':
-        console.log('Run finished:', event.result.status, event.result.runId)
-        if (event.result.error) {
-          console.error('Run error:', event.result.error.code, event.result.error.message)
-        }
-        resolveRun()
         break
     }
   }
@@ -173,9 +168,9 @@ async function main() {
   })
 
   try {
-    const { runId } = await session.send({ text: '说明当前工作目录中的项目结构。' })
-    console.log('Accepted run:', runId)
-    await runDone
+    const result = await session.run({ text: '说明当前工作目录中的项目结构。' })
+    console.log('Run finished:', result.status, result.runId)
+    if (result.error) console.error('Run error:', result.error.code, result.error.message)
   } finally {
     await session.dispose()
   }
@@ -186,13 +181,13 @@ void main()
 
 ### 3.1 历史会话查询与续聊速览
 
-无需启动 Runtime 或传入模型配置，即可按需拉取历史列表与聊天轮次并恢复会话（完整分页、隔离与合并细节见 [11 会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md)）：
+只读列表和聊天历史可直接查询。需要继续对话时，用模型配置启动 Runtime，并在同一次调用取得恢复后的历史首页。完整分页和账户隔离见 [11 会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md)。
 
 ```ts
 import {
-  createAgentSession,
   getSessionMessages,
   listSessions,
+  resumeAgentSession,
   type ModelConfig,
   type SessionOptions,
 } from '@loom/agent-sdk'
@@ -206,35 +201,23 @@ export async function resumeLatestForAlice(
   const latest = sessions[0]
   if (!latest) return
 
-  // 2. 分页读取最近 20 轮聊天（仅当 nextCursor !== null 时将其传给 before 加载更早轮次）
-  const page = await getSessionMessages({
-    sessionId: latest.sessionId,
-    userId: 'alice',
-    limitTurns: 20,
-  })
-  const olderPage = page.nextCursor
-    ? await getSessionMessages({
-        sessionId: latest.sessionId,
-        userId: 'alice',
-        before: page.nextCursor,
-        limitTurns: 20,
-      })
-    : null
-  console.log('Loaded turns:', page.turns.length, 'older:', olderPage?.turns.length ?? 0)
-
-  // 3. 强制从既有历史恢复并续聊（persistence: 'resume_only'）
-  const resumed = await createAgentSession({
+  const { session, turns, nextCursor } = await resumeAgentSession({
     workspaceRoot: latest.workspaceRoot,
     sessionId: latest.sessionId,
     userId: 'alice',
-    persistence: 'resume_only',
     model,
     onEvent,
   })
   try {
-    await resumed.send({ text: '继续上一次的排查进度。' })
+    console.log('Loaded turns:', turns.length)
+    if (nextCursor) {
+      const older = await getSessionMessages({ sessionId: latest.sessionId, userId: 'alice', before: nextCursor })
+      console.log('Older turns:', older.turns.length)
+    }
+    const result = await session.run({ text: '继续上一次的排查进度。' })
+    console.log('Run finished:', result.status)
   } finally {
-    await resumed.dispose()
+    await session.dispose()
   }
 }
 ```
@@ -245,10 +228,10 @@ export async function resumeLatestForAlice(
 
 | 维度 | 核心规则 |
 |---|---|
-| 公开操作 | createAgentSession、listSessions、getSessionMessages、hasPersistedSession、deletePersistedSession、send、getState、respond、cancel、dispose；协议版本固定 v1 |
-| 会话并发 | 同一账户空间内同一 sessionId 由 OS 排他锁跨进程保护；单会话同一时刻仅允许一个在途 Run，并发 send 返回 session_busy |
+| 公开操作 | createAgentSession、resumeAgentSession、createSessionManager 和历史管理 API，现有会话支持 send、run、getState、respond、cancel、dispose |
+| 会话并发 | 同一账户空间内同一 sessionId 由 OS 排他锁跨进程保护。单会话同一时刻仅允许一个在途轮次 |
 | 凭证隔离 | apiKey 仅通过本地管道注入 Runtime 内存，绝不写入子进程环境变量、事件流、日志或诊断正文；严禁向渲染层下发原始密钥 |
 | 工具范围 | 固定 8 个内置工具白名单：Read、Glob、Grep、Edit、Write、Bash（Windows 暂禁用）、AskUserQuestion、submit_result |
 | 权限策略 | 默认 permissionMode 为 default（workspaceRoot 与 outputDir 读写自动放行，目录外访问与 Bash 单次审批）；支持创建时配置 bypassPermissions 免审批模式；无论何种模式均保持 ~/.loom 内部状态保护、domainKnowledgeDir 只读与 AskUserQuestion 交互，不支持永久规则编辑 |
 | 上下文与持久化 | 默认 persistence 为 create_or_resume，支持 resume_only 与 disabled；支持可选 userId 按 users/<accountKey>/ 目录树隔离存档与锁并共享 runtime 配置 |
-| 唯一终态 | 每条被 send() 接纳的 Run 必定且只触发一次 run.completed 事件（completed / failed / cancelled / interrupted） |
+| 唯一终态 | 每条已接纳轮次触发一次 run.completed，run() 返回同一轮的 RunResult |

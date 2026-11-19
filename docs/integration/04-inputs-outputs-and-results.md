@@ -4,12 +4,13 @@
 
 ## 1. 任务输入规范
 
-当前版本 `send()` 只接受纯文本指令：
+`send()` 和 `run()` 都接收纯文本指令。
 
 ```ts
 import type { AgentSession } from '@loom/agent-sdk'
 
 type SendFn = AgentSession['send'] // (input: { text: string }) => Promise<{ runId: string }>
+type RunFn = AgentSession['run'] // (input: { text: string }) => Promise<RunResult>
 ```
 
 | 规则项 | 行为说明 |
@@ -23,7 +24,7 @@ type SendFn = AgentSession['send'] // (input: { text: string }) => Promise<{ run
 
 ## 2. 成果输出双通道与 `RunResult` 契约
 
-每条已接纳的 Run 结束后，都会通过 `run.completed` 事件（并同步存入 `session.getState().lastResult`）交付唯一的 `RunResult` 对象：
+每条已接纳轮次结束时通过 `run.completed` 交付 `RunResult`，并写入 `session.getState().lastResult`。直接等待 `run()` 可取得同一结果。
 
 ```ts
 export interface ArtifactFileRef {
@@ -108,14 +109,21 @@ Runtime 在工具执行时执行以下严格校验（`runId` 由宿主侧直接�
 ```mermaid
 stateDiagram-v2
   [*] --> NoSubmission : 本轮未调用 submit_result
-  NoSubmission --> Completed : 模型正常结束 -> status='completed' (data=undefined, files=[])
-  NoSubmission --> ValidCandidate : 调用 submit_result 校验通过 -> 记录候选 data/files
-  NoSubmission --> FailedLocked : 调用 submit_result 校验失败 -> 返回 is_error=true 并标记未解决提交错误
-  FailedLocked --> ValidCandidate : 模型同轮修正文件/路径后再次调用 submit_result 并通过 -> 清除错误并覆盖候选成果
-  ValidCandidate --> ValidCandidate : 再次成功调用 -> 以最后一次通过的提交覆盖候选成果
-  ValidCandidate --> FailedLocked : 后续再次调用却校验失败 -> 标记未解决提交错误
-  ValidCandidate --> Completed : 回合收敛 -> status='completed'，交付最新候选 data/files
-  FailedLocked --> ForcedFailed : 回合收敛时仍无后续成功提交 -> 强制 status='failed' (error.code='invalid_result_submission')
+  NoSubmission --> Completed : 正常结束 → status='completed' (data=undefined, files=[])
+  NoSubmission --> ValidCandidate : 调用 submit_result 校验通过 → 记录候选 data / files
+  NoSubmission --> FailedLocked : 调用 submit_result 校验失败 → is_error=true 并标记未解决提交错误
+  FailedLocked --> FailedLocked : 再次调用仍校验失败 → 更新未解决提交错误
+  FailedLocked --> ValidCandidate : 同轮修正载荷 / 路径后再次调用通过 → 清除错误并记录候选成果
+  ValidCandidate --> ValidCandidate : 再次成功调用 → 以最后一次通过结果覆盖候选 data / files
+  ValidCandidate --> FailedLocked : 后续调用校验失败 → 标记未解决提交错误
+  ValidCandidate --> Completed : 正常收敛 → status='completed'，交付最新候选 data / files
+  FailedLocked --> ForcedFailed : 正常收敛时仍有未解决错误 → 强制 status='failed' (invalid_result_submission, files=[])
+  Completed --> [*]
+  ForcedFailed --> [*]
+  note right of ForcedFailed
+    若发生 cancel()、dispose() 或致命错误，
+    对应终态优先级高于 invalid_result_submission
+  end note
 ```
 
 注意普通工具与 `submit_result` 在终态判定上的区别：

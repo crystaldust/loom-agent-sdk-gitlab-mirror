@@ -8,29 +8,36 @@ SDK 采用「薄 Node.js 控制层 + 本地独占 Agent Runtime 子进程」架�
 
 ```mermaid
 flowchart TB
-  subgraph Host["宿主应用进程 (Electron Main / Node.js)"]
-    Renderer["渲染层 UI / Webview"]
-    HostIPC["宿主 IPC 通道与历史存储"]
-    SDK["@loom/agent-sdk (SessionOwner / AppServerClient)"]
-    Renderer <-->|"业务消息 / 交互卡片 / 状态"| HostIPC
-    HostIPC <-->|"Session API + AgentEvent"| SDK
+  subgraph RendererProc["渲染进程 (Chromium Renderer / Webview)"]
+    Renderer["渲染层 UI"]
   end
 
-  subgraph Child["独占子进程 (loom-runtime)"]
+  subgraph HostProc["宿主主进程 (Electron Main / Node.js)"]
+    HostIPC["宿主 IPC 转发与凭证管理"]
+    SDK["@loom/agent-sdk (SessionManager / SessionOwner / AppServerClient)"]
+    Store["只读历史查询 (sessionStore)"]
+    HostIPC <-->|"Session API + AgentEvent"| SDK
+    HostIPC <-->|"listSessions / getSessionMessages"| Store
+  end
+
+  subgraph ChildProc["独占子进程 (loom-runtime)"]
     RPC["私有 NDJSON 控制面 (stdin/stdout)"]
     Liveness["存活守卫 (POSIX fd 3 / Windows stdin EOF)"]
     Turn["TurnRunner + 模型请求净化"]
     Tools["受控 8 工具与路径守卫"]
     RG["同级静态 ripgrep (rg)"]
-    RPC --> Turn
-    Turn --> Tools
+    RPC <--> Turn
+    Turn <--> Tools
     Tools --> RG
   end
 
+  Renderer <-->|"宿主自有 IPC (Preload 白名单)"| HostIPC
   SDK <-->|"本地管道 JSON-RPC v1"| RPC
-  SDK ---|"异常崩溃退出触发清理"| Liveness
-  Turn <-->|"Anthropic Messages HTTP/SSE"| Endpoint["兼容模型服务端"]
-  Tools <-->|"读写 / 只读查阅"| Disk["workspaceRoot / outputDir / domainKnowledgeDir"]
+  SDK -.->|"宿主异常退出触发管道 EOF"| Liveness
+  Store -.->|"只读分页查询"| Journal["本地会话日志与 OS 锁 (~/.loom)"]
+  Turn <-->|"持锁落盘与跨进程恢复"| Journal
+  Turn <-->|"Anthropic Messages HTTP / SSE"| Endpoint["兼容模型服务端"]
+  Tools <-->|"工作区/产物读写 & 行业资料只读"| Disk["workspaceRoot / outputDir / domainKnowledgeDir"]
 ```
 
 核心设计边界：
@@ -60,7 +67,7 @@ flowchart TB
 
 | 文件或目录 | 说明 |
 |---|---|
-| loom-agent-sdk-0.1.0.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
+| loom-agent-sdk-0.2.0.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
 | INTEGRATION.md | 主对接入口文档 |
 | integration/ | 按模块拆分的 11 份完整技术文档 |
 | SHA256SUMS | 交付 tarball 的 SHA-256 摘要文件 |
@@ -93,13 +100,13 @@ shasum -a 256 -c SHA256SUMS
 
 ```powershell
 # Windows PowerShell 验证后人工比对 SHA256SUMS 内容
-Get-FileHash .\loom-agent-sdk-0.1.0.tgz -Algorithm SHA256
+Get-FileHash .\loom-agent-sdk-0.2.0.tgz -Algorithm SHA256
 ```
 
 校验通过后在业务项目中安装：
 
 ```bash
-npm install ./loom-agent-sdk-0.1.0.tgz
+npm install ./loom-agent-sdk-0.2.0.tgz
 ```
 
 ### 4.2 ESM 与 CommonJS 导入
@@ -142,15 +149,19 @@ SDK 启动时通过以下确定性顺序自动定位 `loom-runtime` 与同目录
 
 ```mermaid
 flowchart TD
-  Start["SessionOptions 解析"] --> PkgPath["计算包根路径/bin/<platform>-<arch>/loom-runtime(.exe)"]
-  PkgPath --> MapAsar["映射 app.asar -> app.asar.unpacked 路径"]
-  MapAsar --> ExistsUnpacked{"文件存在?"}
-  ExistsUnpacked -->|"是"| CheckExec["校验常规文件且可执行 (X_OK)"]
-  ExistsUnpacked -->|"否"| InAsar{"原路径含 app.asar ?"}
+  Start["解析 SDK 包根目录 (须保持 @loom/agent-sdk external)"] --> LocateOk{"包根目录可定位?"}
+  LocateOk -->|"否"| ErrBundle["抛出 runtime_unavailable (禁止内联打包 SDK)"]
+  LocateOk -->|"是"| PkgPath["拼接包内路径: bin/{platform}-{arch}/loom-runtime(.exe)"]
+  PkgPath --> MapAsar["映射 app.asar -> app.asar.unpacked"]
+  MapAsar --> ExistsUnpacked{"目标文件存在?"}
+  ExistsUnpacked -->|"是"| CheckExec{"常规文件且可执行 (X_OK)?"}
+  ExistsUnpacked -->|"否"| InAsar{"原路径含 app.asar?"}
   InAsar -->|"是"| ErrAsar["抛出 runtime_unavailable (提示配置 asarUnpack)"]
-  InAsar -->|"否"| DevFallback["检查源码仓开发路径 dist/runtime/<platform>-<arch>/"]
-  DevFallback -->|"存在"| CheckExec2["校验常规文件且可执行 (X_OK)"]
-  DevFallback -->|"不存在"| ErrMissing["抛出 runtime_unavailable"]
+  InAsar -->|"否"| DevFallback{"开发路径 dist/runtime/{platform}-{arch}/ 存在?"}
+  DevFallback -->|"是"| CheckExec
+  DevFallback -->|"否"| ErrMissing["抛出 runtime_unavailable (未找到匹配平台二进制)"]
+  CheckExec -->|"是"| Resolved["返回可执行文件绝对路径"]
+  CheckExec -->|"否"| ErrNotExec["抛出 runtime_unavailable (非文件或无执行权限)"]
 ```
 
 关于 `rg` 的查找约束：

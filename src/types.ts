@@ -54,6 +54,7 @@ export interface AgentSession {
   readonly sessionId: string
 
   send(input: { text: string }): Promise<{ runId: string }>
+  run(input: { text: string }): Promise<RunResult>
   getState(): SessionState
   respond(input: InteractionResponse): Promise<ResponseReceipt>
   cancel(): Promise<{ confirmed: boolean }>
@@ -110,6 +111,8 @@ export interface ResponseReceipt {
 
 export interface EventBase {
   sessionId: string
+  sessionInstanceId: string
+  sequence: number
   runId?: string
   timestamp: number
 }
@@ -162,6 +165,7 @@ export type AgentEvent =
       type: 'run.state'
       runId: string
       status: 'started' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+      userMessage?: { messageId: string; text: string }
     })
   | (EventBase & {
       type: 'run.completed'
@@ -241,13 +245,23 @@ export type AgentEvent =
 
 export interface SessionState {
   sessionId: string
+  sessionInstanceId: string
+  sequence: number
   lifecycle: 'ready' | 'closed' | 'unavailable'
   permissionMode: SessionPermissionMode
   activeRun: {
     runId: string
     status: Exclude<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>
-    activeTools: Array<{ toolUseId: string; toolName: string }>
+    userMessage?: { messageId: string; text: string }
+    assistantMessages: Array<{ messageId: string; text: string }>
+    activeTools: Array<{
+      toolUseId: string
+      toolName: string
+      input: Record<string, unknown>
+      progressPreview: string
+    }>
     pendingInteraction?: PendingInteraction
+    pendingInteractions: PendingInteraction[]
     compacting: boolean
   } | null
   persistence: SessionPersistenceState
@@ -275,4 +289,23 @@ export interface PersistedTurn {
   runId: string
   status: HistoryRunStatus
   messages: PersistedMessage[]
+}
+
+export interface ResumeAgentSessionOptions extends Omit<SessionOptions, 'persistence' | 'sessionId'> {
+  sessionId: string
+  historyLimitTurns?: number
+}
+
+export interface ResumedAgentSession {
+  session: AgentSession
+  turns: PersistedTurn[]
+  nextCursor: string | null
+}
+
+export interface AgentSessionManager {
+  replaceSession(options: SessionOptions): Promise<AgentSession>
+  resumeSession(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession>
+  getSession(): AgentSession | undefined
+  closeSession(): Promise<void>
+  dispose(): Promise<void>
 }

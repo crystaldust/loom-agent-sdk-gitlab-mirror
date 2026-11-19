@@ -30,12 +30,12 @@
 
 ```mermaid
 flowchart TB
-  UI["对接方 Electron 渲染层"] <-->|"宿主既有 IPC"| SDK["主进程中的 Agent SDK"]
-  SDK <-->|"本地 NDJSON JSON-RPC (stdin/stdout + fd3 存活管道)"| Runtime["独占 Agent Runtime (app-server)"]
+  UI["对接方 Electron 渲染层"] <-->|"宿主既有 IPC"| Main["Electron 主进程 (宿主 IPC + Agent SDK)"]
+  Main <-->|"本地 NDJSON JSON-RPC (stdin/stdout + POSIX fd 3 / Windows stdin EOF)"| Runtime["独占 Agent Runtime (app-server)"]
   Runtime <-->|"Anthropic Messages HTTP / SSE"| Model["配置的 DeepSeek 兼容端点"]
-  Runtime <--> Tools["受控内置工具 (Read / Glob / Grep / Edit / Write / Bash / AskUserQuestion / submit_result)"]
-  Runtime --> Knowledge["本机只读行业 Markdown 目录"]
-  SDK --> Result["唯一终态 RunResult (文本 / 业务 JSON / 本机文件路径)"]
+  Runtime <-->|"受控工具调用与结果返回"| Tools["内置 8 工具 (Read / Glob / Grep / Edit / Write / Bash / AskUserQuestion / submit_result)"]
+  Runtime <-->|"只读扫描与 Read 查阅"| Knowledge["本机只读行业 Markdown 目录"]
+  Main -->|"唯一终态事件 / 返回值"| Result["RunResult (文本 / 业务 JSON / 本机文件路径 / referenceFiles)"]
 ```
 
 选型依据与候选对比：

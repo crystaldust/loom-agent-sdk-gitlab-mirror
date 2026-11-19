@@ -4,7 +4,7 @@
 
 ## 源码目录结构
 
-- `src/`：公开 TypeScript API、`SessionOwner`、只读会话历史存储（`sessionStore.ts`）、进程组清理、环境隔离与协议 schema
+- `src/`：公开 TypeScript API、`SessionOwner`、单会话托管器、只读会话历史存储（`sessionStore.ts`）、进程组清理、环境隔离与协议 schema
 - `runtime/`：提取的 Agent Runtime 内核源码闭包及 `@loom/*` 内部依赖（含 JSONL 日志与 OS 文件锁）
 - `scripts/`：`build-sdk.mjs`（压缩单文件 ESM/CJS 构建与声明聚合）、`build-runtime.mjs`（Runtime 与静态 `rg` 编译打包）与 `pack-delivery.mjs`（交付物打包与路径/来源门禁）
 - `examples/electron/`：Electron 浅色双栏对话示例（主进程持有会话、历史列表与 `userId` 隔离、`before-quit` 回收）
@@ -20,7 +20,11 @@ npm run typecheck               # TypeScript 类型检查
 npm run build                   # 编译压缩后的 ESM (dist/esm) 与 CJS (dist/cjs) 单文件导出及类型声明
 npm run build:runtime:host      # 编译当前宿主平台 Runtime 与静态 rg 到 dist/runtime/<platform>-<arch>/
 npm run build:runtime:linux-x64 # 交叉编译目标 Linux x64 (baseline) Runtime 与静态 rg 到 dist/runtime/linux-x64/
-npm run pack:delivery           # 构建并校验 dist/delivery/ 产物（.tgz、INTEGRATION.md、integration/、SHA256SUMS）
+npm run pack:delivery           # 校验版本一致性后构建并校验 dist/delivery/ 产物（若当前版本已存在交付包会阻断）
+npm run pack:delivery -- --bump patch # 升级版本号（支持 patch / minor / major / <x.y.z>）、同步文档与锁文件并打包
+npm run pack:delivery -- --allow-same-version # 仅用于本地开发同版本重打，不升级版本号
+npm run version:bump -- minor   # 仅升级 package.json 并同步锁文件、文档与 Electron 示例引用（不立即打包）
+npm run version:sync            # 将锁文件、文档与 Electron 示例引用对齐到当前 package.json 版本
 npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
 npm run test:unit               # 仅运行 tests/unit/
 npm run test:integration        # 仅运行 tests/integration/
@@ -32,4 +36,5 @@ npm run test:integration        # 仅运行 tests/integration/
 
 - **Extract 基线**：基于 LAC（`main` 提交 `dc5c452e9`）核心 Agent 能力提取；目标部署平台为 Linux x64，Windows x64 与 Apple Silicon macOS 用于开发联调。
 - **本机已验证能力**：ESM/CJS 单文件打包与声明收敛、三平台交叉构建及无内嵌 source map 门禁、出站协议净化、`permissionMode`（`default` / `bypassPermissions`）权限开关与不可绕过底线、行业资料只读守卫、`submit_result` 双层校验与自愈、独立会话 JSONL 日志与 OS 排他锁、可选 `userId` 账户隔离、Runtime 直启禁令，以及 Electron 示例自动化历史与隔离冒烟测试均已通过本机验证。
+- **宿主减负验证**。真实 Runtime 验证续聊首页包含崩溃恢复状态，Electron 与可控 SSE 验证重载恢复在途文本和全部挂起交互，以及拒绝旧实例事件。核对项见 [SDK 宿主减负设计](docs/specs/2026-11-18-sdk-host-offloading-design.md)。
 - **仍待目标环境实机验收**：客户目标 Linux 实机（CPU 指令集、glibc、ELF 策略、`noexec` 分区）、Windows 原生 Electron、`electron-builder` 实包及真实 DeepSeek 生产端点全链路压测；验收详情见 [首版设计文档 §12](docs/specs/2026-11-17-agent-sdk-extraction-design.md#12-首版验收清单)、[会话恢复设计文档](docs/specs/2026-11-18-session-recovery-design.md)、[独立会话日志与历史读取设计文档](docs/specs/2026-11-18-sdk-session-journal-design.md) 与 [多账户会话隔离设计文档](docs/specs/2026-11-18-sdk-user-isolation-design.md)。

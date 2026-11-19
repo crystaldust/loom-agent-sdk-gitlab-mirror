@@ -13,8 +13,8 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { type AgentEvent } from '../../src/index.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createSessionManager, type AgentEvent, type SessionOptions } from '../../src/index.js'
 import { AppServerClient } from '../../src/appServerClient.js'
 import { buildIsolatedRuntimeEnv } from '../../src/env.js'
 import {
@@ -188,6 +188,51 @@ afterEach(async () => {
 })
 
 describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with real compiled Runtime', () => {
+  it('reaps the real Runtime and releases its persisted lock when a manager shuts down during startup', async () => {
+    const homeDir = makeTempDir('e2e-manager-shutdown-')
+    const deps = { homeDir, runtimePath: HOST_RUNTIME }
+    const options: SessionOptions = {
+      workspaceRoot: homeDir,
+      sessionId: 'quit-during-startup',
+      model: {
+        protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1/anthropic',
+        model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64000, maxOutputTokens: 8192,
+      },
+      onEvent: () => {},
+    }
+    let announcePid!: (pid: number | undefined) => void
+    const childStarted = new Promise<number | undefined>((resolve) => { announcePid = resolve })
+    let finishStartup!: () => void
+    const startupGate = new Promise<void>((resolve) => { finishStartup = resolve })
+    const create = SessionOwner.create.bind(SessionOwner)
+    const start = vi.spyOn(SessionOwner, 'create').mockImplementationOnce(async (requested) => {
+      const owner = await create(requested, deps)
+      const proc = (owner as unknown as { client: { proc?: { pid?: number } } }).client.proc
+      announcePid(proc?.pid)
+      await startupGate
+      return owner
+    })
+    const manager = createSessionManager()
+    const opening = manager.replaceSession(options)
+    const handledOpening = opening.catch(() => undefined)
+    try {
+      const pid = await Promise.race([childStarted, opening.then(() => undefined)])
+      expect(pid).toBeGreaterThan(0)
+      const closing = manager.dispose()
+      finishStartup()
+      await expect(opening).rejects.toMatchObject({ code: 'session_closed' })
+      await closing
+      expect(() => process.kill(pid!, 0)).toThrow(/ESRCH/)
+      const { session } = await SessionOwner.resume({ ...options, sessionId: options.sessionId! }, deps)
+      await session.dispose()
+    } finally {
+      finishStartup()
+      await handledOpening
+      await manager.dispose()
+      start.mockRestore()
+    }
+  })
+
   it('resumes full conversation + parallel tool calls across restart without host summary, and resets readFileState on restart', async () => {
     const root = makeTempDir('e2e-rec-main-')
     const workspace1 = join(root, 'ws1')
@@ -1271,15 +1316,51 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const interruptedEv = eventsCrash.find((e) => e.type === 'run.completed' && e.runId === rCrash.runId)
     expect(interruptedEv?.type === 'run.completed' && interruptedEv.result.status).toBe('interrupted')
 
-    // Resume in fresh process: interrupted turn backfilled, earlier completed context restored cleanly!
+    // A journal identity mismatch must fail startup and release the Runtime's lock.
     const events2: AgentEvent[] = []
-    const s2 = await SessionOwner.create({
+    const resumeOptions = {
       workspaceRoot: homeDir,
       sessionId: sid,
-      persistence: 'resume_only',
+      historyLimitTurns: 1,
       model,
-      onEvent: (ev) => events2.push(ev),
-    }, { homeDir, runtimePath: HOST_RUNTIME })
+      onEvent: (ev: AgentEvent) => events2.push(ev),
+    }
+    const deps = { homeDir, runtimePath: HOST_RUNTIME }
+    const startThread = AppServerClient.prototype.startThread
+    async function startWithMismatchedLog(
+      this: AppServerClient, ...args: Parameters<typeof startThread>
+    ) {
+      return { ...await startThread.apply(this, args), logId: 'replaced-log' }
+    }
+    const mismatch = vi.spyOn(AppServerClient.prototype, 'startThread')
+      .mockImplementationOnce(startWithMismatchedLog)
+      .mockImplementationOnce(startWithMismatchedLog)
+    try {
+      await expect(SessionOwner.resume(resumeOptions, deps)).rejects.toMatchObject({ code: 'session_recovery_failed' })
+      const cleanup = vi.spyOn(AppServerClient.prototype, 'dispose').mockRejectedValueOnce(new Error('Process tree still alive'))
+      try {
+        await expect(SessionOwner.resume(resumeOptions, deps)).rejects.toMatchObject({
+          code: 'runtime_unavailable',
+          message: expect.stringContaining('Process tree still alive'),
+        })
+      } finally {
+        cleanup.mockRestore()
+      }
+      expect(events2.some((ev) => ev.type === 'session.state' && ev.state === 'ready')).toBe(false)
+    } finally {
+      mismatch.mockRestore()
+    }
+
+    // Resume in a fresh Runtime, with the recovered status already visible in the first page.
+    const { session: s2, turns: resumedTurns, nextCursor } = await SessionOwner.resume(resumeOptions, deps)
+    expect(resumedTurns).toMatchObject([{
+      runId: rCrash.runId,
+      status: 'interrupted',
+      messages: [{ text: 'Crash between blocks' }, { text: 'Committed block before crash' }],
+    }])
+    expect(nextCursor).toBeTruthy()
+    const previousPage = await readSessionMessages({ sessionId: sid, before: nextCursor! }, { homeDir })
+    expect(previousPage.turns.map((turn) => turn.runId)).toEqual([rMulti.runId, rSec.runId])
     const rResumed = await s2.send({ text: 'Continue after crash' })
     const doneResumed = await waitForEvent(events2, (e) => e.type === 'run.completed' && e.runId === rResumed.runId)
     expect(doneResumed.type === 'run.completed' && doneResumed.result.status).toBe('completed')

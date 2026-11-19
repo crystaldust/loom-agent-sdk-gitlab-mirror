@@ -7,6 +7,17 @@ import { describe, expect, it } from 'vitest'
 import { bundleDeclarations } from '../../scripts/bundle-declarations.mjs'
 import { assertNoEmbeddedSourceMaps } from '../../scripts/runtime-sourcemap.mjs'
 import { DELIVERY_TARGETS, REQUIRED_INTEGRATION_DOCS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
+import {
+  assertDeliveryVersionUpgradeReady,
+  assertVersionSync,
+  compareSemver,
+  parsePackDeliveryArgs,
+  readSdkVersion,
+  resolveNextVersion,
+  syncVersionFiles,
+  tarballNameForVersion,
+  verifyVersionSync,
+} from '../../scripts/version-lib.mjs'
 import { loadSettings, saveSettingsFile } from '../../examples/electron/settings.js'
 
 describe('delivery declarations', () => {
@@ -35,24 +46,37 @@ describe('self-contained delivery package', () => {
   it('loads CJS and ESM after unpacking without installing or linking dependencies', () => {
     const dir = mkdtempSync(join(tmpdir(), 'loom-standalone-package-'))
     const packageDir = join(dir, 'node_modules', '@loom', 'agent-sdk')
+    const sdkVersion = assertVersionSync(process.cwd())
+    const tgzName = tarballNameForVersion(sdkVersion)
+    const deliveryDir = join(process.cwd(), 'dist', 'delivery')
     try {
+      const deliveryTarballs = readdirSync(deliveryDir).filter((name) => /^loom-agent-sdk-.+\.tgz$/.test(name))
+      expect(deliveryTarballs).toEqual([tgzName])
+      const checksums = readFileSync(join(deliveryDir, 'SHA256SUMS'), 'utf8').trim()
+      expect(checksums).toMatch(new RegExp(`^[0-9a-f]{64}  ${tgzName.replace(/\./g, '\\.')}$`))
+
       mkdirSync(packageDir, { recursive: true })
-      execFileSync('tar', ['-xzf', join(process.cwd(), 'dist', 'delivery', 'loom-agent-sdk-0.1.0.tgz'), '-C', packageDir, '--strip-components=1'])
+      execFileSync('tar', ['-xzf', join(deliveryDir, tgzName), '-C', packageDir, '--strip-components=1'])
       const env = { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' }
       for (const format of ['cjs', 'esm']) {
         const load = format === 'cjs' ? "require('@loom/agent-sdk')" : "await import('@loom/agent-sdk')"
-        const code = `const sdk = ${load}; for (const fn of ['createAgentSession','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','AgentSdkError']) { if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn); }`
+        const code = `const sdk = ${load}; for (const fn of ['createAgentSession','resumeAgentSession','createSessionManager','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','AgentSdkError']) { if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn); }`
         execFileSync(process.execPath, [...(format === 'esm' ? ['--input-type=module'] : []), '-e', code], {
           cwd: dir, env, stdio: 'pipe', timeout: 10000,
         })
+        const bundle = readFileSync(join(packageDir, 'dist', format, 'index.js'), 'utf8')
+        expect(bundle).toContain(`"${sdkVersion}"`)
       }
       for (const relDts of ['dist/esm/index.d.ts', 'dist/cjs/index.d.ts']) {
         const dts = readFileSync(join(packageDir, relDts), 'utf8')
         expect(dts).not.toMatch(/\bconfigDir\b|\bruntimePath\b|\bripgrepPath\b|\bInternalSdkDeps\b/)
         expect(dts).toContain('listSessions')
         expect(dts).toContain('getSessionMessages')
+        expect(dts).toContain('resumeAgentSession')
+        expect(dts).toContain('createSessionManager')
       }
       const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
+      expect(manifest.version).toBe(sdkVersion)
       expect(Object.keys(manifest.dependencies ?? {})).toEqual([])
       expect(readFileSync(join(packageDir, 'dist', 'THIRD_PARTY_NOTICES.txt'), 'utf8')).toContain('MIT License')
       const integrationGuide = readFileSync(join(process.cwd(), 'docs', 'integration.md'), 'utf8')
@@ -163,6 +187,89 @@ describe('Electron example settings', () => {
       const path = join(dir, 'settings.json')
       writeFileSync(path, JSON.stringify({ apiKey: {}, model: 'model', workspaceRoot: 42, extra: 'value' }))
       expect(loadSettings(path)).toEqual({ model: 'model' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('delivery version management', () => {
+  it('computes semver bumps and rejects non-increasing or malformed targets', () => {
+    expect(resolveNextVersion('0.1.0', 'patch')).toBe('0.1.1')
+    expect(resolveNextVersion('0.1.0', 'minor')).toBe('0.2.0')
+    expect(resolveNextVersion('0.1.0', 'major')).toBe('1.0.0')
+    expect(resolveNextVersion('0.2.0-rc.1', 'patch')).toBe('0.2.0')
+    expect(resolveNextVersion('0.1.0', '0.2.0')).toBe('0.2.0')
+    expect(compareSemver('0.2.0', '0.2.0-rc.1')).toBeGreaterThan(0)
+    expect(compareSemver('0.2.0-rc.10', '0.2.0-rc.2')).toBeGreaterThan(0)
+    expect(() => resolveNextVersion('0.2.0', '0.2.0')).toThrow(/must be greater/)
+    expect(() => resolveNextVersion('0.2.0', '0.1.9')).toThrow(/must be greater/)
+    expect(() => resolveNextVersion('0.2.0', 'v0.3.0')).toThrow(/Invalid semver/)
+  })
+
+  it('parses pack:delivery CLI flags strictly and rejects conflicting or unknown flags', () => {
+    expect(parsePackDeliveryArgs([])).toEqual({ bump: null, allowSameVersion: false })
+    expect(parsePackDeliveryArgs(['--bump', 'patch'])).toEqual({ bump: 'patch', allowSameVersion: false })
+    expect(parsePackDeliveryArgs(['--bump=0.3.0'])).toEqual({ bump: '0.3.0', allowSameVersion: false })
+    expect(parsePackDeliveryArgs(['--allow-same-version'])).toEqual({ bump: null, allowSameVersion: true })
+    expect(() => parsePackDeliveryArgs(['--bump'])).toThrow(/requires a value/)
+    expect(() => parsePackDeliveryArgs(['--bump', 'patch', '--allow-same-version'])).toThrow(/cannot be used together/)
+    expect(() => parsePackDeliveryArgs(['--unknown'])).toThrow(/Unknown option/)
+  })
+
+  it('syncs manifests, docs, and electron lockfiles and blocks re-packing an existing version', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'loom-version-sync-'))
+    try {
+      mkdirSync(join(dir, 'docs', 'integration'), { recursive: true })
+      mkdirSync(join(dir, 'examples', 'electron'), { recursive: true })
+      mkdirSync(join(dir, 'dist', 'delivery'), { recursive: true })
+
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@loom/agent-sdk', version: '0.1.0' }, null, 2) + '\n')
+      writeFileSync(
+        join(dir, 'package-lock.json'),
+        JSON.stringify({ name: '@loom/agent-sdk', version: '0.1.0', packages: { '': { version: '0.1.0' } } }, null, 2) + '\n',
+      )
+      writeFileSync(join(dir, 'README.md'), 'npm install ./loom-agent-sdk-0.1.0.tgz\n')
+      writeFileSync(join(dir, 'docs', 'integration.md'), '# Loom Agent SDK 0.1.0 开发与对接文档\n| loom-agent-sdk-0.1.0.tgz | pkg |\n')
+      writeFileSync(join(dir, 'docs', 'integration', '01-overview-and-architecture.md'), 'npm install ./loom-agent-sdk-0.1.0.tgz\n')
+      writeFileSync(join(dir, 'examples', 'electron', 'README.md'), 'npm install ../../dist/delivery/loom-agent-sdk-0.1.0.tgz\n')
+      writeFileSync(
+        join(dir, 'examples', 'electron', 'package.json'),
+        JSON.stringify({ dependencies: { '@loom/agent-sdk': 'file:../../dist/delivery/loom-agent-sdk-0.1.0.tgz' } }, null, 2) + '\n',
+      )
+      writeFileSync(
+        join(dir, 'examples', 'electron', 'package-lock.json'),
+        JSON.stringify(
+          {
+            packages: {
+              '': { dependencies: { '@loom/agent-sdk': 'file:../../dist/delivery/loom-agent-sdk-0.1.0.tgz' } },
+              'node_modules/@loom/agent-sdk': {
+                version: '0.1.0',
+                resolved: 'file:../../dist/delivery/loom-agent-sdk-0.1.0.tgz',
+                integrity: 'sha512-stale',
+              },
+            },
+          },
+          null,
+          2,
+        ) + '\n',
+      )
+      writeFileSync(join(dir, 'dist', 'delivery', 'loom-agent-sdk-0.1.0.tgz'), 'old-archive')
+
+      expect(() => assertDeliveryVersionUpgradeReady(dir, '0.1.0', { skipGitCheck: true })).toThrow(/already exists for version 0\.1\.0/)
+
+      const result = syncVersionFiles(dir, '0.2.0')
+      expect(result.version).toBe('0.2.0')
+      expect(readSdkVersion(dir)).toBe('0.2.0')
+      expect(verifyVersionSync(dir)).toEqual({ version: '0.2.0', issues: [] })
+      expect(() => assertDeliveryVersionUpgradeReady(dir, '0.2.0', { skipGitCheck: true })).not.toThrow()
+
+      const electronLock = JSON.parse(readFileSync(join(dir, 'examples', 'electron', 'package-lock.json'), 'utf8'))
+      expect(electronLock.packages['node_modules/@loom/agent-sdk'].integrity).toBeUndefined()
+
+      writeFileSync(join(dir, 'README.md'), 'npm install ./loom-agent-sdk-0.1.0.tgz\n')
+      const drift = verifyVersionSync(dir)
+      expect(drift.issues.some((issue) => issue.includes('README.md'))).toBe(true)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

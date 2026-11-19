@@ -8,6 +8,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const DIST_ESM = join(ROOT, 'dist', 'esm')
 const DIST_CJS = join(ROOT, 'dist', 'cjs')
+const SDK_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
+if (typeof SDK_VERSION !== 'string' || SDK_VERSION.trim().length === 0) {
+  throw new Error('package.json must declare a non-empty version string.')
+}
 
 for (const dir of [DIST_ESM, DIST_CJS]) {
   rmSync(dir, { recursive: true, force: true })
@@ -37,6 +41,8 @@ execFileSync(
     '--format=esm',
     '--define',
     '__LOOM_SDK_DIRNAME__=undefined',
+    '--define',
+    `__LOOM_SDK_VERSION__=${JSON.stringify(SDK_VERSION)}`,
     '--minify',
     '--sourcemap=none',
     '--outfile',
@@ -58,6 +64,8 @@ execFileSync(
     'var __LOOM_SDK_DIRNAME__=__dirname;',
     '--define',
     'import.meta.url=""',
+    '--define',
+    `__LOOM_SDK_VERSION__=${JSON.stringify(SDK_VERSION)}`,
     '--outfile',
     join(DIST_CJS, 'index.js'),
   ],

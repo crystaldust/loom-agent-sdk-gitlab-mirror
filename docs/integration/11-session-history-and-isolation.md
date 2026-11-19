@@ -117,25 +117,22 @@ export async function prependOlderTurns(
 
 - **新建或直接续跑（推荐默认）**：保持默认 `persistence: 'create_or_resume'`。省略 `sessionId` 时由 SDK 生成新会话并立即建档进入历史列表；传入已存在的 `sessionId` 时会在锁内原子打开并自动恢复上下文（无需先调 `hasPersistedSession()` 再分支，避免多一步 TOCTOU 竞争）。
 - **必须恢复既有会话（如用户点击历史列表「继续对话」）**：显式传入 `sessionId` 与 `persistence: 'resume_only'`；若该存档已被删除或属于其他 `userId`，SDK 会直接抛出 `AgentSdkError('session_not_found')` 且**不会**拉起 `loom-runtime`。注意若原先建档时的 `summary.workspaceRoot` 已在磁盘被删，仍原样传该旧目录会报 `invalid_config`，此时可直接传入当前有效的本地工作区目录实现跨工作区续跑（见 § 4.2）。
+- **恢复时展示历史首页**。调用 `resumeAgentSession(options)` 或托管器的 `resumeSession(options)`，返回 `{ session, turns, nextCursor }`。只需传入 `sessionId`、原账户和常规启动配置，`historyLimitTurns` 可省略，默认 20，范围为 1 至 50。SDK 在 Runtime 持锁完成恢复后读取同一份日志，首页包含恢复时补记的中断状态。此前的只读预览及更早的分页仍走 `getSessionMessages()`。
 - **按 `(sessionId, userId)` 对齐释放后再删除**：由于同一进程允许不同 `userId` 并发持有同名的 `sessionId`（且 `AgentSession` 实例不暴露 `userId`），宿主必须**同时比对 `sessionId` 与活跃会话所属 `userId`**，确认一致才先 `await activeSession.dispose()` 再删除，避免误杀其他账号的同 ID 活跃会话：
 
 ```ts
 import {
-  createAgentSession,
   deletePersistedSession,
+  resumeAgentSession,
   type AgentSession,
-  type SessionOptions,
+  type ResumeAgentSessionOptions,
+  type ResumedAgentSession,
 } from '@loom/agent-sdk'
 
 export async function resumeExistingConversation(
-  baseOptions: Omit<SessionOptions, 'sessionId' | 'persistence'>,
-  targetSessionId: string,
-): Promise<AgentSession> {
-  return createAgentSession({
-    ...baseOptions,
-    sessionId: targetSessionId,
-    persistence: 'resume_only',
-  })
+  options: ResumeAgentSessionOptions,
+): Promise<ResumedAgentSession> {
+  return resumeAgentSession(options)
 }
 
 export async function removeConversationSafely(
@@ -162,21 +159,22 @@ export async function removeConversationSafely(
 
 ### 1.4 与实时流按 messageId 与 runId 去重合并
 
-刷新页面、切回正在运行的会话或刚恢复历史后继续对话时，宿主应把**历史消息**与**实时事件**按统一规则对齐（完整水合与归并参考实现见 [05. 事件流 § 4](05-events-and-message-formats.md#4-前端与主进程状态归并器参考含历史水合) 与 [03. 生命周期 § 5](03-lifecycle-and-state-machine.md#5-渲染层视图刷新与恢复要点)）：
+刷新页面、切回正在运行的会话或继续对话时，按消息标识合并历史和在途状态，同时用实例标识、序号对齐快照与事件。见 [05. 事件流 § 4](05-events-and-message-formats.md#4-快照与实时事件衔接)。
 
-1. **用户发言消息**：SDK 不会把用户消息再作为事件推回，而是在持久化中将用户消息的 `messageId` 固定写入为该轮 `runId`。前端在调用 `session.send()` 前可以先插入一条临时占位节点，待 `send()` resolve `{ runId }` 后将节点 ID 更新为 `runId`；若 `send()` reject（如参数校验失败或 `session_busy`），必须移除该占位节点并按需恢复输入框内容。
+1. **用户消息**。接纳后 `run.state` 的 `started` 事件携带 `userMessage`。按同一个 `messageId` 更新历史、快照和实时消息。这个标识等于该轮 `runId`。
 2. **助手回复文本块**：每段助手文本块的 `message.delta`、`message.completed` 与持久化读出的 `PersistedMessage.messageId` 完全一致（形如 `runId:a:1`）。视图层用同一个 `Map<messageId, MessageNode>` 原地更新即可，绝不会出现重复气泡。
 
 ---
 
 ## 2. 接口契约、默认值与边界语义表
 
-### 2.1 四大管理接口与配置模式
+### 2.1 历史接口与续聊
 
 | 接口或字段 | 入参关键约束与默认值 | 返回值与排序规则 | 常见失败错误码 |
 |---|---|---|---|
 | listSessions(options?) | limit 默认 30，合法整数范围 1 至 100；cursor 与 userId 可选 | 返回 sessions 与 nextCursor（无下一页时为 null）；按 updatedAt 降序、同毫秒按 sessionId 降序（字典序倒序）；createdAt 取自日志头，updatedAt 取自文件修改时间 | invalid_config（limit 越界或非整数、cursor 非法或跨账户复用）、session_recovery_failed（家目录或公共根目录异常） |
 | getSessionMessages(options) | sessionId 必填；limitTurns 默认 20，合法整数范围 1 至 50；before 与 userId 可选 | 返回 turns 与 nextCursor；每次从尾部逆向扫描分页，但返回的 turns 与 turn.messages 均按日志 seq（时间）正序排列；before 绑定当前会话日志 logId | invalid_config（limitTurns 越界、before 游标越界或 logId 失效）、session_not_found（存档不存在）、session_recovery_failed（单文件损坏或跨项目重复） |
+| resumeAgentSession(options) | sessionId 必填。historyLimitTurns 默认 20，范围 1 至 50。其余沿用启动配置 | 返回 session、turns 与 nextCursor，首页与恢复后的日志相同 | session_not_found、session_busy、session_recovery_failed 及启动相关错误 |
 | hasPersistedSession(options) | sessionId 必填；userId 可选 | 返回 boolean；家目录未创建或无对应存档时返回 false | invalid_config（参数不合规）、session_recovery_failed（路径异常、跨项目重复或单文件头损坏与归属不匹配） |
 | deletePersistedSession(options) | sessionId 必填；userId 可选 | 返回 boolean（无任何存档、残片或外置产物时直接返回 false 不拉起 Runtime）；有可清理数据时加锁删除并返回 true | invalid_config、session_busy（本进程或跨进程仍持有该会话锁）、runtime_unavailable / protocol_mismatch / runtime_crashed / model_timeout（清理阶段需要启动 Runtime 失败、异常或超时）、session_recovery_failed |
 

@@ -4,8 +4,8 @@
 
 ## 1. 错误传播双通道
 
-1. **Promise / RPC 拒绝通道 (`AgentSdkError`)**：发生在调用入参校验、`createAgentSession()` 建档/启动、4 个会话管理接口（`listSessions` / `getSessionMessages` / `hasPersistedSession` / `deletePersistedSession`）、`send()` / `respond()` / `dispose()` 边界（注意 `cancel()` 在正常与超时/吞错场景均收敛返回 `{ confirmed: boolean }`）。
-2. **异步运行终态与状态事件通道 (`run.completed` / `session.state` / `diagnostic`)**：`session.send()` 接纳并 resolve `{ runId }` 后，运行期内出现的行业资料故障、模型鉴权/限流/超时/断流、提交校验失败、协议畸形或子进程崩溃，一律通过 `run.completed`（`result.error`）报告；不可继续的故障同时伴随 `session.state` (`unavailable`)。
+1. **调用拒绝**。入参校验、会话启动、续聊首页读取、托管器切换、历史操作及轮次准入失败通过 Promise 拒绝报告。回收失败时，`dispose()` 也会拒绝，并可重试。
+2. **轮次结果**。接纳后，模型鉴权、限流、断流、提交校验失败和 Runtime 崩溃等通过 `run.completed` 的 `result` 报告。`run()` 返回同一个轮次结果，按 `status` 和 `error` 判断。不可继续的故障还会发出 `session.state(unavailable)`。
 
 ```ts
 import { AgentSdkError, type AgentErrorCode, type RunResult } from '@loom/agent-sdk'
@@ -78,11 +78,11 @@ export function extractRunFailure(result: RunResult): string | null {
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
-| session_busy | Promise reject（send、createAgentSession、deletePersistedSession） | 上一轮尚未结束时并发 send；或同一账户空间下的同一 sessionId 已有同进程/跨进程持有 OS 文件锁（含创建、销毁收尾期间） | 保持既有活跃会话 ready | activeRun !== null 时禁用发送；仅单实例打开同一 (sessionId, userId)，删除前先 await dispose() |
-| session_closed | Promise reject（send、respond）或 run.completed | dispose() 开始或完成后继续调用 send/respond；或 dispose 强行中断在途任务时的终态错误码 | closed（不可复用） | 废弃旧实例引用，按需调用 createAgentSession() 新建 |
-| session_not_found | Promise reject（createAgentSession resume_only、getSessionMessages） | 对应账户空间下 ~/.loom/projects/agent-sdk/ 中找不到指定 sessionId 的合法历史存档（未启动 Runtime） | 未创建或读取失败 | 检查 userId 是否切换错空间、刷新列表改选其他历史、或使用 create_or_resume 新建 |
-| session_recovery_failed | Promise reject（createAgentSession、历史读写删四接口） | ~/.loom 受保护目录链路存在符号链接/非常规文件；多项目存在同 sessionId 重复；残留 artifacts；单会话读写遇到 projectKey 或 accountKey 归属不匹配；JSONL 头、检查点或记录结构损坏（注：listSessions 会静默省略单个受损日志，仅在目录异常时报错） | 保持原受损文件不覆写 | 核实或确认无需保留后，调用对应 userId 下的 deletePersistedSession() 清理重建 |
-| session_persistence_failed | Promise reject（send）或 diagnostic | 运行期间向主日志写入或 fsync 失败（磁盘满、只读挂载、权限变更），触发当前会话持久化写锁 | 当前会话锁定后续 send() | 提醒排查磁盘或权限后调用 dispose()，关闭后再恢复会话 |
+| session_busy | Promise reject（send、run、创建、续聊、托管器切换、删除） | 已有在途轮次或会话切换，或同账户同会话的持久化锁尚未释放 | 既有会话保持原状态 | 等待轮次或切换完成，需主动中断时显式关闭 |
+| session_closed | Promise reject（send、run、respond、托管器）或轮次结果 | 会话或托管器已开始关闭，或回收时中断已接纳的轮次 | closed（不可复用） | 按需创建新会话或托管器 |
+| session_not_found | Promise reject（resume_only、resumeAgentSession、getSessionMessages） | 对应账户下找不到指定会话的历史文件 | 打开或读取失败 | 核对 userId，刷新列表改选历史，或创建新会话 |
+| session_recovery_failed | Promise reject（创建、续聊、历史读写删） | 目录链异常、同会话 ID 重复、日志归属或 logId 失配、残留产物、日志或检查点受损 | 读取失败或会话启动失败 | 核对归属及日志，确认无需保留时再清理坏档 |
+| session_persistence_failed | Promise reject（send、run）或轮次结果、diagnostic | 日志写入或 fsync 失败（磁盘满、只读挂载、权限变更） | 当前会话锁定后续轮次 | 排查磁盘或权限，关闭后再恢复会话 |
 
 ### 2.4 模型网关与流传输
 
@@ -143,7 +143,7 @@ SDK 内置 `scrubApiKey()` 脱敏过滤器，自动覆盖错误字符串与最�
 
 ### Q9：新建/恢复/删除历史会话时触发 `session_busy`
 - **原因**：同一账户下的同一个 `sessionId` 同时只允许一个持久化进程持有 OS 排他锁；正在关闭收尾或删除操作期间再次打开/删除同一会话也会报 `session_busy`。
-- **解决**：切换或删除当前正活跃的会话前，务必先 `await currentSession.dispose()`，确认旧实例释放完毕再重建或调用 `deletePersistedSession()`（不同 `userId` 或 `disabled` 模式不争抢该锁）。
+- **解决**。托管器会关闭空闲旧会话。若有在途轮次，等待其结束，或由用户确认后用 `closeSession()` 关闭再切换或删档。直接管理会话时等待 `dispose()` 确认回收。
 
 ### Q10：磁盘明明聊过天，`listSessions()` 为空或 `resume_only` 报 `session_not_found`
 - **原因**：最常见为创建时与恢复时传入的 `userId` 不一致（包含前后空格、大小写不同，因为 SDK 按精确 UTF-8 字节区分账户；或建档时传了 `userId` 而查询时未传）。也可能是当时开启了 `persistence: 'disabled'` 未落盘。

@@ -161,12 +161,18 @@ export async function submitToolApproval(
 stateDiagram-v2
   [*] --> Pending : interaction.requested 发出
   Pending --> InFlight : 首次调用 respond() (参数校验通过)
-  Pending --> Cancelled : cancel() / dispose() / 崩溃 / Runtime 撤销
-  InFlight --> Applied : Runtime 返回 ok=true 且交互仍有效 -> 返回 applied + interaction.resolved(responded)
-  InFlight --> Pending : Runtime 返回 ok=false 或传输报错 -> reject Promise (保留待处理卡片)
-  InFlight --> Cancelled : RPC 往返期间交互被撤销 -> 返回 expired
-  Applied --> Duplicate : 后续重复调用 respond() -> 返回 duplicate
-  Cancelled --> Expired : 后续调用 respond() -> 返回 expired
+  Pending --> Cancelled : cancel() / 回合结束 / dispose() / 崩溃 / Runtime 撤销
+  InFlight --> InFlight : 并发调用 respond() → 复用在途 Promise (applied 时转为 duplicate)
+  InFlight --> Applied : Runtime 返回 ok=true 且交互仍有效 → 返回 applied + interaction.resolved(responded)
+  InFlight --> Pending : Runtime 返回 ok=false / 超时 / 传输报错 (且未撤销) → reject Promise，保留卡片
+  InFlight --> Cancelled : RPC 往返期间交互被撤销或会话失效 → 返回 expired
+  Applied --> Applied : 后续重复调用 respond() → 返回 duplicate
+  Cancelled --> Cancelled : 后续重复调用 respond() → 返回 expired
+  note right of Pending
+    对未知 interactionId 调用 respond()
+    不进入此状态机，直接返回 not_found；
+    参数非法时直接 reject invalid_config
+  end note
 ```
 
 | 回执 status | 触发条件 | 宿主 UI 推荐处理 |
@@ -188,7 +194,7 @@ stateDiagram-v2
 
 - 在渲染层点击提交按钮后，立即将该卡片按钮设为禁用加载态，直到 `respond()` resolve 或 reject。
 - 当渲染层监听到 `interaction.resolved` 时，务必按 `event.interactionId` 从视图中移除对应卡片，防止用户在后台取消或任务结束后点击历史残留卡片。
-- **并发多审批场景的恢复注意**：`session.getState().activeRun.pendingInteraction` 为单数引用，当同一轮并行工具同时触发多条审批请求时，它只返回列表中的**第一条**；因此宿主主进程自身必须通过 `interaction.requested` / `interaction.resolved` 维护完整的 `pendingInteractions` 映射表，不能仅靠一次 `getState()` 恢复全部挂起卡片。
+- **并发交互恢复**：从 `session.getState().activeRun?.pendingInteractions` 恢复全部挂起的审批与提问，数组按请求到达顺序排列。`pendingInteraction` 保留首项兼容字段。快照之后按 `interactionId` 应用实时的 `interaction.requested` 与 `interaction.resolved`。
 
 ---
 
