@@ -1,6 +1,5 @@
 import chalk from 'chalk'
-import { ctrlOToExpand } from '../components/CtrlOToExpand.js'
-import { stringWidth } from '../ink/stringWidth.js'
+import { stringWidth } from './stringWidth.js'
 import sliceAnsi from './sliceAnsi.js'
 
 // Text rendering utilities for terminal display
@@ -104,7 +103,7 @@ export function renderTruncatedContent(
     aboveTheFold,
     estimatedRemaining > 0
       ? chalk.dim(
-          `… +${estimatedRemaining} lines${suppressExpandHint ? '' : ` ${ctrlOToExpand()}`}`,
+          `… +${estimatedRemaining} lines${suppressExpandHint ? '' : ' (ctrl+o to expand)'}`,
         )
       : '',
   ]

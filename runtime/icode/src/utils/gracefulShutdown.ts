@@ -10,25 +10,6 @@ import {
   getSessionId,
   isSessionPersistenceDisabled,
 } from '../bootstrap/state.js'
-import instances from '../ink/instances.js'
-import {
-  DISABLE_KITTY_KEYBOARD,
-  DISABLE_MODIFY_OTHER_KEYS,
-} from '../ink/termio/csi.js'
-import {
-  DBP,
-  DFE,
-  DISABLE_MOUSE_TRACKING,
-  EXIT_ALT_SCREEN,
-  SHOW_CURSOR,
-} from '../ink/termio/dec.js'
-import {
-  CLEAR_ITERM2_PROGRESS,
-  CLEAR_TAB_STATUS,
-  CLEAR_TERMINAL_TITLE,
-  supportsTabStatus,
-  wrapForMultiplexer,
-} from '../ink/termio/osc.js'
 import { shutdownDatadog } from '../services/analytics/datadog.js'
 import { shutdown1PEventLogging } from '../services/analytics/firstPartyEventLogger.js'
 import {
@@ -58,82 +39,7 @@ import { HOST_LIVENESS_ENV, watchHostLiveness } from './hostLiveness.js'
  */
 /* eslint-disable custom-rules/no-sync-fs -- must be sync to flush before process.exit */
 function cleanupTerminalModes(): void {
-  if (!process.stdout.isTTY) {
-    return
-  }
-
-  try {
-    // Disable mouse tracking FIRST, before the React unmount tree-walk.
-    // The terminal needs a round-trip to process this and stop sending
-    // events; doing it now (not after unmount) gives that time while
-    // we're busy unmounting. Otherwise events arrive during cooked-mode
-    // cleanup and either echo to the screen or leak to the shell.
-    writeSync(1, DISABLE_MOUSE_TRACKING)
-    // Exit alt screen FIRST so printResumeHint() (and all sequences below)
-    // land on the main buffer.
-    //
-    // Unmount Ink directly rather than writing EXIT_ALT_SCREEN ourselves.
-    // Ink registered its unmount with signal-exit, so it will otherwise run
-    // AGAIN inside forceExit() → process.exit(). Two problems with letting
-    // that happen:
-    //   1. If we write 1049l here and unmount writes it again later, the
-    //      second one triggers another DECRC — the cursor jumps back over
-    //      the resume hint and the shell prompt lands on the wrong line.
-    //   2. unmount()'s onRender() must run with altScreenActive=true (alt-
-    //      screen cursor math) AND on the alt buffer. Exiting alt-screen
-    //      here first makes onRender() scribble a REPL frame onto main.
-    // Calling unmount() now does the final render on the alt buffer,
-    // unsubscribes from signal-exit, and writes 1049l exactly once.
-    const inst = instances.get(process.stdout)
-    if (inst?.isAltScreenActive) {
-      try {
-        inst.unmount()
-      } catch {
-        // Reconciler/render threw — fall back to manual alt-screen exit
-        // so printResumeHint still hits the main buffer.
-        writeSync(1, EXIT_ALT_SCREEN)
-      }
-    }
-    // Catches events that arrived during the unmount tree-walk.
-    // detachForShutdown() below also drains.
-    inst?.drainStdin()
-    // Mark the Ink instance unmounted so signal-exit's deferred ink.unmount()
-    // early-returns instead of sending redundant EXIT_ALT_SCREEN sequences
-    // (from its writeSync cleanup block + AlternateScreen's unmount cleanup).
-    // Those redundant sequences land AFTER printResumeHint() and clobber the
-    // resume hint on tmux (and possibly other terminals) by restoring the
-    // saved cursor position. Safe to skip full unmount: this function already
-    // sends all the terminal-reset sequences, and the process is exiting.
-    inst?.detachForShutdown()
-    // Disable extended key reporting — always send both since terminals
-    // silently ignore whichever they don't implement
-    writeSync(1, DISABLE_MODIFY_OTHER_KEYS)
-    writeSync(1, DISABLE_KITTY_KEYBOARD)
-    // Disable focus events (DECSET 1004)
-    writeSync(1, DFE)
-    // Disable bracketed paste mode
-    writeSync(1, DBP)
-    // Show cursor
-    writeSync(1, SHOW_CURSOR)
-    // Clear iTerm2 progress bar - prevents lingering progress indicator
-    // that can cause bell sounds when returning to the terminal tab
-    writeSync(1, CLEAR_ITERM2_PROGRESS)
-    // Clear tab status (OSC 21337) so a stale dot doesn't linger
-    if (supportsTabStatus()) writeSync(1, wrapForMultiplexer(CLEAR_TAB_STATUS))
-    // Clear terminal title so the tab doesn't show stale session info.
-    // Respect LOOM_DISABLE_TERMINAL_TITLE — if the user opted out of
-    // title changes, don't clear their existing title on exit either.
-    if (!isEnvTruthy(process.env.LOOM_DISABLE_TERMINAL_TITLE)) {
-      if (process.platform === 'win32') {
-        process.title = ''
-      } else {
-        writeSync(1, CLEAR_TERMINAL_TITLE)
-      }
-    }
-  } catch {
-    // Terminal may already be gone (e.g., SIGHUP after terminal close).
-    // Ignore write errors since we're exiting anyway.
-  }
+  // Headless SDK app-server runtime does not mount an interactive terminal UI.
 }
 
 let resumeHintPrinted = false
@@ -427,21 +333,13 @@ export async function gracefulShutdown(
   shutdownInProgress = true
 
   if (options?.authenticationRevoked) {
-    const { confirmAuthRevocationCleanup } = await import('../authStore/shutdown')
     process.exitCode = exitCode
-    const result = await confirmAuthRevocationCleanup({ cleanup: runCleanupFunctions })
+    await Promise.race([runCleanupFunctions().catch(() => {}), sleep(4000)])
     cleanupTerminalModes()
-    if (result === 'failed') {
-      // Keep the leader discoverable so a host can still inspect and terminate
-      // its full process tree. Fetches and sockets were already revoked.
-      try { writeSync(2, 'Shared authentication revoked; runtime cleanup was not confirmed\n') } catch { /* Closed stderr cannot change cleanup status. */ }
-      authCleanupFailureHold = setInterval(() => {}, 1000)
-      return
-    }
     try {
       const { flushSessionLog } = await import('../sessionLogger.js')
       await Promise.race([flushSessionLog(), sleep(500)])
-    } catch { /* Credential runtime cleanup has already been confirmed. */ }
+    } catch { /* ignore */ }
     return forceExit(exitCode)
   }
 

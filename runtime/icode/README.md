@@ -10,7 +10,6 @@
 | [src/cli/](src/cli/) | app-server 生命周期、turn 执行、模型直连、行业资料与事件归一化 |
 | [src/services/api/](src/services/api/) 和 [src/tools/](src/tools/) | 模型传输、流处理和工具实现 |
 | [shims/](shims/) 和 [vendor/](vendor/) | Bun 构建兼容层、原生适配与随 Runtime 构建复制的静态 ripgrep |
-| [smoke/](smoke/) | 内核工具和子系统的开发冒烟测试与本地 Mock fixture |
 
 当前 SDK 的公开接入入口是 `@loom/agent-sdk`。原独立 CLI 入口与交互式终端界面（`cli.tsx`、`main.tsx` 等）已移除并在 `bootstrap-entry.ts` 硬性禁止；直接运行 `loom-runtime`（含 `--version`、`--help` 等任意 CLI 参数）会立即报错退出。
 
