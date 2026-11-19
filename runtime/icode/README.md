@@ -21,14 +21,10 @@
 ```bash
 bun install
 mkdir -p node_modules/@loom/icode-sdk/dist ../packages/node_modules
-for package in acp-codec config host-protocol; do
-  link="node_modules/@loom/$package"
-  test -e "$link" || ln -s "../../../packages/loom-$package" "$link"
-done
-for dep in @loom zod; do
-  link="../packages/node_modules/$dep"
-  test -e "$link" || ln -s "../../icode/node_modules/$dep" "$link"
-done
+link="node_modules/@loom/host-protocol"
+test -e "$link" || ln -s "../../../packages/loom-host-protocol" "$link"
+link="../packages/node_modules/zod"
+test -e "$link" || ln -s "../../icode/node_modules/zod" "$link"
 link=node_modules/@loom/icode-sdk/dist/processTree.ts
 test -e "$link" || ln -s ../../../../../../src/processTree.ts "$link"
 ```

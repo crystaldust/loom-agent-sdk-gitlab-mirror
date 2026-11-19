@@ -1,4 +1,4 @@
-import { LlmTunnelRpcError } from './tunnelClient.js'
+import { LlmTunnelRpcError } from './rpcError.js'
 import { matchesTunnelApiError } from './failureClass.js'
 
 export const LLM_TUNNEL_INTERNAL_RPC_CODE = -32603

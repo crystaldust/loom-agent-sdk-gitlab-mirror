@@ -10,8 +10,6 @@ import { GlobTool } from './tools/GlobTool/GlobTool.js'
 import { NotebookEditTool } from './tools/NotebookEditTool/NotebookEditTool.js'
 import { WebFetchTool } from './tools/WebFetchTool/WebFetchTool.js'
 import { ExternalCapabilitySearchTool } from './tools/ExternalCapabilitySearchTool/ExternalCapabilitySearchTool.js'
-import { AdeSubsessionTool } from './tools/AdeSubsessionTool/AdeSubsessionTool.js'
-import { AskKnowledgeBaseTool } from './tools/AskKnowledgeBaseTool/AskKnowledgeBaseTool.js'
 import { TaskStopTool } from './tools/TaskStopTool/TaskStopTool.js'
 import { BriefTool } from './tools/BriefTool/BriefTool.js'
 // Dead code elimination: conditional import for ant-only tools
@@ -207,13 +205,6 @@ export function getAllBaseTools(platform: NodeJS.Platform = process.platform): T
     NotebookEditTool,
     WebFetchTool,
     ExternalCapabilitySearchTool,
-    // env-gate（LOOM_ACP_SUBSESSION_ENDPOINT）自过滤：未开时 getTools 的 isEnabled 会剔除
-    AdeSubsessionTool,
-    // env-gate 合取（LOOM_EXPERT_MODE=1 且 LOOM_ACP_SUBSESSION_ENDPOINT 非空）自过滤：
-    // 默认模式永不调用知识库；专家模式下链路未接线也不暴露死工具（spec 2026-07-09 kb-exclusive-gating）。
-    // 专家模式内部的使用强度 = 默认优先查库（spec 2026-08-04 kb-default-first）：可见性判据未变，
-    // 只改工具文案 + Session-specific guidance 的条件化 bullet（constants/prompts.ts）
-    AskKnowledgeBaseTool,
     TodoWriteTool,
     WebSearchTool,
     TaskStopTool,

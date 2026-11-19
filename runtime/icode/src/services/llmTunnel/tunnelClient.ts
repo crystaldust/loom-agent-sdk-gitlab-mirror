@@ -15,21 +15,8 @@ import type { LlmTunnelEnv } from './tunnelEnv.js'
 export const TUNNEL_SESSION_TITLE = 'llm-tunnel'
 
 /** 上游模型 API 错误（-32050，spec §6）：status 驱动客户端重试决策 */
-export class LlmTunnelUpstreamError extends Error {
-  constructor(
-    readonly status: number,
-    readonly errorBody: unknown,
-    readonly retryAfterMs?: number,
-  ) {
-    super(`llm tunnel upstream error: status=${status}`)
-  }
-}
-/** 隧道不可用（能力显式关闭 / 服务端不支持 LLM 模式或该方法）：sticky，调用方整体回退 SSE（spec §2） */
-export class LlmTunnelUnavailable extends Error {
-  constructor(reason: string) {
-    super(`llm tunnel unavailable: ${reason}`)
-  }
-}
+import { LlmTunnelRpcError, LlmTunnelUnavailable, LlmTunnelUpstreamError } from './rpcError.js'
+export { LlmTunnelRpcError, LlmTunnelUnavailable, LlmTunnelUpstreamError } from './rpcError.js'
 /** sticky 不可用态的存储面（tunnelPool 注入池级共享，单 client 缺省自持）——只换存储不换判定逻辑 */
 export interface LlmTunnelUnavailableSink {
   get(): LlmTunnelUnavailable | null
@@ -58,15 +45,6 @@ export interface LlmTunnelProvider {
   platformSessionIdForTrace?(): string | null
 }
 /** JSON-RPC error 的类型化载体：code 驱动 fail-back 判定（-32601 方法缺失 / -32602 参数拒绝） */
-export class LlmTunnelRpcError extends Error {
-  constructor(
-    readonly rpcCode: number | undefined,
-    readonly rpcData: unknown,
-    message: string,
-  ) {
-    super(message)
-  }
-}
 
 export interface LlmCompleteOpts {
   clientRequestId: string

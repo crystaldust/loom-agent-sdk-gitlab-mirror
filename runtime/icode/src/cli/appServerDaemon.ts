@@ -19,7 +19,6 @@ import {
 } from '../services/sessionChanges/service.js'
 import { deleteSessionChangesDomain } from '../services/sessionChanges/store.js'
 import type { SessionChangesService } from '../services/sessionChanges/types.js'
-import { reconfigureSharedLlmTunnelPool } from '../services/llmTunnel/tunnelPool.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
 import { resolveIntegrationDelegationPolicy } from '../services/integrations/delegationPolicy.js'
 import { flushSessionStorage } from '../utils/sessionStorage.js'
@@ -358,7 +357,6 @@ export async function runAppServerDispatch(
               }
             }
           }
-          if (parsed.data.clear || envChanged) reconfigureSharedLlmTunnelPool()
           const result: AppServerV1.AuthUpdateResult = {
             ok: true,
             updatedKeys,

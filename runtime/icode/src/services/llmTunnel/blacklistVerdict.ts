@@ -2,7 +2,6 @@ import { LRUCache } from 'lru-cache'
 import { z } from 'zod'
 import { resolveHostSessionId } from '../../bootstrap/threadContext.js'
 import { tunnelLog } from './tunnelLog.js'
-import { isLlmTunnelConfigured } from './tunnelPool.js'
 
 /**
  * LOOM PATCH（2026-08-04）黑名单流尾裁决（spec docs/specs/2026-08-04-blacklist-verdict-passthrough-design.md §5.1/§5.3）。
@@ -229,7 +228,7 @@ export function clearBlacklistVerdictsForRequest(requestId: string): void {
  * 真实结果与拦截结果，下一轮请求直接 400。同源之后两侧恒等，与 env 何时变无关。
  */
 export function isBlacklistVerdictCapabilityEnabled(): boolean {
-  return isLlmTunnelConfigured()
+  return false
 }
 
 /**

@@ -1,7 +1,6 @@
 export * from "./data/conversationFork.js"
 // app-server 协议：消费方走 `import { AppServerV1 } from "@loom/host-protocol"`。
 export * as AppServerV1 from "./app-server/v1/index.js"
-export * as AuthStoreV1 from "./auth-store/v1/index.js"
 export {
   redactUrlPath,
   redactToolName,

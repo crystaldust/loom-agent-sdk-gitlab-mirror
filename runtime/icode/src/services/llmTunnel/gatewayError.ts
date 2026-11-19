@@ -18,7 +18,7 @@
  */
 
 import { matchesTunnelApiError } from './failureClass.js'
-import { LlmTunnelRpcError } from './tunnelClient.js'
+import { LlmTunnelRpcError } from './rpcError.js'
 
 /** 服务端网关故障的 JSON-RPC code（spec §6；auth_expired 由 mapRpcError 先行转 401 上游错误） */
 export const TUNNEL_GATEWAY_RPC_CODE = -32051

@@ -3,7 +3,6 @@
 // bughunter、feedback、mobile、teleport、good-claude、btw、ctx_viz、backfill-sessions、
 // desktop、install-github-app、install-slack-app、share
 import addDir from './commands/add-dir/index.js'
-import ade from './commands/ade/index.js'
 import issue from './commands/issue/index.js'
 import clear from './commands/clear/index.js'
 import color from './commands/color/index.js'
@@ -209,7 +208,6 @@ export const INTERNAL_ONLY_COMMANDS = [
 // since underlying functions read from config, which can't be read at module initialization time
 const COMMANDS = memoize((): Command[] => [
   addDir,
-  ade,
   advisor,
   agents,
   branch,

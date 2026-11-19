@@ -243,7 +243,6 @@ import {
 import { getInitializationStatus } from '../lsp/manager.js'
 import { isToolFromMcpServer } from '../mcp/utils.js'
 import { withStreamingVCR, withVCR } from '../vcr.js'
-import { isLlmTunnelConfigured } from '../llmTunnel/tunnelPool.js'
 import { isEmptyStreamApiError } from '../llmTunnel/emptyStream.js'
 import { isGatewayApiError } from '../llmTunnel/gatewayError.js'
 import { isLlmTunnelInternalApiError } from '../llmTunnel/internalError.js'
@@ -2016,9 +2015,8 @@ async function* queryModel(
         // clientRequestId 供服务端归组；SDK options.headers 每次尝试重建同值，
         // tunnelFetch 读该头，不再每次 fetch 生成新 id。
         clientRequestId ??=
-          (getAPIProvider() === 'firstParty' &&
-            isFirstPartyAnthropicBaseUrl()) ||
-          isLlmTunnelConfigured()
+          getAPIProvider() === 'firstParty' &&
+          isFirstPartyAnthropicBaseUrl()
             ? randomUUID()
             : undefined
 

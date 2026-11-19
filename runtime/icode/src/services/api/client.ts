@@ -33,7 +33,6 @@ import {
   getVertexRegionForModel,
   isEnvTruthy,
 } from '../../utils/envUtils.js'
-import { wrapFetchWithLlmTunnel } from '../llmTunnel/tunnelFetch.js'
 import {
   recoverIfNonStreamingEventStream,
   SSE_MEDIA_TYPE,
@@ -414,20 +413,13 @@ function buildFetch(
   // 按能力与配置分流到 wss 隧道（OpenAI 方言 + 双向转换器）；env 未启用 / 能力未声明 / 瞬态失败
   // 一律回退 inner（现状 SSE），agent 语义层零感知。
   const directMode = isDirectProviderMode()
-  const routed = directMode ? inner : wrapFetchWithLlmTunnel(inner)
+  const routed = inner
   // Only send to the first-party API — Bedrock/Vertex/Foundry don't log it
   // and unknown headers risk rejection by strict proxies (inc-4029 class).
   const injectClientRequestId =
     !directMode && getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl()
   return async (input, init) => {
-    const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
-    let signal = requestSignal
-    if (!directMode) {
-      const { assertCurrentSharedAuth, sharedAuthAbortSignal } = await import('../../authStore/runtimeGuard')
-      await assertCurrentSharedAuth()
-      const authSignal = sharedAuthAbortSignal()
-      signal = authSignal ? (requestSignal ? AbortSignal.any([requestSignal, authSignal]) : authSignal) : requestSignal
-    }
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
     const headers = new Headers(init?.headers)
     // Generate a client-side request ID so timeouts (which return no server

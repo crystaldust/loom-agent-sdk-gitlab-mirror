@@ -86,10 +86,6 @@ import { validateServerEvent, validateModeFromEnv, type ValidateMode } from './a
 import { mapCommandSource, getSlashCommandScopeExtras } from '../utils/messages/systemInit.js'
 import { isDaemonDisabledCommand, isDaemonHiddenSlashCommand } from './daemonCommandPolicy.js'
 import {
-  IntegrationGatewayRuntime,
-  type IntegrationGatewayRuntimeOptions,
-} from '../services/integrations/IntegrationGatewayRuntime.js'
-import {
   getDirectProviderThreadState,
   isDirectProviderMode,
   isPathInsideRealRoot,
@@ -367,6 +363,11 @@ async function loadDaemonMcpResources(): Promise<Awaited<ReturnType<typeof prefe
   }
 }
 
+type DisabledIntegrationRuntime = {
+  getIntegrationTools: (_baseTools?: unknown) => never[]
+  dispose: () => Promise<void>
+}
+
 /** 一个 thread 跨 turn 持有的 per-thread 会话态（store + 累积消息 + 文件缓存）。 */
 interface ThreadSession {
   store: Store<AppState>
@@ -374,9 +375,8 @@ interface ThreadSession {
   mutableMessages: Message[]
   recoveryFile?: string
   readFileState: FileStateCache
-  /** 本 thread 独占的集成能力长连接；MCP 仍由 daemon runtime 共享。 */
-  integrationRuntime: IntegrationGatewayRuntime
-  /** thread/start 最多等待 10s 的集成能力 bootstrap。 */
+  /** SDK 直连模式不启用远端集成能力网关；保持无操作接口。 */
+  integrationRuntime: DisabledIntegrationRuntime
   integrationReady: Promise<void>
   /** thread.start.appendSystemPromptFile 读盘后的普通附加 prompt，每轮 turn 注入 ask()。 */
   appendSystemPrompt?: string
@@ -556,7 +556,10 @@ export function createProductionTurnRunner(
   runtime: DaemonRuntime,
   rawEmit: DaemonEmit,
   options: {
-    integrationRuntimeOptions?: IntegrationGatewayRuntimeOptions
+    integrationRuntimeOptions?: {
+      bootstrapTimeoutMs?: number
+      integrationSubsessionDelegation?: boolean
+    }
   } = {},
 ): ProductionTurnRunner {
   // permission_request 等「直发」事件不经 normalizer.process()，在此接入与 normalizer 出口同一道 fail-closed
@@ -615,21 +618,13 @@ export function createProductionTurnRunner(
       INTEGRATION_READY_MAX_WAIT_MS,
       Math.max(0, requestedBootstrapTimeoutMs),
     )
-    const integration = isDirectProviderMode()
-      ? {
-          runtime: {
-            getIntegrationTools: () => [],
-            dispose: async () => {},
-          } as unknown as IntegrationGatewayRuntime,
-          ready: Promise.resolve(),
-        }
-      : IntegrationGatewayRuntime.start({
-          ...options.integrationRuntimeOptions,
-          integrationSubsessionDelegation:
-            options.integrationRuntimeOptions?.integrationSubsessionDelegation !== false &&
-            integrationDelegationPolicies.get(threadId)?.effective !== false,
-          bootstrapTimeoutMs,
-        })
+    const integration: { runtime: DisabledIntegrationRuntime; ready: Promise<void> } = {
+      runtime: {
+        getIntegrationTools: () => [],
+        dispose: async () => {},
+      },
+      ready: Promise.resolve(),
+    }
     const session: ThreadSession = {
       store: createStore(initialState, onChangeAppState),
       mutableMessages: [],
