@@ -4,6 +4,7 @@ import { errorMessage } from '../utils/errors.js'
 import { createThreadState, disposeThreadState } from '../bootstrap/state.js'
 import { runInThread, setThreadSessionId, clearThreadSessionId } from '../bootstrap/threadContext.js'
 import { AppServerNormalizer } from './appServerNormalizer.js'
+import { validateModeFromEnv, validateServerEvent } from './appServerEventValidation.js'
 import { logResultErrorDiagnostic, logTurnFailureDiagnostic } from './appServerResultDiagnostic.js'
 import { drainSdkEventsForThread } from '../utils/sdkEventQueue.js'
 import { clearSessionDate } from '../sessionLogger.js'
@@ -45,7 +46,11 @@ import {
   type OpenJournalOptions,
 } from './sessionJournal.js'
 import { SessionRecoveryError } from './threadRecovery.js'
-import { SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS } from '../../../../src/protocol/v1.js'
+import {
+  SDK_SERVER_CAPABILITY_JOURNAL,
+  SDK_SERVER_CAPABILITY_OBSERVABILITY,
+  SDK_SERVER_CAPABILITY_SKILLS,
+} from '../../../../src/protocol/v1.js'
 
 /**
  * Phase 6 / Phase 2c：app-server daemon 控制面（北极星多会话）。
@@ -313,7 +318,12 @@ export async function runAppServerDispatch(
               version: options.serverVersion ?? '0.0.0',
             },
             capabilities: isDirectProviderMode()
-              ? ['thread-api', SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS]
+              ? [
+                  'thread-api',
+                  SDK_SERVER_CAPABILITY_JOURNAL,
+                  SDK_SERVER_CAPABILITY_SKILLS,
+                  SDK_SERVER_CAPABILITY_OBSERVABILITY,
+                ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
           if (isDirectProviderMode()) directInitialized = true
@@ -571,6 +581,14 @@ export async function runAppServerDispatch(
                   allowedTools,
                   modelConfig: rawModelConfig,
                   emit: (ev) => {
+                    const validateMode = validateModeFromEnv()
+                    if (validateMode !== 'off') {
+                      const err = validateServerEvent(ev)
+                      if (err !== null) {
+                        if (validateMode === 'throw') throw new Error(`appServerDaemon direct-emit invalid event: ${err}`)
+                        process.stderr.write(`[appServerDaemon] invalid direct-emit event: ${err}\n`)
+                      }
+                    }
                     if (ev.type === 'error' && ev.fatal === true) {
                       const dp = getDirectProviderThreadState(threadId)
                       if (dp) {

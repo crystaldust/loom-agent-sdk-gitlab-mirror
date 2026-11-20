@@ -59,6 +59,11 @@ export const KNOWN_SERVER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'submit_result_failed',
   'turn_accepted',
   'turn_finished',
+  'compaction_status',
+  'message_discarded',
+  'tool_input_started',
+  'tool_input_progress',
+  'run_recovery',
 ])
 
 type FieldType = 'string' | 'number' | 'boolean' | 'array' | 'object' | 'string|null'
@@ -122,6 +127,11 @@ export const REQUIRED_FIELDS: Record<string, ReadonlyArray<readonly [string, Fie
   submit_result_failed: [['reason', 'string']],
   turn_accepted: [['logId', 'string'], ['runId', 'string']],
   turn_finished: [['runId', 'string'], ['status', 'string']],
+  compaction_status: [['phase', 'string'], ['trigger', 'string']],
+  message_discarded: [['messageIds', 'array'], ['reason', 'string']],
+  tool_input_started: [['toolUseId', 'string'], ['toolName', 'string']],
+  tool_input_progress: [['toolUseId', 'string'], ['toolName', 'string'], ['inputBytes', 'number']],
+  run_recovery: [['kind', 'string'], ['attempt', 'number'], ['maxAttempts', 'number']],
 }
 
 function typeOk(v: unknown, t: FieldType): boolean {

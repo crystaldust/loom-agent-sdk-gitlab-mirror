@@ -5,6 +5,8 @@ import uniqBy from 'lodash-es/uniqBy.js'
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getInvokedSkillsForAgent } from '../../bootstrap/state.js'
+import { currentThreadId } from '../../bootstrap/threadContext.js'
+import { getDirectProviderThreadState, isDirectProviderMode } from '../../cli/directProviderState.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { CanUseToolFn } from '../../types/canUseTool.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
@@ -418,6 +420,14 @@ export async function compactConversation(
 
     // Execute PreCompact hooks
     context.setSDKStatus?.('compacting')
+    if (isDirectProviderMode()) {
+      getDirectProviderThreadState(currentThreadId())?.emit?.({
+        type: 'compaction_status',
+        phase: 'started',
+        trigger: isAutoCompact ? 'auto' : 'manual',
+        preTokens: preCompactTokenCount,
+      })
+    }
     const hookResult = await executePreCompactHooks(
       {
         trigger: isAutoCompact ? 'auto' : 'manual',
@@ -654,6 +664,22 @@ export async function compactConversation(
 
     // Extract compaction API usage metrics
     const compactionUsage = getTokenUsage(summaryResponse)
+    if (isDirectProviderMode()) {
+      boundaryMarker.compactMetadata.postTokens = truePostCompactTokenCount
+      boundaryMarker.compactMetadata.ptlTruncatedAttempts = ptlAttempts
+      if (compactionUsage) {
+        boundaryMarker.compactMetadata.compactionUsage = {
+          inputTokens: compactionUsage.input_tokens,
+          outputTokens: compactionUsage.output_tokens,
+          ...(compactionUsage.cache_read_input_tokens !== undefined
+            ? { cacheReadInputTokens: compactionUsage.cache_read_input_tokens }
+            : {}),
+          ...(compactionUsage.cache_creation_input_tokens !== undefined
+            ? { cacheCreationInputTokens: compactionUsage.cache_creation_input_tokens }
+            : {}),
+        }
+      }
+    }
 
     const querySourceForEvent =
       recompactionInfo?.querySource ?? context.options.querySource ?? 'unknown'

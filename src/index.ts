@@ -1,11 +1,18 @@
-export { AgentSdkError } from './errors.js'
+export { AgentSdkError, isRetryableErrorCode } from './errors.js'
 export { APP_SERVER_PROTOCOL_VERSION } from './protocol/v1.js'
 export type {
   AgentErrorCode,
   AgentEvent,
+  AgentEventType,
   AgentSession,
   AgentSessionManager,
   ArtifactFileRef,
+  CompactionPhase,
+  CompactionReason,
+  CompactionSummary,
+  CompactionTrigger,
+  CompactionUsage,
+  ContextWarningLevel,
   DomainKnowledgeStatus,
   EventBase,
   HistoryRunStatus,
@@ -22,18 +29,26 @@ export type {
   ResumeAgentSessionOptions,
   ResumedAgentSession,
   RunInput,
+  RunOptions,
+  RunPhase,
+  RunPhaseDetail,
   RunResult,
+  RunRetryState,
   RunStatus,
+  SessionLifecycle,
   SessionOptions,
   SessionPermissionMode,
   SessionPersistenceMode,
   SessionPersistenceState,
   SessionState,
+  SessionUsageSnapshot,
   SkillInvocationInput,
   SkillsStatus,
   SkillSummary,
   SkillWarning,
   SkillWarningCode,
+  TokenUsageCounters,
+  UsageUpdatePhase,
 } from './types.js'
 
 import {

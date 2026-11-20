@@ -33,8 +33,9 @@ import type { CanUseToolFn } from './types/canUseTool.js'
 import { loadMemoryPrompt } from './memdir/memdir.js'
 import { hasAutoMemPathOverride } from './memdir/paths.js'
 import { query } from './query.js'
-import { buildTokenUsageFrame } from './services/compact/autoCompact.js'
+import { buildPostCompactTokenUsageFrame, buildTokenUsageFrame } from './services/compact/autoCompact.js'
 import { stripImagesFromMessages } from './services/compact/compact.js'
+import { isDirectProviderMode } from './cli/directProviderState.js'
 import {
   categorizeRetryableAPIError,
   toSdkApiRetryFrame,
@@ -814,6 +815,17 @@ export class QueryEngine {
             const msgIdx = messages.findIndex(m => m.uuid === targetUuid)
             if (msgIdx !== -1) messages.splice(msgIdx, 1)
           }
+          if (isDirectProviderMode() && message.message?.type === 'assistant') {
+            const upstreamId = message.message.message?.id
+            if (typeof upstreamId === 'string' && upstreamId) {
+              const discardReason = (message as { discardReason?: string }).discardReason
+              yield {
+                type: 'message_discarded',
+                upstream_message_id: upstreamId,
+                reason: discardReason === 'content_refusal' ? 'content_refusal' : 'stream_retry',
+              } as unknown as SDKMessage
+            }
+          }
           break
         }
         case 'assistant':
@@ -847,7 +859,36 @@ export class QueryEngine {
             this.mutableMessages.length = 0
             this.mutableMessages.push(...stripped)
           }
-          yield* normalizeMessage(message)
+          if (isDirectProviderMode() && message.isApiErrorMessage) {
+            const normalized = Array.from(normalizeMessage(message))
+            const fallbackText =
+              message.errorDetails ??
+              (Array.isArray(message.message.content)
+                ? message.message.content
+                    .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
+                    .map(b => b.text)
+                    .join('\n')
+                : '')
+            const payload = normalized[0] ?? {
+              type: 'assistant' as const,
+              message: message.message,
+              parent_tool_use_id: null,
+              session_id: getSessionId(),
+              uuid: message.uuid,
+              error: message.error,
+            }
+            yield {
+              ...payload,
+              is_api_error_message: true,
+              api_error:
+                message.message.stop_reason === 'refusal'
+                  ? 'refusal'
+                  : (message.apiError ?? message.error),
+              error_details: message.errorDetails ?? fallbackText,
+            } as unknown as SDKMessage
+          } else {
+            yield* normalizeMessage(message)
+          }
           break
         case 'progress':
           this.mutableMessages.push(message)
@@ -1024,12 +1065,33 @@ export class QueryEngine {
               messages.splice(0, localBoundaryIdx)
             }
 
+            const compactMeta = {
+              ...toSDKCompactMetadata(message.compactMetadata),
+              ...(typeof message.compactMetadata.postTokens === 'number'
+                ? { post_tokens: message.compactMetadata.postTokens }
+                : {}),
+              ...(typeof message.compactMetadata.ptlTruncatedAttempts === 'number'
+                ? { ptl_truncated_attempts: message.compactMetadata.ptlTruncatedAttempts }
+                : {}),
+              ...(message.compactMetadata.compactionUsage && typeof message.compactMetadata.compactionUsage === 'object'
+                ? { compaction_usage: message.compactMetadata.compactionUsage }
+                : {}),
+            }
+
             yield {
               type: 'system',
               subtype: 'compact_boundary' as const,
               session_id: getSessionId(),
               uuid: message.uuid,
-              compact_metadata: toSDKCompactMetadata(message.compactMetadata),
+              compact_metadata: compactMeta,
+            }
+            if (isDirectProviderMode()) {
+              const postTokens = message.compactMetadata.postTokens
+              yield (
+                typeof postTokens === 'number' && postTokens > 0
+                  ? buildPostCompactTokenUsageFrame(postTokens, mainLoopModel, getSessionId())
+                  : buildTokenUsageFrame(this.mutableMessages, mainLoopModel, getSessionId(), 'post_compact')
+              ) as unknown as SDKMessage
             }
           }
           if (message.subtype === 'api_error') {

@@ -109,7 +109,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider private RPC bridge',
     try {
       expect((await f.start()).error?.code).toBe('not_initialized')
       expect((await f.rpc('initialize', { ...initialize, protocolVersion: 'v999' })).error?.code).toBe('protocol_mismatch')
-      expect((await f.rpc('initialize', initialize)).result).toMatchObject({ protocolVersion: 'v1', capabilities: ['thread-api', 'session-journal-v1', 'sdk-skills-v1'] })
+      expect((await f.rpc('initialize', initialize)).result).toMatchObject({ protocolVersion: 'v1', capabilities: ['thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1'] })
       expect((await f.start()).result?.threadId).toBe('fixture-thread')
       expect((await f.start({ threadId: 'second-thread' })).error?.code).toBe('thread_exists')
       expect((await f.rpc('thread/stop', { threadId: 'fixture-thread' })).result?.ok).toBe(true)

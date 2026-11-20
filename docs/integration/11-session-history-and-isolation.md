@@ -25,6 +25,10 @@ export interface PersistedTurn {
   runId: string
   status: HistoryRunStatus
   messages: PersistedMessage[]
+  error?: {
+    code: AgentErrorCode
+    message: string
+  }
 }
 
 export declare function listSessions(options?: {
@@ -111,7 +115,7 @@ export async function prependOlderTurns(
 }
 ```
 
-> 非完成轮次与 `'pending'` 处理：每个 `PersistedTurn` 带有 `status`（`pending` / `completed` / `failed` / `cancelled` / `interrupted`）。对于非 `completed` 的轮次，历史接口仍保留用户已发消息及中断前已完结的助手文本块。其中 `status === 'pending'` 可能是当前活跃进程正在执行该轮，也可能是之前因崩溃（如 `SIGKILL`）尚未重新 `createAgentSession()` 补齐 `interrupted` 终态；UI 可结合 `session.getState().activeRun` 区分并附带轻量提示。
+> 非完成轮次与 `'pending'` 处理：每个 `PersistedTurn` 带有 `status`（`pending` / `completed` / `failed` / `cancelled` / `interrupted`），在 `failed` 或 `interrupted` 轮次且日志记录了失败信息时同步暴露归一化并已脱敏的 `error?: { code: AgentErrorCode; message: string }`。对于非 `completed` 的轮次，历史接口仍保留用户已发消息及中断前已完结的助手文本块（系统 API 报错不再作为假助手消息写入历史）。其中 `status === 'pending'` 可能是当前活跃进程正在执行该轮，也可能是之前因崩溃（如 `SIGKILL`）尚未重新 `createAgentSession()` 补齐 `interrupted` 终态；UI 可结合 `session.getState().activeRun` 区分并附带轻量提示。
 
 ### 1.3 新建、强制续跑（`resume_only`）与安全删除
 

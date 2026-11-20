@@ -144,6 +144,47 @@ export type ServerEvent =
       errorKind?: string
       errorDetail?: string
     }
+  | {
+      type: 'compaction_status'
+      phase: 'started' | 'completed' | 'failed' | 'skipped'
+      trigger: 'auto' | 'manual'
+      preTokens?: number
+      postTokens?: number
+      ptlTruncatedAttempts?: number
+      usage?: {
+        inputTokens: number
+        outputTokens: number
+        cacheReadInputTokens?: number
+        cacheCreationInputTokens?: number
+      }
+      reason?: 'circuit_breaker_open' | 'not_enough_messages' | 'cancelled'
+      errorCode?: string
+      errorMessage?: string
+      consecutiveFailures?: number
+      circuitBroken?: boolean
+    }
+  | {
+      type: 'message_discarded'
+      messageIds: string[]
+      reason: 'stream_retry' | 'content_refusal'
+    }
+  | {
+      type: 'tool_input_started'
+      toolUseId: string
+      toolName: string
+    }
+  | {
+      type: 'tool_input_progress'
+      toolUseId: string
+      toolName: string
+      inputBytes: number
+    }
+  | {
+      type: 'run_recovery'
+      kind: 'max_output_tokens'
+      attempt: number
+      maxAttempts: number
+    }
 
 export interface SlashCommand {
   name: string
@@ -361,6 +402,8 @@ interface BlockState {
   lastEmittedTextLen?: number
   assistantMatched?: boolean
   assistantFallbackText?: string
+  toolInputLastEmittedAt?: number
+  toolInputLastEmittedBytes?: number
 }
 
 interface StreamPartial {
@@ -383,7 +426,12 @@ interface StreamCompleted {
 interface StreamResult {
   partials: StreamPartial[]
   completed: StreamCompleted[]
+  toolInputStarted: Array<{ toolUseId: string; toolName: string }>
+  toolInputProgress: Array<{ toolUseId: string; toolName: string; inputBytes: number }>
 }
+
+const TOOL_INPUT_PROGRESS_INTERVAL_MS = 1000
+const TOOL_INPUT_PROGRESS_MIN_BYTES = 4096
 
 /** 合帧阈值（review F9）：首帧后，pending 不足 max(下限, 总长/除数) 的 delta 只缓冲不 emit。
  *  16 字符 ≈ 4 token（打字机观感仍流畅）；总长/64 让长回复自适应放粗，emission 数收敛到
@@ -419,6 +467,7 @@ class StreamAccumulator {
   private turnId = 'turn'
   private textBlockSeq = 0
   private completedStreamTextConfirmations: Array<{ upstreamMessageId: string; text: string }> = []
+  private publicIdsByUpstreamMessageId = new Map<string, string[]>()
 
   constructor(perBlockTextIds = false) {
     this.perBlockTextIds = perBlockTextIds
@@ -426,6 +475,24 @@ class StreamAccumulator {
 
   allocatePublicTextMessageId(): string {
     return `${this.turnId}:a:${++this.textBlockSeq}`
+  }
+
+  recordPublicTextId(upstreamMessageId: string, publicMessageId: string): void {
+    if (!upstreamMessageId || !publicMessageId) return
+    const existing = this.publicIdsByUpstreamMessageId.get(upstreamMessageId)
+    if (existing) {
+      if (!existing.includes(publicMessageId)) existing.push(publicMessageId)
+    } else {
+      this.publicIdsByUpstreamMessageId.set(upstreamMessageId, [publicMessageId])
+    }
+  }
+
+  consumePublicIdsForUpstream(upstreamMessageId: string): string[] {
+    if (!upstreamMessageId) return []
+    const ids = this.publicIdsByUpstreamMessageId.get(upstreamMessageId)
+    if (!ids || ids.length === 0) return []
+    this.publicIdsByUpstreamMessageId.delete(upstreamMessageId)
+    return ids
   }
 
   matchOrConsumeAssistantText(upstreamMessageId: string, text: string): { duplicate: boolean } {
@@ -459,7 +526,7 @@ class StreamAccumulator {
   }
 
   onStreamEvent(raw: Record<string, unknown>): StreamResult {
-    const out: StreamResult = { partials: [], completed: [] }
+    const out: StreamResult = { partials: [], completed: [], toolInputStarted: [], toolInputProgress: [] }
     const event = raw.event as Record<string, unknown> | undefined
     if (!event) return out
     const eventType = event.type as string | undefined
@@ -492,24 +559,33 @@ class StreamAccumulator {
       const type = block?.type as string | undefined
       if (idx < 0 || !type) return out
       if (type === 'text') {
+        const publicMessageId = this.perBlockTextIds ? this.allocatePublicTextMessageId() : undefined
         this.blocks.set(idx, {
           type: 'text',
           textBuffer: '',
           inputJsonBuffer: '',
-          ...(this.perBlockTextIds
-            ? { publicMessageId: this.allocatePublicTextMessageId(), lastEmittedTextLen: 0 }
+          ...(publicMessageId
+            ? { publicMessageId, lastEmittedTextLen: 0 }
             : {}),
         })
       } else if (type === 'thinking') {
         this.blocks.set(idx, { type: 'thinking', textBuffer: '', inputJsonBuffer: '' })
       } else if (type === 'tool_use') {
+        const toolId = String(block!.id ?? '')
+        const toolName = String(block!.name ?? '')
         this.blocks.set(idx, {
           type: 'tool_use',
-          toolId: String(block!.id ?? ''),
-          toolName: String(block!.name ?? ''),
+          toolId,
+          toolName,
           textBuffer: '',
           inputJsonBuffer: '',
+          ...(this.perBlockTextIds
+            ? { toolInputLastEmittedAt: Date.now(), toolInputLastEmittedBytes: 0 }
+            : {}),
         })
+        if (this.perBlockTextIds && toolId && toolName) {
+          out.toolInputStarted.push({ toolUseId: toolId, toolName })
+        }
       }
       return out
     }
@@ -528,6 +604,7 @@ class StreamAccumulator {
           const pubId = block.publicMessageId ?? this.allocatePublicTextMessageId()
           block.publicMessageId = pubId
           if (shouldFlushPartial(block.textBuffer.length, prevLen)) {
+            this.recordPublicTextId(this.currentMessageId, pubId)
             out.partials.push({
               id: this.partialId(idx, 'text'),
               type: 'text',
@@ -578,6 +655,24 @@ class StreamAccumulator {
         }
       } else if (dtype === 'input_json_delta' && block.type === 'tool_use' && typeof delta?.partial_json === 'string') {
         block.inputJsonBuffer += delta.partial_json
+        if (this.perBlockTextIds && block.toolId && block.toolName) {
+          const now = Date.now()
+          const currentBytes = Buffer.byteLength(block.inputJsonBuffer, 'utf8')
+          const lastAt = block.toolInputLastEmittedAt ?? 0
+          const lastBytes = block.toolInputLastEmittedBytes ?? 0
+          if (
+            now - lastAt >= TOOL_INPUT_PROGRESS_INTERVAL_MS ||
+            currentBytes - lastBytes >= TOOL_INPUT_PROGRESS_MIN_BYTES
+          ) {
+            block.toolInputLastEmittedAt = now
+            block.toolInputLastEmittedBytes = currentBytes
+            out.toolInputProgress.push({
+              toolUseId: block.toolId,
+              toolName: block.toolName,
+              inputBytes: currentBytes,
+            })
+          }
+        }
         out.partials.push({
           id: block.toolId || this.partialId(idx, 'tool_input'),
           type: 'tool_input',
@@ -599,6 +694,7 @@ class StreamAccumulator {
           const finalText = block.textBuffer.length > 0 ? block.textBuffer : (block.assistantFallbackText ?? '')
           const pubId = block.publicMessageId ?? this.allocatePublicTextMessageId()
           if (finalText.length > 0) {
+            this.recordPublicTextId(this.currentMessageId, pubId)
             out.completed.push({
               id: this.partialId(idx, 'text'),
               type: 'text',
@@ -682,6 +778,7 @@ class StreamAccumulator {
     this.lastEmittedTextLen = 0
     this.lastEmittedThinkingLen = 0
     this.completedStreamTextConfirmations = []
+    this.publicIdsByUpstreamMessageId.clear()
     this.textBlockSeq = 0
     if (turnId) {
       this.turnId = turnId
@@ -871,6 +968,18 @@ export class AppServerNormalizer {
       return [normalizeSessionStatus(raw), ...this.flushPending()]
     }
 
+    if (t === 'system' && raw.subtype === 'compact_boundary' && this.perBlockTextIds) {
+      return [normalizeCompactBoundary(raw), ...this.flushPending()]
+    }
+
+    if (t === 'message_discarded' && this.perBlockTextIds) {
+      const upstreamId = typeof raw.upstream_message_id === 'string' ? raw.upstream_message_id : ''
+      const messageIds = this.streamAccumulator.consumePublicIdsForUpstream(upstreamId)
+      if (messageIds.length === 0) return this.flushPending()
+      const reason = raw.reason === 'content_refusal' ? 'content_refusal' : 'stream_retry'
+      return [{ type: 'message_discarded', messageIds, reason }, ...this.flushPending()]
+    }
+
     // system/task_progress: subagent 心跳。喂 tracker（不产 ServerEvent，仅刷新 pending）。
     if (t === 'system' && raw.subtype === 'task_progress') {
       const toolUseId = typeof raw.tool_use_id === 'string' ? raw.tool_use_id : ''
@@ -989,6 +1098,10 @@ export class AppServerNormalizer {
       const message = raw.message as Record<string, unknown>
       const messageId = String(message.id ?? '')
 
+      if (this.perBlockTextIds && raw.is_api_error_message === true) {
+        return [normalizeApiErrorAssistant(raw, message), ...this.flushPendingTerminal()]
+      }
+
       // tool_use_block → tracker.enterSource
       if (Array.isArray(message.content)) {
         for (const block of message.content as Array<Record<string, unknown>>) {
@@ -1019,7 +1132,10 @@ export class AppServerNormalizer {
           resolveTextMessageId: this.perBlockTextIds
             ? (text) => {
                 const { duplicate } = this.streamAccumulator.matchOrConsumeAssistantText(messageId, text)
-                return duplicate ? null : this.streamAccumulator.allocatePublicTextMessageId()
+                if (duplicate) return null
+                const pubId = this.streamAccumulator.allocatePublicTextMessageId()
+                this.streamAccumulator.recordPublicTextId(messageId, pubId)
+                return pubId
               }
             : undefined,
         }),
@@ -1136,6 +1252,21 @@ export class AppServerNormalizer {
   private normalizeStreamEvent(raw: Record<string, unknown>): ServerEvent[] {
     const result = this.streamAccumulator.onStreamEvent(raw)
     const out: ServerEvent[] = []
+    for (const started of result.toolInputStarted) {
+      out.push({
+        type: 'tool_input_started',
+        toolUseId: started.toolUseId,
+        toolName: started.toolName,
+      })
+    }
+    for (const progress of result.toolInputProgress) {
+      out.push({
+        type: 'tool_input_progress',
+        toolUseId: progress.toolUseId,
+        toolName: progress.toolName,
+        inputBytes: progress.inputBytes,
+      })
+    }
     for (const p of result.partials) {
       if (p.type === 'text') {
         out.push({
@@ -1338,6 +1469,135 @@ function normalizeAdeCapabilities(raw: Record<string, unknown>): ServerEvent {
   }
 }
 
+function normalizeCompactBoundary(raw: Record<string, unknown>): ServerEvent {
+  const meta =
+    raw.compact_metadata && typeof raw.compact_metadata === 'object' && !Array.isArray(raw.compact_metadata)
+      ? (raw.compact_metadata as Record<string, unknown>)
+      : {}
+  const trigger = meta.trigger === 'manual' ? 'manual' : 'auto'
+  const preTokens = typeof meta.pre_tokens === 'number' ? meta.pre_tokens : undefined
+  const postTokens = typeof meta.post_tokens === 'number' ? meta.post_tokens : undefined
+  const ptlTruncatedAttempts =
+    typeof meta.ptl_truncated_attempts === 'number' ? meta.ptl_truncated_attempts : undefined
+  const rawUsage =
+    meta.compaction_usage && typeof meta.compaction_usage === 'object' && !Array.isArray(meta.compaction_usage)
+      ? (meta.compaction_usage as Record<string, unknown>)
+      : undefined
+  const usage =
+    rawUsage && typeof rawUsage.inputTokens === 'number' && typeof rawUsage.outputTokens === 'number'
+      ? {
+          inputTokens: rawUsage.inputTokens,
+          outputTokens: rawUsage.outputTokens,
+          ...(typeof rawUsage.cacheReadInputTokens === 'number'
+            ? { cacheReadInputTokens: rawUsage.cacheReadInputTokens }
+            : {}),
+          ...(typeof rawUsage.cacheCreationInputTokens === 'number'
+            ? { cacheCreationInputTokens: rawUsage.cacheCreationInputTokens }
+            : {}),
+        }
+      : undefined
+  return {
+    type: 'compaction_status',
+    phase: 'completed',
+    trigger,
+    ...(preTokens !== undefined ? { preTokens } : {}),
+    ...(postTokens !== undefined ? { postTokens } : {}),
+    ...(ptlTruncatedAttempts !== undefined ? { ptlTruncatedAttempts } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+  }
+}
+
+function normalizeApiErrorAssistant(
+  raw: Record<string, unknown>,
+  message: Record<string, unknown>,
+): ServerEvent {
+  const content = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : []
+  const textParts = content
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => String(b.text))
+  const text = textParts.join('\n').trim()
+  const details = typeof raw.error_details === 'string' && raw.error_details.trim() ? raw.error_details.trim() : ''
+  const combined = [text, details].filter(Boolean).join(' ')
+  const lower = combined.toLowerCase()
+  const rawApiError =
+    typeof raw.api_error === 'string'
+      ? raw.api_error
+      : typeof raw.error === 'string'
+        ? raw.error
+        : ''
+  const stopReason = typeof message.stop_reason === 'string' ? message.stop_reason : ''
+
+  let code = rawApiError || 'api_error'
+  if (
+    rawApiError === 'blocking_limit' ||
+    rawApiError === 'context_limit_blocking' ||
+    rawApiError === 'prompt_too_long' ||
+    lower.includes('prompt is too long') ||
+    lower.includes('blocking limit') ||
+    lower.includes('conversation too long') ||
+    lower.includes('context_length_exceeded') ||
+    lower.includes('maximum context length') ||
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*413\b/.test(lower)
+  ) {
+    code = 'context_length_exceeded'
+  } else if (
+    stopReason === 'refusal' ||
+    rawApiError === 'refusal' ||
+    rawApiError === 'content_filter' ||
+    lower.includes('content_filter') ||
+    lower.includes('content safety') ||
+    lower.includes('内容安全策略') ||
+    lower.includes('unable to respond to this request')
+  ) {
+    code = 'content_filtered'
+  } else if (
+    rawApiError === 'max_output_tokens' ||
+    lower.includes('max_output_tokens') ||
+    lower.includes('output token maximum') ||
+    lower.includes('reached its context window limit')
+  ) {
+    code = 'max_output_tokens_exceeded'
+  } else if (
+    rawApiError === 'stream_repetition' ||
+    rawApiError === 'stream_repetition_loop' ||
+    rawApiError === 'repetition_loop' ||
+    lower.includes('stream_repetition') ||
+    lower.includes('repetition loop')
+  ) {
+    code = 'stream_repetition_detected'
+  } else if (
+    rawApiError === 'authentication_failed' ||
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*401\b/.test(lower) ||
+    lower.includes('authentication') ||
+    lower.includes('invalid api key')
+  ) {
+    code = 'model_auth_error'
+  } else if (
+    rawApiError === 'rate_limit' ||
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*429\b/.test(lower) ||
+    lower.includes('rate limit')
+  ) {
+    code = 'model_rate_limited'
+  } else if (lower.includes('timeout') || lower.includes('timed out')) {
+    code = 'model_timeout'
+  } else if (
+    lower.includes('message_stop') ||
+    lower.includes('incomplete response') ||
+    lower.includes('stream ended') ||
+    lower.includes('econnreset') ||
+    lower.includes('premature close')
+  ) {
+    code = 'stream_interrupted'
+  }
+
+  return {
+    type: 'error',
+    code,
+    message: text || details || rawApiError || 'Model request failed',
+    fatal: true,
+  }
+}
+
 function normalizeSessionStatus(raw: Record<string, unknown>): ServerEvent {
   // status 只接受两种合法形状：字符串（原样透传，内核后续扩值时宿主的 === 'compacting'
   // 判定天然不命中）与显式 null（压缩结束）。
@@ -1396,9 +1656,12 @@ function normalizeTokenUsage(raw: Record<string, unknown>): ServerEvent {
   const costUsd = typeof raw.costUsd === 'number' ? raw.costUsd : undefined
   const cacheHitRate = typeof raw.cacheHitRate === 'number' ? raw.cacheHitRate : undefined
   const model = typeof raw.model === 'string' ? raw.model : undefined
-  // pre_call/turn_end 语义标记（timing 类消费方据此决定是否开启 ModelCall）；
+  // pre_call/post_compact/turn_end 语义标记（timing 类消费方据此决定是否开启 ModelCall）；
   // 未知值按缺省处理（消费方视作 pre_call，即旧行为）
-  const phase = raw.phase === 'pre_call' || raw.phase === 'turn_end' ? raw.phase : undefined
+  const phase =
+    raw.phase === 'pre_call' || raw.phase === 'post_compact' || raw.phase === 'turn_end'
+      ? raw.phase
+      : undefined
   return {
     type: 'token_usage',
     data: {

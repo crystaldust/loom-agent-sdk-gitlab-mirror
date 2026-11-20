@@ -15,6 +15,7 @@ export const APP_SERVER_METHODS = {
 
 export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
+export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
 
@@ -421,6 +422,52 @@ export const TurnFinishedEventSchema = z.object({
   persistenceError: z.string().optional(),
 })
 
+export const CompactionStatusEventSchema = z.object({
+  type: z.literal('compaction_status'),
+  phase: z.enum(['started', 'completed', 'failed', 'skipped']),
+  trigger: z.enum(['auto', 'manual']),
+  preTokens: z.number().optional(),
+  postTokens: z.number().optional(),
+  ptlTruncatedAttempts: z.number().int().nonnegative().optional(),
+  usage: z.object({
+    inputTokens: z.number(),
+    outputTokens: z.number(),
+    cacheReadInputTokens: z.number().optional(),
+    cacheCreationInputTokens: z.number().optional(),
+  }).optional(),
+  reason: z.enum(['circuit_breaker_open', 'not_enough_messages', 'cancelled']).optional(),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
+  circuitBroken: z.boolean().optional(),
+})
+
+export const MessageDiscardedEventSchema = z.object({
+  type: z.literal('message_discarded'),
+  messageIds: z.array(z.string().min(1)).min(1),
+  reason: z.enum(['stream_retry', 'content_refusal']),
+})
+
+export const ToolInputStartedEventSchema = z.object({
+  type: z.literal('tool_input_started'),
+  toolUseId: z.string(),
+  toolName: z.string(),
+})
+
+export const ToolInputProgressEventSchema = z.object({
+  type: z.literal('tool_input_progress'),
+  toolUseId: z.string(),
+  toolName: z.string(),
+  inputBytes: z.number().int().nonnegative(),
+})
+
+export const RunRecoveryEventSchema = z.object({
+  type: z.literal('run_recovery'),
+  kind: z.enum(['max_output_tokens']),
+  attempt: z.number().int().positive(),
+  maxAttempts: z.number().int().positive(),
+})
+
 export const ServerEventSchema = z.discriminatedUnion('type', [
   AssistantTextEventSchema,
   PartialAssistantTextEventSchema,
@@ -444,6 +491,11 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   SubmitResultFailedEventSchema,
   TurnAcceptedEventSchema,
   TurnFinishedEventSchema,
+  CompactionStatusEventSchema,
+  MessageDiscardedEventSchema,
+  ToolInputStartedEventSchema,
+  ToolInputProgressEventSchema,
+  RunRecoveryEventSchema,
 ])
 
 export type ServerEvent = z.infer<typeof ServerEventSchema>

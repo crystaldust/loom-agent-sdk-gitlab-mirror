@@ -75,6 +75,7 @@ export class AppServerClient {
   private disposed = false
   private stderrTail = ''
   private initialized = false
+  private serverCapabilities: string[] = []
   private exitNotified = false
   private transportFailing = false
   private stdoutDrained = false
@@ -89,6 +90,10 @@ export class AppServerClient {
 
   get hasTransportTerminated(): boolean {
     return this.disposed || this.transportFailing || this.hasExited
+  }
+
+  get capabilities(): readonly string[] {
+    return this.serverCapabilities
   }
 
   async waitForSettledExit(): Promise<void> {
@@ -244,6 +249,7 @@ export class AppServerClient {
       if (this.opts.requireSkillsCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_SKILLS)) {
         throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_SKILLS} capability`)
       }
+      this.serverCapabilities = [...parsed.data.capabilities]
       this.initialized = true
       return parsed.data
     } catch (err) {
