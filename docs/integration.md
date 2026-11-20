@@ -9,11 +9,11 @@
 ```mermaid
 flowchart LR
   Renderer["渲染层 UI / Webview"] <-->|"宿主自有 IPC"| Main["Electron 主进程 / Node.js"]
-  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (SessionManager / SessionOwner / sessionStore / skillsStore)"]
+  Main <-->|"公开 API 与事件流"| SDK["@loom/agent-sdk (会话控制 / 托管器 / 历史查询 / 技能枚举)"]
   SDK <-->|"私有 NDJSON JSON-RPC v1 + 存活守卫"| Runtime["独占本机 Runtime (loom-runtime)"]
   SDK -.->|"免 Runtime 只读历史查询"| Journal["本机持久化会话日志 (~/.loom)"]
   SDK -.->|"免 Runtime 本地技能枚举 (listSkills)"| FS
-  Runtime <-->|"持锁写入与跨进程恢复"| Journal
+  Runtime <-->|"持锁写入、删除与跨进程恢复"| Journal
   Runtime <-->|"Anthropic Messages HTTP / SSE"| Model["兼容模型端点 (如 DeepSeek)"]
   Runtime <-->|"受控文件 / 检索 / 命令 / Skill 工具 + 静态 rg"| FS["本机工作区 / 产物目录 / 只读行业资料与技能目录"]
 ```
@@ -24,8 +24,8 @@ flowchart LR
 |---|---|---|
 | sessionId | 会话级，可由宿主指定合规标识或由 SDK 生成 | 标识逻辑会话。持久化模式下与 userId 一起确定日志、历史读取和删除的归属 |
 | sessionInstanceId | 每次打开会话时由 SDK 生成 | 对齐快照与事件，区分同一 sessionId 的不同实例 |
-| runId | 轮次级，由 SDK 生成 | 关联 run.state、流式消息、工具与 run.completed，也作为用户消息的 messageId |
-| messageId | 消息块级，按 Turn 与文本块分配 | 关联同一条助手回复块的 message.delta、message.completed 与持久化历史消息 |
+| runId | 轮次级，由 SDK 生成 | 关联 run.state、流式消息、工具与 run.completed，同时作为该轮用户消息的 messageId |
+| messageId | 消息级，用户消息复用 runId，助手回复按文本块分配 | 关联同一条消息的 message.delta、message.completed、message.discarded 与持久化历史消息 |
 | toolUseId | 工具调用级，由模型工具块生成 | 在并行或连续调用多个工具时唯一标识单个工具卡片与进度 |
 | interactionId | 交互级，由 Runtime 请求生成 | 唯一标识一次审批或提问卡片，调用 session.respond() 时原样回填 |
 
@@ -40,7 +40,7 @@ flowchart LR
 | 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 20 种事件（含全周期压缩、阶段推进、流式撤回、结构化重试与持久化锁状态）、轮次时序和快照与实时事件的衔接 |
 | 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个基础工具与受控 Skill 工具、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
-| 08 行业资料 | [本机行业资料目录集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫、referenceFiles 与 skillsDirs 分工对比 |
+| 08 行业资料与本地技能 | [本机行业资料与受控本地技能集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫、referenceFiles 与 skillsDirs / listSkills 完整公开契约 |
 | 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 22 个 AgentErrorCode 分组速查、isRetryableErrorCode、错误双通道、凭证与 stderrTail 脱敏与常见故障排查 |
 | 10 Electron 与验收 | [Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md) | 主进程/Preload 安全接线、历史与多账户 IPC 通道、渲染层恢复与上线验收清单 |
 | 11 历史与账户隔离 | [会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) | listSessions、getSessionMessages 游标分页、resume_only、userId 隔离与实时流合并 |
@@ -181,7 +181,10 @@ async function main() {
   }
 }
 
-void main()
+main().catch((err: unknown) => {
+  console.error('Quickstart failed:', err)
+  process.exitCode = 1
+})
 ```
 
 ### 3.1 历史会话查询与续聊速览
@@ -227,7 +230,7 @@ export async function resumeLatestForAlice(
 }
 ```
 
-> 注意：`createAgentSession()` 成功返回仅表示本地目录校验、Runtime 进程启动、`v1` 协议握手与初始化完成，不代表远端模型鉴权已通过。鉴权（`model_auth_error`）、限流（`model_rate_limited`）或网络超时（`model_timeout`）将在首个 Run 的 `run.completed.result.error` 中报告。
+> 注意：`createAgentSession()` 成功返回仅表示本地目录校验、Runtime 进程启动、`v1` 协议握手与初始化完成，不代表远端模型鉴权已通过。鉴权（`model_auth_error`）、限流（`model_rate_limited`）或网络超时（`model_timeout`）将在首个 Run 的 `run.completed.result.error` 与 `session.run()` 返回的 `result.error` 中报告。
 
 ## 4. 核心契约速览
 
@@ -237,6 +240,6 @@ export async function resumeLatestForAlice(
 | 会话并发 | 同一账户空间内同一 sessionId 由 OS 排他锁跨进程保护。单会话同一时刻仅允许一个在途轮次 |
 | 凭证隔离 | apiKey 仅通过本地管道注入 Runtime 内存，绝不写入子进程环境变量、事件流、日志或诊断正文；严禁向渲染层下发原始密钥 |
 | 工具范围 | 8 个固定基础工具（Read、Glob、Grep、Edit、Write、Bash[Windows 暂禁用]、AskUserQuestion、submit_result）+ 显式配置 skillsDirs 时按需开放只读 Skill 工具 |
-| 权限策略 | 默认 permissionMode 为 default（workspaceRoot 与 outputDir 读写自动放行，目录外访问与 Bash 单次审批）；支持创建时配置 bypassPermissions 免审批模式；无论何种模式均保持 ~/.loom 内部状态保护、domainKnowledgeDir 与 skillsDirs 严格只读及 AskUserQuestion 交互，不支持永久规则编辑 |
-| 上下文与持久化 | 默认 persistence 为 create_or_resume，支持 resume_only 与 disabled；支持可选 userId 按 users/<accountKey>/ 目录树隔离存档与锁并共享 runtime 配置 |
+| 权限策略 | 默认 permissionMode 为 default（workspaceRoot 与 outputDir 读写自动放行，目录外访问与 Bash 单次审批）；支持创建时配置 bypassPermissions 免审批模式；无论何种模式均保持 ~/.loom 内部状态保护、domainKnowledgeDir 与 skillsDirs 严格只读、.git 等 safetyCheck 敏感路径审批、AskUserQuestion 交互及 POSIX root 无 IS_SANDBOX=1 自动降级，不支持永久规则编辑 |
+| 上下文与持久化 | 默认 persistence 为 create_or_resume，支持 resume_only 与 disabled；支持可选 userId 按 users/{accountKey}/ 目录树隔离存档与锁并共享 runtime 配置 |
 | 唯一终态 | 每条已接纳轮次触发一次 run.completed，run() 返回同一轮的 RunResult |

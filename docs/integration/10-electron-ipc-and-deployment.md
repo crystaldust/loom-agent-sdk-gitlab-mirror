@@ -26,17 +26,24 @@
 
 | 示例通道 | 主进程行为 |
 |---|---|
-| agent:configure | 验证配置及发送者后新建或续聊（可透传 domainKnowledgeDir 与 skillsDirs），同时返回状态、展示历史和分页游标 |
+| agent:configure | 验证配置及发送者后新建或续聊（透传 permissionMode、domainKnowledgeDir 与 skillsDirs），同时返回状态、展示历史和分页游标 |
 | agent:saveSettings | 校验并持久化宿主设置与凭证（不直接暴露明文密钥给渲染层） |
 | agent:bootstrap | 同步采集展示历史与活动快照。回包可以附宿主配置默认值与凭据掩码 |
 | agent:send / agent:run | 经 manager.getSession() 调用会话（支持可选显式 skill 触发）。send 返回接纳信息，run 返回单轮结果 |
 | agent:respond / agent:cancel / agent:getState | 回填交互、请求取消或读取状态 |
-| 历史列表、分页、存在检查及删除通道 | 按宿主已认证账户调用历史 API。主动删除时确认目标并遵循 SDK 的活跃锁保护 |
-| 只读本地技能枚举通道（按需新增） | 调用免 Runtime 的 listSkills({ skillsDirs }) 返回可展示技能列表与 warnings，供渲染层构建技能选择器或显式触发菜单 |
+| agent:listSessions / agent:getSessionMessages / agent:hasPersistedSession / agent:deletePersistedSession | 按宿主已认证账户调用历史查询与删档 API。主动删除时确认目标并遵循 SDK 的活跃锁保护 |
+| agent:listSkills | 调用免 Runtime 的 listSkills({ skillsDirs }) 返回可展示技能列表与 warnings，供渲染层构建技能选择器或显式触发菜单 |
 
-> **内置目录打包提醒**：若应用随包分发只读 `skillsDirs` 或 `domainKnowledgeDir`，**严禁**打入 `app.asar` 虚拟归档（SDK 与 Runtime 使用原生 `statSync` / `realpathSync` / `O_NOFOLLOW` 访问，读取 ASAR 路径会报 `skills_unavailable` 或 `domain_knowledge_unavailable`）。请在 `electron-builder` 中配置 `extraResources` 将其释放到 `process.resourcesPath` 下的真实物理目录，或由用户选择本机真实路径。
+> **Electron 打包必配提醒**：
+> 1. 二次打包器必须将 `@loom/agent-sdk` 声明为 `external`，并在 `electron-builder` 中配置 `"asarUnpack": ["node_modules/@loom/agent-sdk/bin/**"]`（详见 [01 § 4.3](01-overview-and-architecture.md#43-二次打包与-electron-asar-配置)）。
+> 2. 若应用随包分发只读 `skillsDirs` 或 `domainKnowledgeDir`，**严禁**打入 `app.asar` 虚拟归档（SDK 与 Runtime 使用原生 `statSync` / `realpathSync` / `O_NOFOLLOW` 访问，读取 ASAR 路径会报 `skills_unavailable` 或 `domain_knowledge_unavailable`），须通过 `extraResources` 释放到 `process.resourcesPath` 下的真实物理目录。
 
-主进程的 `onEvent` 用已接纳用户消息和已完成助手消息同步更新展示缓存，再转发事件给受信任页面。`before-quit` 等待 SDK 托管器处理在途创建与进程回收，应用继续负责自身的退出流程。例如：
+主进程的 `onEvent` 同步维护展示缓存并转发事件给受信任页面，须同时覆盖三类关键状态同步：
+- 收到 `run.state('started')` 与 `message.completed` 时写入展示缓存；收到 `message.discarded` 时按 `event.messageIds` 从主进程展示缓存中删除对应条目，防止流重试或内容拦截的废弃文本在窗口重载后复活。
+- 收到非 `completed` 的 `run.completed`（或读取历史 `PersistedTurn`）时，将 `result.status` 与 `error`（`[code] message`）同步记入状态提示，避免用户只看到截断文本。
+- 收到 `session.state('closing')` 时立即通知界面禁用输入；收到 `session.state('closed')` 时清理主进程展示缓存。
+
+`before-quit` 等待 SDK 托管器处理在途创建与进程回收，应用继续负责自身的退出流程。例如：
 
 ```ts
 import { app } from 'electron'
@@ -61,9 +68,9 @@ app.on('before-quit', (event) => {
 
 ### 3.2 Preload 与渲染层
 
-Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件处理器仅传递业务载荷，并返回移除监听器的函数。渲染层重载或切换时先缓冲事件，再恢复主进程返回的展示历史与状态快照。通过 `sessionInstanceId`、`sequence` 忽略旧实例和已包含的事件，恢复全部挂起交互、在途文本、工具状态以及 `SessionState.skills` 与 `activeRun.invokedSkills`。详细规则见 [05. 事件流 § 4](05-events-and-message-formats.md#4-快照与实时事件衔接)。
+Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件处理器仅传递业务载荷，并返回移除监听器的函数。渲染层重载或切换时先缓冲事件，再恢复主进程返回的展示历史（含非 `completed` 轮次的 `PersistedTurn.error`）与状态快照。通过 `sessionInstanceId`、`sequence` 忽略旧实例和已包含的事件，恢复全部挂起交互、在途文本、工具状态以及 `SessionState.permissionMode`、`SessionState.skills`、`activeRun.invokedSkills` 与 `lastResult.invokedSkills`；实时流中收到 `message.discarded` 时同步移除对应 DOM 节点，收到 `session.state('closing')` 时禁用发送控件。详细规则见 [05. 事件流 § 4](05-events-and-message-formats.md#4-快照与实时事件衔接)。
 
-用户点击历史记录时用 `getSessionMessages()` 只读预览。用户确认继续对话时，示例的 `configure` 以 `resume_only` 进入 `manager.resumeSession()`，直接展示返回的首页，后续分页使用返回的游标。可运行的接线位于源码仓 `examples/electron/main.ts`、`preload.ts` 和 `renderer.js`。
+用户点击历史记录时用 `getSessionMessages()` 只读预览。用户确认继续对话时，示例的 `configure` 以 `resume_only` 进入 `manager.resumeSession()`，直接展示返回的首页，后续分页使用返回的游标。可运行的完整接线位于源码仓 `examples/electron/main.ts`、`preload.ts`、`renderer.js`、`settings.ts` 与 `package.json`。
 
 ### 3.3 多窗口 / 多会话扩展模式
 
@@ -76,16 +83,17 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 | 验收域 | 必测项与通过判据 |
 |---|---|
 | 交付校验与包加载 | SHA256SUMS 校验通过；安装 tgz 后无需额外安装 zod 或 Bun 即可在 CJS 与 ESM 导入 |
-| 打包与运行环境 | electron-builder 产物在目标 Linux（含 CPU、glibc、ELF 策略、noexec）与目标 Electron 版本正常启动；app.asar.unpacked 下的 loom-runtime 与 rg 权限 0755 且可执行 |
-| 模型协议与流式链路 | 对接真实模型端点：验证流式文本输出、单轮多工具配对、多轮对话与上下文压缩；验证请求无 thinking 与非标字段；验证 SSE 中断准确返回 stream_interrupted；验证 401/429/400/超时映射 |
-| 凭证与隔离 | 确认个人 ~/.loom、~/.claude 及宿主环境变量不污染会话；验证环境变量与诊断日志无 apiKey 明文；验证 Windows/Linux 配置加密或 0600 权限 |
-| 工具与权限边界 | 验证 workspaceRoot 与 outputDir 自动允许；验证 domainKnowledgeDir 与 skillsDirs 只读及越界符号链接拒绝、与 ~/.loom 重叠拒绝及未配 skillsDirs 时不开放 Skill 工具；验证 default 下 Bash 每次必审及目录外写/受保护目录拒访；若启用 bypassPermissions，验证常规文件读写与 Bash 免审且 AskUserQuestion、safetyCheck 敏感路径、domainKnowledgeDir 与 skillsDirs 写拒、~/.loom 受保护状态及 root 无 sandbox 降级仍生效 |
-| 行业资料完整链路 | 验证 domainKnowledgeDir 每轮更新生效、8KiB/16KiB 截断标记、缺失/不可读或入口文档异常报 domain_knowledge_unavailable、entryFiles 与 referenceFiles 区分 |
-| 本地技能完整链路 | 验证 listSkills 免 Runtime 枚举、context.skills 每轮重扫与热更新、模型调用 Skill 工具与 send/run 显式 skill 触发（含 disable-model-invocation 语义）、RunResult.invokedSkills、skills_unavailable fail-closed、越权 frontmatter 忽略与内联 ! shell 禁用，以及 extraResources 物理目录打包可读 |
-| 交互与两阶段取消 | 验证 AskUserQuestion（单选/多选/重复 header）与审批回填状态；验证等待交互期间并发 send 报 session_busy；验证 cancel 窗口内确认与超时返回 confirmed 为 false |
-| 结构化结果与自愈 | 验证 submit_result 校验 JSON 与允许目录文件；验证失败后同轮修正可成功；验证未修正提交强制失败；业务层二次校验 data |
-| 窗口重载与进程回收 | 验证窗口重载恢复全部挂起交互、在途文本、工具与技能状态（skills / invokedSkills）。验证创建期间退出以及主进程被 SIGKILL 后的进程树回收 |
-| 会话持久化与隔离 | 验证默认 create_or_resume 跨进程重启接续多轮、listSessions 与 getSessionMessages 分页读取压缩前全历史；验证可选 userId 在默认空间与多账户间的日志、锁、产物、游标隔离及共享 runtime 目录；验证 session_busy、回滚、SIGKILL 补齐与 deletePersistedSession |
+| 打包与运行环境 | electron-builder 产物在目标 Linux（CPU、glibc、ELF 策略、noexec）与目标 Electron 版本正常启动；app.asar.unpacked 下 loom-runtime 与 rg 权限 0755 且可执行 |
+| 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩；请求无 thinking 与非标字段；SSE 中断报 stream_interrupted；401/429/400/超时映射准确 |
+| 凭证与隔离 | 个人 ~/.loom、~/.claude 及宿主环境变量不污染会话；环境变量与诊断日志无 apiKey 明文；Windows/Linux 配置加密或 0600 权限 |
+| 基础权限与只读守卫 | workspaceRoot 与 outputDir 自动放行；domainKnowledgeDir 与 skillsDirs 严格只读且越界符号链接拒绝；受保护 ~/.loom 子树不可穿透，skillsDirs 指向受保护 ~/.loom 目录时启动/枚举直接拒绝；未配 skillsDirs 时不开放 Skill 工具 |
+| default 与 bypassPermissions | default 下 Bash 每次必审、目录外写与受保护路径审批；bypassPermissions 下常规读写与 Bash 免审，且 AskUserQuestion、safetyCheck 敏感路径、只读目录写拒、~/.loom 保护与 POSIX root 无 sandbox 降级仍生效 |
+| 行业资料完整链路 | domainKnowledgeDir 每轮更新生效、8KiB/16KiB 截断标记、缺失/入口异常报 domain_knowledge_unavailable、entryFiles 与 referenceFiles 清晰区分 |
+| 本地技能完整链路 | listSkills 免 Runtime 枚举、context.skills 每轮重扫、Skill 工具与 input.skill 显式触发（含 disable-model-invocation）、RunResult.invokedSkills、skills_unavailable、越权 frontmatter 忽略、内联 ! shell 禁用与 extraResources 可读 |
+| 交互与两阶段取消 | AskUserQuestion（单选/多选/重复 header）与审批回填状态；待交互并发 send 报 session_busy；cancel 窗口内确认与超时返回 confirmed 为 false |
+| 结构化结果与自愈 | submit_result 校验 JSON 与允许目录文件；失败后同轮修正可成功；未修正强制失败；业务层二次校验 data |
+| 窗口重载与进程回收 | 窗口重载恢复全部挂起交互、在途文本、工具与技能/权限状态；验证 message.discarded 不在重载后复活；创建期退出与 SIGKILL 进程树回收 |
+| 会话持久化与隔离 | create_or_resume 跨进程续聊、listSessions 与 getSessionMessages 分页读压缩前全历史；userId 隔离日志/锁/产物/游标并共享 runtime；验证 session_busy、回滚、SIGKILL 补齐与 deletePersistedSession |
 
 ---
 

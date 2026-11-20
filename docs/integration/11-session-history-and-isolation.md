@@ -5,6 +5,8 @@
 包根共导出 4 个免模型会话管理接口及对应历史类型（其中 3 个只读查询接口**无需启动 `loom-runtime`**，也无需填写模型配置或 `apiKey`）：
 
 ```ts
+import type { AgentErrorCode } from '@loom/agent-sdk'
+
 export type HistoryRunStatus = 'pending' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
 
 export interface PersistedSessionSummary {
@@ -167,6 +169,7 @@ export async function removeConversationSafely(
 
 1. **用户消息**：接纳后 `run.state` 的 `started` 事件携带 `userMessage`。按同一个 `messageId` 更新历史、快照和实时消息。这个标识等于该轮 `runId`。
 2. **助手回复文本块**：每段助手文本块的 `message.delta`、`message.completed` 与持久化读出的 `PersistedMessage.messageId` 完全一致（形如 `runId:a:1`）。视图层用同一个 `Map<messageId, MessageNode>` 原地更新即可，绝不会出现重复气泡。
+3. **撤回废弃消息**：收到 `message.discarded` 时，按 `event.messageIds` 从该 `Map` 中删除对应节点，确保视图与最终 `RunResult.text` 及持久化历史保持一致。
 
 ---
 
@@ -174,13 +177,13 @@ export async function removeConversationSafely(
 
 ### 2.1 历史接口与续聊
 
-| 接口或字段 | 入参关键约束与默认值 | 返回值与排序规则 | 常见失败错误码 |
+| 接口 | 入参关键约束与默认值 | 返回值与排序规则 | 常见失败错误码（详见第 09 章） |
 |---|---|---|---|
-| listSessions(options?) | limit 默认 30，合法整数范围 1 至 100；cursor 与 userId 可选 | 返回 sessions 与 nextCursor（无下一页时为 null）；按 updatedAt 降序、同毫秒按 sessionId 降序（字典序倒序）；createdAt 取自日志头，updatedAt 取自文件修改时间 | invalid_config（limit 越界或非整数、cursor 非法或跨账户复用）、session_recovery_failed（家目录或公共根目录异常） |
-| getSessionMessages(options) | sessionId 必填；limitTurns 默认 20，合法整数范围 1 至 50；before 与 userId 可选 | 返回 turns 与 nextCursor；每次从尾部逆向扫描分页，但返回的 turns 与 turn.messages 均按日志 seq（时间）正序排列；before 绑定当前会话日志 logId | invalid_config（limitTurns 越界、before 游标越界或 logId 失效）、session_not_found（存档不存在）、session_recovery_failed（单文件损坏或跨项目重复） |
-| resumeAgentSession(options) | sessionId 必填。historyLimitTurns 默认 20，范围 1 至 50。其余沿用启动配置 | 返回 session、turns 与 nextCursor，首页与恢复后的日志相同 | session_not_found、session_busy、session_recovery_failed 及启动相关错误 |
-| hasPersistedSession(options) | sessionId 必填；userId 可选 | 返回 boolean；家目录未创建或无对应存档时返回 false | invalid_config（参数不合规）、session_recovery_failed（路径异常、跨项目重复或单文件头损坏与归属不匹配） |
-| deletePersistedSession(options) | sessionId 必填；userId 可选 | 返回 boolean（无任何存档、残片或外置产物时直接返回 false 不拉起 Runtime）；有可清理数据时加锁删除并返回 true | invalid_config、session_busy（本进程或跨进程仍持有该会话锁）、runtime_unavailable / protocol_mismatch / runtime_crashed / model_timeout（清理阶段需要启动 Runtime 失败、异常或超时）、session_recovery_failed |
+| listSessions(options?) | limit 默认 30（整数 1–100）；cursor 与 userId 可选 | 返回 sessions 与 nextCursor（无下一页为 null）；按 updatedAt 降序、同毫秒按 sessionId 降序 | invalid_config、session_recovery_failed |
+| getSessionMessages(options) | sessionId 必填；limitTurns 默认 20（整数 1–50）；before 与 userId 可选 | 从尾部逆向扫描分页，返回按 seq 正序排列的 turns 与 nextCursor；before 绑定 logId | invalid_config、session_not_found、session_recovery_failed |
+| resumeAgentSession(options) | sessionId 必填；historyLimitTurns 默认 20（1–50）；固定按 resume_only 执行（类型剔除 persistence 字段），其余同 SessionOptions | 返回 session、turns 与 nextCursor，首页与恢复后日志一致 | invalid_config、session_not_found、session_busy、session_recovery_failed 及启动错误 |
+| hasPersistedSession(options) | sessionId 必填；userId 可选 | 返回 boolean；家目录未创建或无对应存档时返回 false | invalid_config、session_recovery_failed |
+| deletePersistedSession(options) | sessionId 必填；userId 可选 | 无可清理数据时直接返回 false（不拉起 Runtime）；有存档或产物时加锁删除并返回 true | invalid_config、session_busy、runtime_unavailable、protocol_mismatch、runtime_crashed、model_timeout、session_recovery_failed |
 
 > 多项目同 `sessionId` 冲突差异：若人工复制或误操作导致同一账户下两个不同 `<projectKey>` 目录出现相同的 `<sessionId>.jsonl`，`listSessions()` 会静默剔除冲突条目，而精确指定单个会话的 `getSessionMessages()`、`hasPersistedSession()`、`deletePersistedSession()` 与 `createAgentSession()` 会以 `session_recovery_failed` fail-closed 拒绝，避免误读误删错误工作区的存档。
 > 单个坏文件容错：`listSessions()` 会静默跳过单个头损坏或归属不匹配的日志文件，确保侧边栏其余正常历史可用；点开该受损会话时由 `getSessionMessages()` / `hasPersistedSession()` / `createAgentSession()` 明确暴露 `session_recovery_failed`，确认后可调用 `deletePersistedSession()` 清理。
@@ -190,8 +193,8 @@ export async function removeConversationSafely(
 | 模式 | sessionId 要求 | 存档不存在时行为 | 存档已存在时行为 |
 |---|---|---|---|
 | create_or_resume（默认） | 可选（省略自动生成 UUID，首次建档即写入历史列表） | 在 OS 锁内创建 JSONL 日志头与初始时间戳 | 校验日志头、锁定会话并恢复最新已提交检查点，restored 为 true |
-| resume_only | 必填（1 至 64 位合规标识） | 直接 reject session_not_found，不启动 Runtime | 同上 |
-| disabled | 可选（省略自动生成 UUID） | 不创建主存档；仅校验并用临时 tmp 目录（dispose 时清理） | 不读取也不改写既有历史存档，保持文本不落盘 |
+| resume_only | 必填（1 至 64 位小写字母/数字/下划线/连字符且非 Windows 保留名，见 02 § 2） | 直接 reject session_not_found，不启动 Runtime | 同上 |
+| disabled | 可选（省略自动生成 UUID） | 不创建主存档；仅校验并用临时 tmp 目录（dispose 时清理） | 不读取也不写入持久化对话日志（仅运行期按需将超大输入/工具产物暂存至临时 tmp 目录并在 dispose 时清理） |
 
 > `SessionState.persistence.restoredMessageCount` 精确语义：该计数表示**底层恢复到模型原生上下文数组（`Message[]`）的条目数**（包含工具调用块、工具返回与压缩摘要），**不一定等于** `getSessionMessages()` 返回的 `user` + `assistant` 展示消息条数。只要以已有合法日志打开会话，`restored` 即为 `true`；若该会话此前只有建档尚无已提交的完成轮次，则 `restored: true` 且 `restoredMessageCount: 0`。
 
@@ -218,10 +221,10 @@ export async function removeConversationSafely(
 
 | 存储类型 | 未传 userId（默认空间） | 传入 userId |
 |---|---|---|
-| 主存档日志 | ~/.loom/projects/agent-sdk/<projectKey>/<sessionId>.jsonl | ~/.loom/projects/agent-sdk/users/<accountKey>/<projectKey>/<sessionId>.jsonl |
-| 会话排他锁 | ~/.loom/agent-sdk/locks/<sessionId>.lock | ~/.loom/agent-sdk/users/<accountKey>/locks/<sessionId>.lock |
-| 外置大产物 | ~/.loom/agent-sdk/artifacts/<sessionId>/ | ~/.loom/agent-sdk/users/<accountKey>/artifacts/<sessionId>/ |
-| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-<sessionId>.artifacts/（同进程并发同 sessionId 时后续实例带 -<instanceId> 后缀） | ~/.loom/agent-sdk/users/<accountKey>/tmp/thread-<sessionId>.artifacts/（并发同 sessionId 规则同左） |
+| 主存档日志 | ~/.loom/projects/agent-sdk/{projectKey}/{sessionId}.jsonl | ~/.loom/projects/agent-sdk/users/{accountKey}/{projectKey}/{sessionId}.jsonl |
+| 会话排他锁 | ~/.loom/agent-sdk/locks/{sessionId}.lock | ~/.loom/agent-sdk/users/{accountKey}/locks/{sessionId}.lock |
+| 外置大产物 | ~/.loom/agent-sdk/artifacts/{sessionId}/ | ~/.loom/agent-sdk/users/{accountKey}/artifacts/{sessionId}/ |
+| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-{sessionId}.artifacts/（同进程并发同 sessionId 时后续实例为 tmp/thread-{sessionId}-{instanceId}.artifacts/） | ~/.loom/agent-sdk/users/{accountKey}/tmp/thread-{sessionId}.artifacts/（并发规则同左） |
 | Runtime 通用配置 | ~/.loom/agent-sdk/runtime/（全账户共享） | ~/.loom/agent-sdk/runtime/（全账户共享） |
 
 ### 4.2 跨进程一致性与安全防线

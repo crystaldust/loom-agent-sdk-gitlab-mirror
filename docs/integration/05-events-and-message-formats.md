@@ -18,17 +18,17 @@ export interface EventBase {
 
 事件按以下规则投递。
 
-1. **先更新权威状态，再触发回调**：`SessionOwner` 先更新内存状态（确保回调内调用 `session.getState()` 即看到新值），再向构造期 `onEvent` 及所有通过 `session.subscribe()` 注册的监听器分别投递独立的 `structuredClone(event)` 隔离拷贝。
-2. **回调异常隔离**：任意监听器的同步异常都会被捕获并记录到 `console.error`，不会打断模型执行或其他订阅者；若宿主发起异步写盘或 IPC 发送，需自行处理 Promise 异常避免阻塞。
+1. **先更新权威状态，再触发回调**：SDK 先更新内部权威状态（确保回调内调用 `session.getState()` 即看到新值），再按 FIFO 队列向构造期 `onEvent` 及所有通过 `session.subscribe()` 注册的监听器分别投递独立的 `structuredClone(event)` 隔离拷贝。
+2. **回调异常隔离**：任意监听器的同步异常都会被捕获并记录到 `console.error`，不会打断模型执行或其他订阅者；但 SDK 不会 `await` 异步回调返回值——未捕获的异步 Promise 异常会触发宿主进程 `unhandledRejection`（Node >= 20 默认终止进程），且应避免在回调内执行耗时同步 I/O 阻塞事件循环。
 3. **唯一终态**：每条已接纳的轮次触发一次 `run.completed`。`run()` 返回该事件对应的结果。
-4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致；被流式重试撤回的消息通过 `message.discarded` 按同一 `messageId` 通知清理。
-5. **实例内排序与首帧保序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增，`session.state(ready)` 恒为 `sequence === 1`；`getState().sequence` 是该快照的事件衔接位置。
+4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致；被流式重试或内容拒绝撤回的消息通过 `message.discarded` 按同一 `messageId` 通知清理。
+5. **实例内排序与首帧保序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增。正常启动路径下 `session.state(ready)` 必先于业务事件以 `sequence === 1` 投递（若在首帧刷出前 Runtime 已意外退出或协议失配，会跳过 `ready` 直接进入 `unavailable`）；`getState().sequence` 是该快照的事件衔接位置。
 
 ## 2. 20 种 `AgentEvent` 速查矩阵
 
 | 分组 | 事件 type | 触发时机 | 前端核心动作 |
 |---|---|---|---|
-| 生命周期 | session.state | 就绪（恒为 sequence 1）、进入 closing、崩溃（unavailable）或 dispose 完成（closed） | 更新 ready/closing/unavailable/closed 状态；unavailable 结合 error 提示重建 |
+| 生命周期 | session.state | 正常启动就绪（sequence 1）、进入 closing、崩溃/失配（unavailable）或 dispose 完成（closed） | 更新 ready/closing/unavailable/closed 状态；unavailable 结合 error 提示重建 |
 | 生命周期 | session.persistence | 持久化日志写入或 fsync 失败触发会话只读锁定时 | 标记当前会话持久化只读锁定，提示排查磁盘后关闭再恢复 |
 | 生命周期 | run.state | 任务接纳（started）、挂起（waiting_input / waiting_approval）、交互清空恢复（running）或进入取消（cancelling） | 更新运行控制流状态，started 携带已接纳用户消息 |
 | 生命周期 | run.phase | 运行期细粒度阶段变化（含 preparing_tool 字节进度、retrying_model、recovering_output、compacting 等） | 驱动状态栏文案、防卡死感知与工具构造进度展示 |
@@ -40,31 +40,31 @@ export interface EventBase {
 | 工具执行 | tool.progress | 目前仅 Bash 工具标准输出增量推送 | 按 toolUseId 追加控制台输出 |
 | 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功/失败并展示 <= 1000 字符纯文本预览 |
 | 人机交互 | interaction.requested | 需要提问（question）或审批（approval） | 以 interactionId 登记并展示交互卡片 |
-| 人机交互 | interaction.resolved | 交互已回填、被取消、过期或超时撤销 | 按 interactionId 立即关闭卡片；若所有挂起项清空紧随其后会收到 run.state(running) |
+| 人机交互 | interaction.resolved | 交互已回填、被取消或随轮次/会话终止撤销 | 按 interactionId 立即关闭卡片；若轮次仍在运行（未进入 cancelling）且所有挂起项已清空，紧随其后会收到 run.state(running) |
 | 上下文与诊断 | context.domain_knowledge | 每次 send()/run() 模型请求前目录预扫完毕 | 展示资料加载状态或异常告警 |
 | 上下文与诊断 | context.skills | 配置 skillsDirs 时每次 send()/run() 模型请求前目录重扫完毕 | 展示可用技能清单、告警或目录异常 |
 | 上下文与诊断 | context.skill_invoked | 显式触发或模型调用 Skill 工具激活本地技能时实时发出 | 即时展示当前已激活的技能标识与触发来源 |
-| 上下文与诊断 | context.compaction | 自动压缩开始、成功、失败或命中连续失败熔断跳过时 | 按 phase 展示压缩进度、压缩前后 token 变化、失败告警或熔断提示 |
+| 上下文与诊断 | context.compaction | 自动压缩开始、成功、失败或命中连续失败熔断/取消跳过时 | 按 phase 展示压缩进度、压缩前后 token 变化、失败告警或熔断提示 |
 | 上下文与诊断 | model.retry | 模型请求命中可重试异常（如 429 或断流）并准备退避重试时 | 展示第 N/M 次重试与退避倒计时 |
 | 上下文与诊断 | usage.updated | 每次模型调用前（pre_call）、响应结束（message_stop）、压缩后（post_compact）及轮次结束（turn_end） | 更新本轮与会话累计 token（含 cache token）、动态压缩阈值与上下文预警进度条 |
 | 上下文与诊断 | diagnostic | API 重试兼容告警、权限降级、崩溃 stderrTail（脱敏有界 details）或内部异常诊断 | 记录脱敏诊断日志供排障与审计 |
 
 ## 3. 典型 Run 完整事件时序
 
-以下展示一个包含「资料加载 -> 快工具 `Read` -> 需审批 `Bash` -> `submit_result` -> 流式输出」的典型时序：
+以下展示一个包含「资料加载 → 第 1 轮调用 `Read` → 第 2 轮调用需审批 `Bash` → 第 3 轮 `submit_result` → 第 4 轮流式回复」的典型时序（已标出 `0.4.0` 的 `run.phase` 与 `usage.updated.phase`）：
 
-1. `run.state` (`status: 'started'`)
-2. `context.domain_knowledge` (`status: 'loaded'`)；若会话配置了 `skillsDirs`，紧随其后并在首次模型请求前发出 `context.skills` (`status: 'loaded' | 'empty' | 'error'`)
-3. `tool.started` (`toolName: 'Read'`, `toolUseId: 'tu_1'`)
-4. `tool.completed` (`toolUseId: 'tu_1'`, `isError: false`) —— 快工具可能早于该轮 `usage.updated` 结束
-5. `usage.updated` —— 首轮模型调用在 `message_stop` 时推送累计服务端用量
-6. `tool.started` (`toolName: 'Bash'`, `toolUseId: 'tu_2'`)
-7. `run.state` (`status: 'waiting_approval'`) -> `interaction.requested` (`kind: 'approval'`)
-8. 宿主调用 `session.respond({ interactionId, kind: 'approval', decision: 'allow' })` -> `interaction.resolved` (`resolution: 'responded'`) -> `run.state` (`status: 'running'`)
-9. `tool.progress` (`toolUseId: 'tu_2'`) 多次 -> `tool.completed` (`toolUseId: 'tu_2'`)
-10. `tool.started('submit_result')` -> `usage.updated`（第二轮模型调用在 `message_stop` 时推送，可能穿插在同步/并行工具之间） -> `tool.completed('submit_result')`
-11. `message.delta` 多次 -> `message.completed` -> `usage.updated`（第三轮模型调用 `message_stop`）
-12. `usage.updated`（临近 Run 结束前再次刷新最新 `estimatedContextTokens` 水位）
+1. `run.state` (`status: 'started'`) → `run.phase` (`phase: 'waiting_model'`)
+2. `run.phase` (`phase: 'preparing_context'`) → `context.domain_knowledge` (`status: 'loaded'`)；若配置了 `skillsDirs`，紧随发出 `context.skills`
+3. `usage.updated` (`phase: 'pre_call'`) —— 第 1 轮模型请求前推送上下文水位
+4. `run.phase` (`phase: 'preparing_tool'`)（构造大体积入参时触发）→ `run.phase` (`phase: 'executing_tools'`) → `tool.started` (`toolName: 'Read'`, `toolUseId: 'tu_1'`)
+5. `tool.completed` (`toolUseId: 'tu_1'`, `isError: false`) → `run.phase` (`phase: 'waiting_model'`)；同轮 `usage.updated` (`phase: 'message_stop'`) 推送第 1 轮模型累计用量（快工具可能早于 `message_stop` 结束）
+6. 第 2 轮模型请求：`usage.updated` (`phase: 'pre_call'`) → `run.phase` (`phase: 'executing_tools'`) → `tool.started` (`toolName: 'Bash'`, `toolUseId: 'tu_2'`)
+7. `run.state` (`status: 'waiting_approval'`) → `run.phase` (`phase: 'waiting_interaction'`) → `interaction.requested` (`kind: 'approval'`)
+8. 宿主调用 `session.respond({ interactionId, kind: 'approval', decision: 'allow' })` → `interaction.resolved` (`resolution: 'responded'`) → `run.state` (`status: 'running'`) → `run.phase` (`phase: 'executing_tools'`)
+9. `tool.progress` (`toolUseId: 'tu_2'`) 多次 → `tool.completed` (`toolUseId: 'tu_2'`) → `run.phase` (`phase: 'waiting_model'`)；第 2 轮 `usage.updated` (`phase: 'message_stop'`) 在该轮流结束时推送
+10. 第 3 轮模型请求：`usage.updated` (`phase: 'pre_call'`) → `tool.started('submit_result')` → `tool.completed('submit_result')` → `usage.updated` (`phase: 'message_stop'`)
+11. 第 4 轮模型请求：`usage.updated` (`phase: 'pre_call'`) → `run.phase` (`phase: 'streaming_text'`) → `message.delta` 多次 → `message.completed` → `usage.updated` (`phase: 'message_stop'`)
+12. `usage.updated` (`phase: 'turn_end'`) → `run.phase` (`phase: 'committing'`)
 13. `run.completed` (`result.status: 'completed'`)
 
 > 取消时的事件顺序提醒：若用户在 `waiting_approval` / `waiting_input` 阶段调用 `session.cancel()`，SDK 会先同步撤销挂起交互并发出 `interaction.resolved(reason='run_cancelled')`，然后在下一微任务发出 `run.state(status='cancelling')`，最后发出 `run.completed`。
@@ -76,7 +76,7 @@ export interface EventBase {
 1. 渲染层先监听并缓冲 IPC 事件，再请求刷新或切换会话。
 2. 按 `messageId` 合并历史、`activeRun.userMessage` 和 `activeRun.assistantMessages`。按 `toolUseId` 恢复运行中的工具，按 `interactionId` 恢复全部 `pendingInteractions`。
 3. 以 IPC 响应的 `sessionInstanceId` 绑定当前视图。只应用该实例中 `sequence` 大于快照序号的已缓冲事件，成功处理后按同一规则接续实时事件。
-4. 用 `run.state` 在 `started` 时携带的 `userMessage` 展示已接纳的用户消息。助手增量按 ID 追加，`message.completed.text` 覆盖全文。完成后按 `run.completed` 更新状态和成果。
+4. 用 `run.state` 在 `started` 时携带的 `userMessage` 展示已接纳的用户消息；助手增量按 ID 追加，`message.completed.text` 覆盖全文；收到 `message.discarded` 时按 `event.messageIds` 从视图与主进程展示缓存中移除废弃气泡；完成后按 `run.completed` 更新状态和成果。
 
 同一个 `sessionId` 可在续聊、重建或不同账户下使用，实例标识用于隔离各次打开的事件。序号用于快照衔接，历史游标仍由历史接口提供。Electron 示例的实际接线见 [10. Electron IPC 接线与目标环境验收](10-electron-ipc-and-deployment.md)。
 
@@ -104,12 +104,12 @@ type SessionStateEvent = EventBase & {
   "state": "ready"
 }
 ```
-异常崩溃示例：
+异常崩溃示例（独立会话实例）：
 ```json
 {
   "type": "session.state",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
-  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sessionInstanceId": "9c3d11a0-2f81-4b10-9e77-001122334455",
   "sequence": 2,
   "timestamp": 1795000045210,
   "state": "unavailable",
@@ -128,6 +128,21 @@ type SessionPersistenceEvent = EventBase & {
   error?: { code: 'session_persistence_failed'; message: string }
 }
 ```
+```json
+{
+  "type": "session.persistence",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 19,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000012300,
+  "locked": true,
+  "error": {
+    "code": "session_persistence_failed",
+    "message": "ENOSPC: no space left on device"
+  }
+}
+```
 
 #### `run.state`
 ```ts
@@ -143,7 +158,7 @@ type RunStateEvent = EventBase & {
   "type": "run.state",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 3,
+  "sequence": 2,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001000,
   "status": "started",
@@ -168,7 +183,7 @@ type RunPhaseEvent = EventBase & {
   "type": "run.phase",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 4,
+  "sequence": 3,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001800,
   "phase": "preparing_tool",
@@ -193,7 +208,7 @@ type RunCompletedEvent = EventBase & {
   "type": "run.completed",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 4,
+  "sequence": 20,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000012450,
   "result": {
@@ -211,7 +226,26 @@ type RunCompletedEvent = EventBase & {
     "referenceFiles": [
       "/opt/domain-docs/protocol.md"
     ],
-    "invokedSkills": []
+    "invokedSkills": [],
+    "usage": {
+      "run": {
+        "inputTokens": 4280,
+        "outputTokens": 312,
+        "cacheReadInputTokens": 1200,
+        "cacheCreationInputTokens": 200
+      },
+      "session": {
+        "inputTokens": 12800,
+        "outputTokens": 980,
+        "cacheReadInputTokens": 3600,
+        "cacheCreationInputTokens": 200
+      },
+      "estimatedContextTokens": 4592,
+      "maxContextTokens": 64000,
+      "autoCompactThresholdTokens": 42808,
+      "contextWarning": "none",
+      "updatedAt": 1795000012400
+    }
   }
 }
 ```
@@ -275,6 +309,18 @@ type MessageDiscardedEvent = EventBase & {
   reason: 'stream_retry' | 'content_refusal'
 }
 ```
+```json
+{
+  "type": "message.discarded",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 7,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000003950,
+  "messageIds": ["d3b07384-d113-4ec6-aaab-112233445566:a:1"],
+  "reason": "stream_retry"
+}
+```
 
 ### 5.3 工具执行事件
 
@@ -293,7 +339,7 @@ type ToolStartedEvent = EventBase & {
   "type": "tool.started",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 7,
+  "sequence": 8,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000004100,
   "toolUseId": "toolu_01XYZ",
@@ -319,7 +365,7 @@ type ToolProgressEvent = EventBase & {
   "type": "tool.progress",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 8,
+  "sequence": 9,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000006200,
   "toolUseId": "toolu_02BASH",
@@ -346,7 +392,7 @@ type ToolCompletedEvent = EventBase & {
   "type": "tool.completed",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 9,
+  "sequence": 10,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000004220,
   "toolUseId": "toolu_01XYZ",
@@ -383,7 +429,7 @@ type InteractionResolvedEvent = EventBase & {
   "type": "interaction.resolved",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 10,
+  "sequence": 11,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000005900,
   "interactionId": "req-bash-1",
@@ -391,7 +437,7 @@ type InteractionResolvedEvent = EventBase & {
   "reason": "User approved command in UI"
 }
 ```
-常见 `reason` 取值：审批响应（`kind: 'approval'` 且 `resolution: 'responded'`）中宿主提交的自定义 `reason`（`question` 类型响应无 `reason` 字段）；撤销/失效场景下的 `run_cancelled`、`session_disposed`、`runtime_crashed`、`run_ended`、`timeout`（权限等待超时配置生效时）及 `aborted`。
+常见 `reason` 取值：审批响应（`kind: 'approval'` 且 `resolution: 'responded'`）中宿主提交的自定义 `reason`（`question` 类型响应无 `reason` 字段）；撤销/失效场景下的 `run_cancelled`、`session_disposed`、`runtime_crashed`、`run_ended` 及 `aborted`（SDK 模式下权限等待默认不自动超时，由宿主通过 `cancel()` / `dispose()` 或自行计时控制）。
 
 ### 5.5 上下文、用量与诊断事件
 
@@ -408,7 +454,7 @@ type DomainKnowledgeEvent = EventBase & {
   "type": "context.domain_knowledge",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 11,
+  "sequence": 12,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001050,
   "knowledge": {
@@ -434,7 +480,7 @@ type SkillsContextEvent = EventBase & {
   "type": "context.skills",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 12,
+  "sequence": 13,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000001080,
   "skills": {
@@ -466,6 +512,22 @@ type SkillInvokedEvent = EventBase & {
   skill: InvokedSkillRef
 }
 ```
+```json
+{
+  "type": "context.skill_invoked",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 14,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000001200,
+  "skill": {
+    "name": "code-review",
+    "skillDir": "/opt/app/skills/code-review",
+    "skillFile": "/opt/app/skills/code-review/SKILL.md",
+    "trigger": "explicit"
+  }
+}
+```
 
 #### `context.compaction`
 ```ts
@@ -490,7 +552,7 @@ type CompactionEvent = EventBase & {
   "type": "context.compaction",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 13,
+  "sequence": 15,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007200,
   "compacting": false,
@@ -505,7 +567,7 @@ type CompactionEvent = EventBase & {
   }
 }
 ```
-> 自动压缩成功后，Runtime 会紧随其后立即推送一条 `phase: 'post_compact'` 的 `usage.updated`，便于进度条瞬间回落；若自动压缩连续失败达到熔断上限（3 次），`failed` 事件会标记 `circuitBroken: true`，后续跳过时发出 `phase: 'skipped'` 与 `reason: 'circuit_breaker_open'`，终态摘要同步保存在 `SessionState.lastCompaction`。
+> 自动压缩成功后，Runtime 会紧随其后立即推送一条 `phase: 'post_compact'` 的 `usage.updated`，便于进度条瞬间回落；若自动压缩连续失败达到熔断上限（3 次），`failed` 事件会标记 `circuitBroken: true`，后续跳过时发出 `phase: 'skipped'` 与 `reason: 'circuit_breaker_open'`；压缩中途被取消时发出 `phase: 'skipped'` 与 `reason: 'cancelled'`（不附带 `error`）。非 `started` 终态摘要同步保存在 `SessionState.lastCompaction`。
 
 #### `model.retry`
 ```ts
@@ -519,6 +581,23 @@ type ModelRetryEvent = EventBase & {
   errorCode?: AgentErrorCode
   errorCategory?: string
   message: string
+}
+```
+```json
+{
+  "type": "model.retry",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 16,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000007500,
+  "attempt": 1,
+  "maxRetries": 2,
+  "retryDelayMs": 1000,
+  "errorStatus": 429,
+  "errorCode": "model_rate_limited",
+  "errorCategory": "rate_limit",
+  "message": "Model request retrying (attempt=1, status=429)"
 }
 ```
 
@@ -544,7 +623,7 @@ type UsageUpdatedEvent = EventBase & {
   "type": "usage.updated",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 14,
+  "sequence": 17,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007900,
   "inputTokens": 4280,
@@ -564,7 +643,7 @@ type UsageUpdatedEvent = EventBase & {
   }
 }
 ```
-> 双轨语义：`inputTokens` / `outputTokens` / `cacheReadInputTokens` / `cacheCreationInputTokens` 是本轮各次模型请求累计服务端 token，`sessionTotals` 为本会话全周期累计；`estimatedContextTokens` / `maxContextTokens` / `autoCompactThresholdTokens` 与 `contextWarning` 用于绘制上下文水位进度条与自动压缩预警而非计费账单。最新快照同步保存在 `SessionState.usage`、`activeRun.usage` 与 `RunResult.usage`。
+> 双轨与结构提示：`inputTokens` / `outputTokens` / `cacheReadInputTokens` / `cacheCreationInputTokens` 是本轮各次模型请求累计服务端 token，`sessionTotals` 为当前会话实例（`sessionInstanceId`）内存累计（重启或 `resumeAgentSession` 后从 0 重新累计）；`estimatedContextTokens` / `maxContextTokens` / `autoCompactThresholdTokens` 与 `contextWarning` 用于绘制上下文水位进度条与自动压缩预警而非计费账单。最新快照同步保存为嵌套对象 `SessionUsageSnapshot`（`SessionState.usage`、`activeRun.usage`、`RunResult.usage`，详见 [03 § 1](03-lifecycle-and-state-machine.md#1-公开接口与状态快照定义)）。
 
 #### `diagnostic`
 ```ts
@@ -581,7 +660,7 @@ type DiagnosticEvent = EventBase & {
   "type": "diagnostic",
   "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
   "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 15,
+  "sequence": 18,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000008400,
   "level": "warn",
