@@ -596,4 +596,55 @@ describe('sessionStore multi-account userId isolation', () => {
       code: 'session_recovery_failed',
     })
   })
+
+  it('surfaces normalized and scrubbed PersistedTurn.error from failed and interrupted turn.finished records', async () => {
+    const { homeDir, workspaceRoot } = makeEnv()
+    const sessionId = 'turn-errors-history'
+    writeJournal(homeDir, workspaceRoot, sessionId, [
+      headerRecord(sessionId, workspaceRoot, 1000),
+      { type: 'turn.started', runId: 'r-ok', messageId: 'r-ok', text: 'Ok turn', seq: 2, ts: 1001 },
+      { type: 'message.completed', runId: 'r-ok', messageId: 'r-ok:a:1', role: 'assistant', text: 'All good', seq: 3, ts: 1002 },
+      { type: 'turn.finished', runId: 'r-ok', status: 'completed', contextOffset: 100, seq: 4, ts: 1003 },
+      { type: 'turn.started', runId: 'r-ptl', messageId: 'r-ptl', text: 'Too long turn', seq: 5, ts: 2001 },
+      {
+        type: 'turn.finished',
+        runId: 'r-ptl',
+        status: 'failed',
+        errorCode: 'invalid_request',
+        errorMessage: 'Prompt is too long (Bearer sk-history-secret-999)',
+        seq: 6,
+        ts: 2002,
+      },
+      { type: 'turn.started', runId: 'r-crash', messageId: 'r-crash', text: 'Interrupted turn', seq: 7, ts: 3001 },
+      {
+        type: 'turn.finished',
+        runId: 'r-crash',
+        status: 'interrupted',
+        errorMessage: 'Runtime terminated unexpectedly',
+        seq: 8,
+        ts: 3002,
+      },
+    ])
+
+    const page = await readSessionMessages({ sessionId, limitTurns: 10 }, { homeDir })
+    expect(page.turns).toHaveLength(3)
+    expect(page.turns[0]?.error).toBeUndefined()
+    expect(page.turns[1]).toMatchObject({
+      runId: 'r-ptl',
+      status: 'failed',
+      error: {
+        code: 'context_length_exceeded',
+      },
+    })
+    expect(page.turns[1]?.error?.message).toContain('Prompt is too long')
+    expect(page.turns[1]?.error?.message).not.toContain('sk-history-secret-999')
+    expect(page.turns[2]).toMatchObject({
+      runId: 'r-crash',
+      status: 'interrupted',
+      error: {
+        code: 'runtime_crashed',
+        message: 'Runtime terminated unexpectedly',
+      },
+    })
+  })
 })

@@ -228,6 +228,10 @@ function forwardEventToRenderer(event: AgentEvent): void {
       text: event.text,
       runId: event.runId,
     })
+  } else if (event.type === 'message.discarded') {
+    for (const id of event.messageIds) {
+      liveChat.history.delete(id)
+    }
   } else if (event.type === 'run.completed' && event.result.status !== 'completed') {
     liveChat.history.set(`status-${event.runId}`, {
       id: `status-${event.runId}`,
@@ -267,13 +271,14 @@ function captureSessionView(): SessionView {
 
 function historyRecords(turns: PersistedTurn[]): Map<string, ChatRecord> {
   const records = new Map<string, ChatRecord>()
-  for (const { runId, status, messages } of turns) {
+  for (const { runId, status, messages, error } of turns) {
     for (const { messageId: id, role, text } of messages) {
       records.set(id, { id, role, text, runId })
     }
     if (status !== 'completed') {
       const id = `status-${runId}`
-      records.set(id, { id, role: 'system', text: `历史轮次状态: ${status}`, runId, status })
+      const detail = error ? ` ([${error.code}] ${error.message})` : ''
+      records.set(id, { id, role: 'system', text: `历史轮次状态: ${status}${detail}`, runId, status })
     }
   }
   return records
@@ -687,8 +692,8 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     // A rejected admission settles the old page's IPC promise without a live event.
     sessionState.persistence.mode = 'create_or_resume'
     sessionState.activeRun = {
-      runId: 'unadmitted-smoke-run', status: 'running', assistantMessages: [],
-      activeTools: [], compacting: false, pendingInteractions: [], invokedSkills: [],
+      runId: 'unadmitted-smoke-run', status: 'admitting', phase: 'admitting', assistantMessages: [],
+      activeTools: [], compacting: false, pendingInteractions: [], referenceFiles: [], invokedSkills: [],
     }
   }
   await reload()

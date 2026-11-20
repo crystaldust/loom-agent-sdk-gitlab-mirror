@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.3.1 开发与对接文档
+# Loom Agent SDK 0.4.0 开发与对接文档
 
 `@loom/agent-sdk` 是面向 Electron 主进程与 Node.js（>= 20.0.0）宿主的本机 Agent SDK。宿主通过公开 API 创建并持有会话，SDK 为每个会话启动独占的本机 Runtime 子进程，由 Runtime 直连 Anthropic Messages 兼容模型端点并执行受控工具（含按 `skillsDirs` 按需启用的只读 `Skill` 工具）；同时提供免 Runtime 的只读历史会话管理、本地技能枚举（`listSkills`）与可选多账户隔离能力。
 
@@ -35,13 +35,13 @@ flowchart LR
 |---|---|---|
 | 01 架构与交付 | [架构、平台与交付打包](integration/01-overview-and-architecture.md) | 进程边界、责任矩阵、三平台交付物、安装包校验、external 与 asarUnpack、寻址规则 |
 | 02 初始化与配置 | [初始化、配置项与环境隔离](integration/02-initialization-and-configuration.md) | createAgentSession 启动流、SessionOptions（含 skillsDirs）、ModelConfig、请求净化与子进程环境隔离 |
-| 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | 单会话托管、send/run/getState/cancel/dispose 与崩溃自保 |
-| 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 与 run 的输入约束（含显式 skill 触发）、RunResult（含 invokedSkills）与 submit_result 校验自愈 |
-| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 15 种事件、轮次时序和快照与实时事件的衔接 |
+| 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | 单会话托管、closing 过渡态、RunPhase 细粒度阶段、send/run(含 AbortSignal)/subscribe/getState/cancel/dispose 与崩溃自保 |
+| 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 与 run 的输入约束（含显式 skill 触发与 AbortSignal）、RunResult（含 invokedSkills、usage、persistenceError）与 submit_result 校验自愈 |
+| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 20 种事件（含全周期压缩、阶段推进、流式撤回、结构化重试与持久化锁状态）、轮次时序和快照与实时事件的衔接 |
 | 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个基础工具与受控 Skill 工具、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
 | 08 行业资料 | [本机行业资料目录集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫、referenceFiles 与 skillsDirs 分工对比 |
-| 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 18 个 AgentErrorCode 分组速查、错误双通道、凭证脱敏与常见故障排查 |
+| 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 22 个 AgentErrorCode 分组速查、isRetryableErrorCode、错误双通道、凭证与 stderrTail 脱敏与常见故障排查 |
 | 10 Electron 与验收 | [Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md) | 主进程/Preload 安全接线、历史与多账户 IPC 通道、渲染层恢复与上线验收清单 |
 | 11 历史与账户隔离 | [会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) | listSessions、getSessionMessages 游标分页、resume_only、userId 隔离与实时流合并 |
 
@@ -56,12 +56,12 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.3.1.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
+| loom-agent-sdk-0.4.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 11 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.3.1.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts
@@ -75,6 +75,7 @@ import {
   deletePersistedSession,
   listSkills,
   AgentSdkError,
+  isRetryableErrorCode,
   APP_SERVER_PROTOCOL_VERSION,
 } from '@loom/agent-sdk'
 ```
@@ -90,6 +91,7 @@ const {
   deletePersistedSession,
   listSkills,
   AgentSdkError,
+  isRetryableErrorCode,
   APP_SERVER_PROTOCOL_VERSION,
 } = require('@loom/agent-sdk')
 ```
@@ -231,7 +233,7 @@ export async function resumeLatestForAlice(
 
 | 维度 | 核心规则 |
 |---|---|
-| 公开操作 | createAgentSession、resumeAgentSession、createSessionManager、历史管理 API 与 listSkills，现有会话支持 send、run、getState、respond、cancel、dispose |
+| 公开操作 | createAgentSession、resumeAgentSession、createSessionManager、历史管理 API、listSkills 与 isRetryableErrorCode，现有会话支持 send、run（可选 AbortSignal）、subscribe、getState、respond、cancel、dispose |
 | 会话并发 | 同一账户空间内同一 sessionId 由 OS 排他锁跨进程保护。单会话同一时刻仅允许一个在途轮次 |
 | 凭证隔离 | apiKey 仅通过本地管道注入 Runtime 内存，绝不写入子进程环境变量、事件流、日志或诊断正文；严禁向渲染层下发原始密钥 |
 | 工具范围 | 8 个固定基础工具（Read、Glob、Grep、Edit、Write、Bash[Windows 暂禁用]、AskUserQuestion、submit_result）+ 显式配置 skillsDirs 时按需开放只读 Skill 工具 |

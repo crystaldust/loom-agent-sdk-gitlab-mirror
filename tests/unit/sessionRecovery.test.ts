@@ -332,6 +332,7 @@ describe('SessionOwner journal persistence contracts, lease, crash recovery, and
         mode: 'create_or_resume',
         restored: false,
         restoredMessageCount: 0,
+        locked: false,
       })
       await session.dispose()
 

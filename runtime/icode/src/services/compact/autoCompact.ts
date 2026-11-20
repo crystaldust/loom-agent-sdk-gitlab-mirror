@@ -1,6 +1,8 @@
 import { feature } from 'bun:bundle'
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getSdkBetas } from '../../bootstrap/state.js'
+import { currentThreadId } from '../../bootstrap/threadContext.js'
+import { getDirectProviderThreadState, isDirectProviderMode } from '../../cli/directProviderState.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
@@ -189,7 +191,7 @@ export function buildTokenUsageSnapshot(
  *   totalMs≈0/outputChars=0 的幽灵 ModelCall，被 result 立即关闭，污染 timing 统计）
  * 旧 binary 不带 phase：消费方按 pre_call 处理（即旧行为，向后兼容）。
  */
-export type TokenUsagePhase = 'pre_call' | 'turn_end'
+export type TokenUsagePhase = 'pre_call' | 'post_compact' | 'turn_end'
 
 /**
  * wire 格式的扁平 token_usage 帧（顶层 current/threshold）。
@@ -446,14 +448,33 @@ export async function autoCompactIfNeeded(
   // Circuit breaker: stop retrying after N consecutive failures.
   // Without this, sessions where context is irrecoverably over the limit
   // hammer the API with doomed compaction attempts on every turn.
+  const model = toolUseContext.options.mainLoopModel
   if (
     tracking?.consecutiveFailures !== undefined &&
     tracking.consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
   ) {
+    if (isDirectProviderMode()) {
+      const dpState = getDirectProviderThreadState(currentThreadId())
+      if (
+        dpState &&
+        !dpState.compactionCircuitBreakerNotifiedThisTurn &&
+        (await shouldAutoCompact(messages, model, querySource, snipTokensFreed))
+      ) {
+        dpState.compactionCircuitBreakerNotifiedThisTurn = true
+        dpState.emit?.({
+          type: 'compaction_status',
+          phase: 'skipped',
+          trigger: 'auto',
+          preTokens: tokenCountWithEstimation(messages),
+          reason: 'circuit_breaker_open',
+          consecutiveFailures: tracking.consecutiveFailures,
+          circuitBroken: true,
+        })
+      }
+    }
     return { wasCompacted: false }
   }
 
-  const model = toolUseContext.options.mainLoopModel
   const shouldCompact = await shouldAutoCompact(
     messages,
     model,
@@ -521,19 +542,47 @@ export async function autoCompactIfNeeded(
       consecutiveFailures: 0,
     }
   } catch (error) {
-    if (!hasExactErrorMessage(error, ERROR_MESSAGE_USER_ABORT)) {
+    const isAborted =
+      hasExactErrorMessage(error, ERROR_MESSAGE_USER_ABORT) ||
+      toolUseContext.abortController.signal.aborted
+    if (!isAborted) {
       logError(error)
     }
     // Increment consecutive failure count for circuit breaker.
     // The caller threads this through autoCompactTracking so the
     // next query loop iteration can skip futile retry attempts.
     const prevFailures = tracking?.consecutiveFailures ?? 0
-    const nextFailures = prevFailures + 1
-    if (nextFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES) {
+    const nextFailures = isAborted ? prevFailures : prevFailures + 1
+    const circuitBroken = nextFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+    if (circuitBroken) {
       logForDebugging(
         `autocompact: circuit breaker tripped after ${nextFailures} consecutive failures — skipping future attempts this session`,
         { level: 'warn' },
       )
+    }
+    if (isDirectProviderMode()) {
+      const errMsg = error instanceof Error ? error.message : String(error)
+      const lower = errMsg.toLowerCase()
+      const errorCode = lower.includes('prompt is too long')
+        ? 'context_length_exceeded'
+        : lower.includes('401') || lower.includes('authentication')
+          ? 'model_auth_error'
+          : lower.includes('429') || lower.includes('rate limit')
+            ? 'model_rate_limited'
+            : lower.includes('timeout') || lower.includes('timed out')
+              ? 'model_timeout'
+              : 'model_request_error'
+      getDirectProviderThreadState(currentThreadId())?.emit?.({
+        type: 'compaction_status',
+        phase: 'failed',
+        trigger: 'auto',
+        preTokens: tokenCountWithEstimation(messages),
+        ...(isAborted
+          ? { reason: 'cancelled' }
+          : { errorCode, errorMessage: errMsg }),
+        consecutiveFailures: nextFailures,
+        circuitBroken,
+      })
     }
     return { wasCompacted: false, consecutiveFailures: nextFailures }
   }

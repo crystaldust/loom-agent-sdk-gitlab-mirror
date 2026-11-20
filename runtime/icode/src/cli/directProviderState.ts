@@ -44,6 +44,7 @@ export interface DirectProviderThreadState {
   emit?: (event: Record<string, unknown>) => void
   unresolvedSubmitError?: string
   turnFatalError?: { code?: string; message?: string }
+  compactionCircuitBreakerNotifiedThisTurn?: boolean
 }
 
 const threadStates = new Map<string, DirectProviderThreadState>()

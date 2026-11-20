@@ -45,7 +45,11 @@ import {
   type OpenJournalOptions,
 } from './sessionJournal.js'
 import { SessionRecoveryError } from './threadRecovery.js'
-import { SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS } from '../../../../src/protocol/v1.js'
+import {
+  SDK_SERVER_CAPABILITY_JOURNAL,
+  SDK_SERVER_CAPABILITY_OBSERVABILITY,
+  SDK_SERVER_CAPABILITY_SKILLS,
+} from '../../../../src/protocol/v1.js'
 
 /**
  * Phase 6 / Phase 2c：app-server daemon 控制面（北极星多会话）。
@@ -313,7 +317,12 @@ export async function runAppServerDispatch(
               version: options.serverVersion ?? '0.0.0',
             },
             capabilities: isDirectProviderMode()
-              ? ['thread-api', SDK_SERVER_CAPABILITY_JOURNAL, SDK_SERVER_CAPABILITY_SKILLS]
+              ? [
+                  'thread-api',
+                  SDK_SERVER_CAPABILITY_JOURNAL,
+                  SDK_SERVER_CAPABILITY_SKILLS,
+                  SDK_SERVER_CAPABILITY_OBSERVABILITY,
+                ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
           if (isDirectProviderMode()) directInitialized = true

@@ -322,6 +322,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       mode: 'create_or_resume',
       restored: false,
       restoredMessageCount: 0,
+      locked: false,
     })
 
     await session1.send({ text: 'Read note-a and note-b in session 1.' })
@@ -480,6 +481,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       mode: 'resume_only',
       restored: true,
       restoredMessageCount: 0,
+      locked: false,
     })
     await s2.dispose()
   })
@@ -1668,6 +1670,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       mode: 'resume_only',
       restored: true,
       restoredMessageCount: 2,
+      locked: false,
     })
     const auditRun = await aliceResumed.send({ text: 'Alice cross-account audit' })
     const auditDone = await waitForEvent(

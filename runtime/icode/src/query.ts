@@ -151,6 +151,8 @@ import {
 } from './bootstrap/state.js'
 import { createBudgetTracker, checkTokenBudget } from './query/tokenBudget.js'
 import { count } from './utils/array.js'
+import { currentThreadId } from './bootstrap/threadContext.js'
+import { getDirectProviderThreadState, isDirectProviderMode } from './cli/directProviderState.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const snipModule = feature('HISTORY_SNIP')
@@ -899,7 +901,11 @@ async function* queryLoop(
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
               for (const msg of assistantMessages) {
-                yield { type: 'tombstone' as const, message: msg }
+                yield {
+                  type: 'tombstone' as const,
+                  message: msg,
+                  discardReason: streamingFallbackOccured ? 'stream_retry' : 'content_refusal',
+                } as unknown as Message
               }
               logEvent('tengu_orphaned_messages_tombstoned', {
                 orphanedMessageCount: assistantMessages.length,
@@ -1510,6 +1516,14 @@ async function* queryLoop(
         }
 
         if (maxOutputTokensRecoveryCount < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
+          if (isDirectProviderMode()) {
+            getDirectProviderThreadState(currentThreadId())?.emit?.({
+              type: 'run_recovery',
+              kind: 'max_output_tokens',
+              attempt: maxOutputTokensRecoveryCount + 1,
+              maxAttempts: MAX_OUTPUT_TOKENS_RECOVERY_LIMIT,
+            })
+          }
           const recoveryMessage = createUserMessage({
             content:
               `Output token limit hit. Resume directly — no apology, no recap of what you were doing. ` +

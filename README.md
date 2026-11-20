@@ -10,10 +10,10 @@
 # Linux / macOS 分别校验摘要后本地安装
 sha256sum -c SHA256SUMS        # Linux
 shasum -a 256 -c SHA256SUMS     # macOS
-npm install ./loom-agent-sdk-0.3.1.tgz
+npm install ./loom-agent-sdk-0.4.0.tgz
 ```
 
-Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.3.1.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.3.1.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
+Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.4.0.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.4.0.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
 
 ## 快速开始
 
@@ -100,10 +100,10 @@ void main()
 
 ### 包根导出与历史查询入口
 
-- **ESM / TS**：`import { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } from '@loom/agent-sdk'`
-- **CommonJS**：`const { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, APP_SERVER_PROTOCOL_VERSION } = require('@loom/agent-sdk')`
+- **ESM / TS**：`import { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, isRetryableErrorCode, APP_SERVER_PROTOCOL_VERSION } from '@loom/agent-sdk'`
+- **CommonJS**：`const { createAgentSession, resumeAgentSession, createSessionManager, listSessions, getSessionMessages, hasPersistedSession, deletePersistedSession, listSkills, AgentSdkError, isRetryableErrorCode, APP_SERVER_PROTOCOL_VERSION } = require('@loom/agent-sdk')`
 
-`session.run()` 直接返回单轮结果，`session.send()` 返回接纳后的 `runId` 供交互式 UI 使用。Electron 主进程可用 `createSessionManager()` 管理单个活跃会话。续聊时通过 `resumeAgentSession()` 或 `manager.resumeSession()` 一次取得会话与历史首页。
+`session.run(input, { signal })` 直接返回单轮结果并支持 `AbortSignal` 取消，`session.send()` 返回接纳后的 `runId` 供交互式 UI 使用，`session.subscribe()` 支持多监听器订阅。Electron 主进程可用 `createSessionManager()` 管理单个活跃会话。续聊时通过 `resumeAgentSession()` 或 `manager.resumeSession()` 一次取得会话与历史首页。
 
 ## Electron 打包两项硬规定
 

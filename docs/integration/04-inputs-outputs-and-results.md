@@ -17,8 +17,12 @@ export interface RunInput {
   skill?: string | SkillInvocationInput
 }
 
+export interface RunOptions {
+  signal?: AbortSignal
+}
+
 // AgentSession['send']: (input: RunInput) => Promise<{ runId: string }>
-// AgentSession['run']:  (input: RunInput) => Promise<RunResult>
+// AgentSession['run']:  (input: RunInput, options?: RunOptions) => Promise<RunResult>
 ```
 
 | 规则项 | 行为说明 |
@@ -57,6 +61,11 @@ export interface RunResult {
   files: ArtifactFileRef[]
   referenceFiles: string[]
   invokedSkills: InvokedSkillRef[]
+  usage?: SessionUsageSnapshot
+  persistenceError?: {
+    code: 'session_persistence_failed'
+    message: string
+  }
   error?: {
     code: AgentErrorCode
     message: string
@@ -67,12 +76,14 @@ export interface RunResult {
 | 字段 | 类型 | 语义与生成规则 |
 |---|---|---|
 | runId | string | 对应 send() 返回的唯一 Run 标识（UUID） |
-| status | 联合字面量 | 本轮唯一终态：completed（正常完成）、failed（业务/模型/协议/提交校验失败）、cancelled（cancel 成功中止）、interrupted（dispose 或 Runtime 崩溃中断） |
-| text | string | 助手最终文本回复；优先取最后一条 message.completed 的完整文本，若未完成则回退到已收到的 message.delta 累积拼接文本 |
+| status | 联合字面量 | 本轮唯一终态：completed（正常完成）、failed（业务/模型/协议/提交校验失败）、cancelled（cancel 或 AbortSignal 成功中止）、interrupted（dispose 或 Runtime 崩溃中断） |
+| text | string | 助手最终文本回复；优先取最后一条未被撤回的 message.completed 完整文本，若未完成则回退到剩余 message.delta 累积拼接文本（系统报错不再混入正文） |
 | data | unknown | 可选的结构化业务 JSON；仅当本轮通过了 submit_result 校验且传入 data 时存在 |
 | files | ArtifactFileRef[] | 本轮通过 submit_result 提交并校验通过的本机产物文件引用；注意仅当 status === 'completed' 时保留，其余终态一律为空数组 [] |
 | referenceFiles | string[] | 本轮期间 Agent 实际通过 Read 工具读取过的 domainKnowledgeDir 内 Markdown 文件真实绝对路径（按首次读取顺序去重） |
 | invokedSkills | InvokedSkillRef[] | 本轮实际激活的本地技能记录数组（含 name、skillDir、skillFile 与 trigger 为 model 或 explicit，按 (name, trigger) 首次调用顺序去重）；未配置或未调用时为空数组 [] |
+| usage | SessionUsageSnapshot | 可选的本轮及会话累计用量与上下文水位快照（含 cache token、自动压缩阈值与预警等级） |
+| persistenceError | 对象 | 可选的持久化写盘失败详情；若本轮推理已得出回复但日志写入或 fsync 失败，仍保留本轮状态并通过此字段同步提示会话已进入持久化只读锁定 |
 | error | 对象 | 仅在非正常完成（如 failed、interrupted）且存在错误时提供，含 AgentErrorCode 与已脱敏的错误消息 |
 
 ### 消费铁律

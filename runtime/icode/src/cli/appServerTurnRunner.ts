@@ -1141,7 +1141,9 @@ export function createProductionTurnRunner(
       getAppState: () => session.store.getState(),
       setAppState: session.store.setState,
       setSDKStatus: (status) => {
-        emit(threadId, { type: 'session_status', status } as unknown as TurnEvent)
+        if (!isDirectProviderMode()) {
+          emit(threadId, { type: 'session_status', status } as unknown as TurnEvent)
+        }
       },
       abortController,
       agents,
@@ -1670,6 +1672,7 @@ export function createProductionTurnRunner(
       dpState.unresolvedSubmitError = undefined
       dpState.turnFatalError = undefined
       dpState.activeSkillCatalog = undefined
+      dpState.compactionCircuitBreakerNotifiedThisTurn = false
     }
     mcpPoolDisposer.beginUse()
     try {

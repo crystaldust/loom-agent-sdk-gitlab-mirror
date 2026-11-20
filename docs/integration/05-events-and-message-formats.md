@@ -1,6 +1,6 @@
 # 05. 事件流、消息格式与流式协议
 
-本章说明 `SessionOptions.onEvent` 的投递契约、15 种事件、轮次时序，以及历史、快照和实时增量的衔接。
+本章说明 `SessionOptions.onEvent` 与 `session.subscribe()` 的投递契约、20 种事件、轮次时序，以及历史、快照和实时增量的衔接。
 
 ## 1. 事件投递契约与基础结构
 
@@ -18,31 +18,36 @@ export interface EventBase {
 
 事件按以下规则投递。
 
-1. **先更新权威状态，再触发回调**：`SessionOwner` 先更新内存状态（确保回调内调用 `session.getState()` 即看到新值），再通过 `structuredClone(event)` 投递隔离拷贝。
-2. **回调异常隔离**：`onEvent` 同步异常会被捕获并记录到 `console.error`，不会打断模型执行或重跑；若宿主发起异步写盘或 IPC 发送，需自行处理 Promise 异常避免阻塞。
+1. **先更新权威状态，再触发回调**：`SessionOwner` 先更新内存状态（确保回调内调用 `session.getState()` 即看到新值），再向构造期 `onEvent` 及所有通过 `session.subscribe()` 注册的监听器分别投递独立的 `structuredClone(event)` 隔离拷贝。
+2. **回调异常隔离**：任意监听器的同步异常都会被捕获并记录到 `console.error`，不会打断模型执行或其他订阅者；若宿主发起异步写盘或 IPC 发送，需自行处理 Promise 异常避免阻塞。
 3. **唯一终态**：每条已接纳的轮次触发一次 `run.completed`。`run()` 返回该事件对应的结果。
-4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致。
-5. **实例内排序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增，`getState().sequence` 是该快照的事件衔接位置。
+4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致；被流式重试撤回的消息通过 `message.discarded` 按同一 `messageId` 通知清理。
+5. **实例内排序与首帧保序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增，`session.state(ready)` 恒为 `sequence === 1`；`getState().sequence` 是该快照的事件衔接位置。
 
-## 2. 15 种 `AgentEvent` 速查矩阵
+## 2. 20 种 `AgentEvent` 速查矩阵
 
 | 分组 | 事件 type | 触发时机 | 前端核心动作 |
 |---|---|---|---|
-| 生命周期 | session.state | 就绪（下一 tick）、崩溃或 dispose 完成 | 更新 ready/unavailable/closed 状态；unavailable 需弹窗提示重建 |
-| 生命周期 | run.state | 任务接纳（started）、挂起或进入取消 | 更新运行态，started 携带已接纳用户消息 |
-| 生命周期 | run.completed | 每条 Run 唯一终态（成功/失败/取消/中断） | 清理运行态与活跃工具；仅 status 为 completed 时交付 data/files |
+| 生命周期 | session.state | 就绪（恒为 sequence 1）、进入 closing、崩溃（unavailable）或 dispose 完成（closed） | 更新 ready/closing/unavailable/closed 状态；unavailable 结合 error 提示重建 |
+| 生命周期 | session.persistence | 持久化日志写入或 fsync 失败触发会话只读锁定时 | 标记当前会话持久化只读锁定，提示排查磁盘后关闭再恢复 |
+| 生命周期 | run.state | 任务接纳（started）、挂起（waiting_input / waiting_approval）、交互清空恢复（running）或进入取消（cancelling） | 更新运行控制流状态，started 携带已接纳用户消息 |
+| 生命周期 | run.phase | 运行期细粒度阶段变化（含 preparing_tool 字节进度、retrying_model、recovering_output、compacting 等） | 驱动状态栏文案、防卡死感知与工具构造进度展示 |
+| 生命周期 | run.completed | 每条 Run 唯一终态（成功/失败/取消/中断） | 清理运行态与活跃工具；仅 status 为 completed 时交付 data/files，同步检查 persistenceError |
 | 正文消息 | message.delta | 助手文本流式合并增量推送 | 按 messageId 追加或创建气泡；绝不能替代 message.completed |
-| 正文消息 | message.completed | 单条助手文本块结束时的权威全文 | 按 messageId 覆盖最终正文（兜底合帧尾片，防止字尾缺失） |
+| 正文消息 | message.completed | 单条助手文本块结束时的权威全文（不含系统 API 报错正文） | 按 messageId 覆盖最终正文（兜底合帧尾片，防止字尾缺失） |
+| 正文消息 | message.discarded | 流式重试或内容拒绝触发内核撤回孤儿文本块时 | 按 messageIds 移除已渲染的废弃气泡，避免残留半截文本 |
 | 工具执行 | tool.started | 单个工具入参解析完成准备执行 | 按 toolUseId 创建工具卡片并展示入参 |
 | 工具执行 | tool.progress | 目前仅 Bash 工具标准输出增量推送 | 按 toolUseId 追加控制台输出 |
 | 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功/失败并展示 <= 1000 字符纯文本预览 |
 | 人机交互 | interaction.requested | 需要提问（question）或审批（approval） | 以 interactionId 登记并展示交互卡片 |
-| 人机交互 | interaction.resolved | 交互已回填、被取消、过期或超时撤销 | 按 interactionId 立即关闭卡片；无剩余挂起项时恢复运行态 |
+| 人机交互 | interaction.resolved | 交互已回填、被取消、过期或超时撤销 | 按 interactionId 立即关闭卡片；若所有挂起项清空紧随其后会收到 run.state(running) |
 | 上下文与诊断 | context.domain_knowledge | 每次 send()/run() 模型请求前目录预扫完毕 | 展示资料加载状态或异常告警 |
 | 上下文与诊断 | context.skills | 配置 skillsDirs 时每次 send()/run() 模型请求前目录重扫完毕 | 展示可用技能清单、告警或目录异常 |
-| 上下文与诊断 | context.compaction | 自动上下文压缩开始或结束 | compacting 为 true 时显示「正在压缩上下文…」提示 |
-| 上下文与诊断 | usage.updated | 每轮模型响应 message_stop 及 Run 结束前 | 更新输入输出累计 token 与本地上下文占用进度条 |
-| 上下文与诊断 | diagnostic | API 重试（如 429）、root 无沙盒权限降级或异常诊断通知 | 记录脱敏诊断日志，按需弱提示重试或权限降级告警 |
+| 上下文与诊断 | context.skill_invoked | 显式触发或模型调用 Skill 工具激活本地技能时实时发出 | 即时展示当前已激活的技能标识与触发来源 |
+| 上下文与诊断 | context.compaction | 自动压缩开始、成功、失败或命中连续失败熔断跳过时 | 按 phase 展示压缩进度、压缩前后 token 变化、失败告警或熔断提示 |
+| 上下文与诊断 | model.retry | 模型请求命中可重试异常（如 429 或断流）并准备退避重试时 | 展示第 N/M 次重试与退避倒计时 |
+| 上下文与诊断 | usage.updated | 每次模型调用前（pre_call）、响应结束（message_stop）、压缩后（post_compact）及轮次结束（turn_end） | 更新本轮与会话累计 token（含 cache token）、动态压缩阈值与上下文预警进度条 |
+| 上下文与诊断 | diagnostic | API 重试兼容告警、权限降级、崩溃 stderrTail（脱敏有界 details）或内部异常诊断 | 记录脱敏诊断日志供排障与审计 |
 
 ## 3. 典型 Run 完整事件时序
 
@@ -85,7 +90,7 @@ export interface EventBase {
 ```ts
 type SessionStateEvent = EventBase & {
   type: 'session.state'
-  state: 'ready' | 'closed' | 'unavailable'
+  state: 'ready' | 'closing' | 'closed' | 'unavailable'
   error?: { code: AgentErrorCode; message: string }
 }
 ```
@@ -115,13 +120,48 @@ type SessionStateEvent = EventBase & {
 }
 ```
 
+#### `session.persistence`
+```ts
+type SessionPersistenceEvent = EventBase & {
+  type: 'session.persistence'
+  locked: boolean
+  error?: { code: 'session_persistence_failed'; message: string }
+}
+```
+
 #### `run.state`
 ```ts
 type RunStateEvent = EventBase & {
   type: 'run.state'
   runId: string
-  status: 'started' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+  status: 'started' | 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
   userMessage?: { messageId: string; text: string } // Only carried by started
+}
+```
+
+#### `run.phase`
+```ts
+type RunPhaseEvent = EventBase & {
+  type: 'run.phase'
+  runId: string
+  phase: RunPhase
+  detail?: RunPhaseDetail
+}
+```
+```json
+{
+  "type": "run.phase",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 4,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000001800,
+  "phase": "preparing_tool",
+  "detail": {
+    "toolUseId": "toolu_01WRITE",
+    "toolName": "Write",
+    "inputBytes": 8192
+  }
 }
 ```
 ```json
@@ -221,6 +261,18 @@ type MessageCompletedEvent = EventBase & {
   "timestamp": 1795000003890,
   "messageId": "d3b07384-d113-4ec6-aaab-112233445566:a:1",
   "text": "当前工作区包含以下模块：src/、tests/ 与 docs/。"
+}
+```
+
+#### `message.discarded`
+当流式输出触发自动重发或内容安全拒绝撤回孤儿文本块时发出。宿主应按 `messageIds` 删除已渲染的废弃气泡，避免界面与最终 `RunResult.text` 或历史记录不一致。
+
+```ts
+type MessageDiscardedEvent = EventBase & {
+  type: 'message.discarded'
+  runId: string
+  messageIds: string[]
+  reason: 'stream_retry' | 'content_refusal'
 }
 ```
 
@@ -406,12 +458,31 @@ type SkillsContextEvent = EventBase & {
 }
 ```
 
+#### `context.skill_invoked`
+```ts
+type SkillInvokedEvent = EventBase & {
+  type: 'context.skill_invoked'
+  runId: string
+  skill: InvokedSkillRef
+}
+```
+
 #### `context.compaction`
 ```ts
 type CompactionEvent = EventBase & {
   type: 'context.compaction'
-  runId: string
+  runId?: string
   compacting: boolean
+  phase: 'started' | 'completed' | 'failed' | 'skipped'
+  trigger: 'auto' | 'manual'
+  preTokens?: number
+  postTokens?: number
+  ptlTruncatedAttempts?: number
+  usage?: CompactionUsage
+  reason?: 'circuit_breaker_open' | 'not_enough_messages' | 'cancelled'
+  error?: { code: AgentErrorCode; message: string }
+  consecutiveFailures?: number
+  circuitBroken?: boolean
 }
 ```
 ```json
@@ -422,7 +493,32 @@ type CompactionEvent = EventBase & {
   "sequence": 13,
   "runId": "d3b07384-d113-4ec6-aaab-112233445566",
   "timestamp": 1795000007200,
-  "compacting": true
+  "compacting": false,
+  "phase": "completed",
+  "trigger": "auto",
+  "preTokens": 46200,
+  "postTokens": 11400,
+  "usage": {
+    "inputTokens": 1100,
+    "outputTokens": 180,
+    "cacheReadInputTokens": 320
+  }
+}
+```
+> 自动压缩成功后，Runtime 会紧随其后立即推送一条 `phase: 'post_compact'` 的 `usage.updated`，便于进度条瞬间回落；若自动压缩连续失败达到熔断上限（3 次），`failed` 事件会标记 `circuitBroken: true`，后续跳过时发出 `phase: 'skipped'` 与 `reason: 'circuit_breaker_open'`，终态摘要同步保存在 `SessionState.lastCompaction`。
+
+#### `model.retry`
+```ts
+type ModelRetryEvent = EventBase & {
+  type: 'model.retry'
+  runId: string
+  attempt: number
+  maxRetries?: number
+  retryDelayMs?: number
+  errorStatus?: number | null
+  errorCode?: AgentErrorCode
+  errorCategory?: string
+  message: string
 }
 ```
 
@@ -433,8 +529,14 @@ type UsageUpdatedEvent = EventBase & {
   runId: string
   inputTokens: number
   outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
   estimatedContextTokens: number
   maxContextTokens: number
+  autoCompactThresholdTokens?: number
+  contextWarning: 'none' | 'approaching' | 'critical'
+  phase?: 'pre_call' | 'message_stop' | 'post_compact' | 'turn_end'
+  sessionTotals: TokenUsageCounters
 }
 ```
 ```json
@@ -447,11 +549,22 @@ type UsageUpdatedEvent = EventBase & {
   "timestamp": 1795000007900,
   "inputTokens": 4280,
   "outputTokens": 312,
+  "cacheReadInputTokens": 1200,
+  "cacheCreationInputTokens": 200,
   "estimatedContextTokens": 4592,
-  "maxContextTokens": 64000
+  "maxContextTokens": 64000,
+  "autoCompactThresholdTokens": 42808,
+  "contextWarning": "none",
+  "phase": "message_stop",
+  "sessionTotals": {
+    "inputTokens": 12800,
+    "outputTokens": 980,
+    "cacheReadInputTokens": 3600,
+    "cacheCreationInputTokens": 200
+  }
 }
 ```
-> 双轨语义：`inputTokens` / `outputTokens` 是本轮各次模型请求累计服务端 token；`estimatedContextTokens` / `maxContextTokens` 是本地上下文占用估算与窗口上限，用于绘制进度条而非计费账单。
+> 双轨语义：`inputTokens` / `outputTokens` / `cacheReadInputTokens` / `cacheCreationInputTokens` 是本轮各次模型请求累计服务端 token，`sessionTotals` 为本会话全周期累计；`estimatedContextTokens` / `maxContextTokens` / `autoCompactThresholdTokens` 与 `contextWarning` 用于绘制上下文水位进度条与自动压缩预警而非计费账单。最新快照同步保存在 `SessionState.usage`、`activeRun.usage` 与 `RunResult.usage`。
 
 #### `diagnostic`
 ```ts
@@ -460,6 +573,7 @@ type DiagnosticEvent = EventBase & {
   level: 'info' | 'warn' | 'error'
   code?: AgentErrorCode
   message: string
+  details?: Record<string, unknown>
 }
 ```
 ```json
@@ -472,9 +586,14 @@ type DiagnosticEvent = EventBase & {
   "timestamp": 1795000008400,
   "level": "warn",
   "code": "model_rate_limited",
-  "message": "Model request retrying (attempt=1, status=429)"
+  "message": "Model request retrying (attempt=1, status=429)",
+  "details": {
+    "attempt": 1,
+    "errorStatus": 429
+  }
 }
 ```
+> Runtime 意外崩溃且子进程产生非空 `stderr` 时，SDK 会在发出 `session.state(unavailable)` 前附加一条 `code: 'runtime_crashed'` 的 `diagnostic(error)`，并在 `details` 中携带已脱敏、末尾截断至 4096 字符的 `stderrTail`、`exitCode` 与 `signal`。
 
 ---
 

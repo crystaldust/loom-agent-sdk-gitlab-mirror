@@ -4,7 +4,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { AgentSdkError } from './errors.js'
+import { AgentSdkError, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
 import {
   ACCOUNT_KEY_PATTERN,
   computeProjectKey,
@@ -601,6 +601,15 @@ export function readAccountSessionMessages(
     const oldestTurn = collectedOrder[0]!
     const turns: PersistedTurn[] = collectedOrder.map((t) => {
       t.messages.sort((a, b) => a.seq - b.seq)
+      const error =
+        t.finished &&
+        (t.finished.status === 'failed' || t.finished.status === 'interrupted') &&
+        (t.finished.errorCode !== undefined || t.finished.errorMessage !== undefined)
+          ? {
+              code: mapRuntimeErrorCode(t.finished.errorCode, t.finished.errorMessage),
+              message: scrubApiKey(t.finished.errorMessage ?? `Run ${t.finished.status}`),
+            }
+          : undefined
       return {
         runId: t.runId,
         status: t.finished ? t.finished.status : 'pending',
@@ -610,6 +619,7 @@ export function readAccountSessionMessages(
           text,
           timestamp,
         })),
+        ...(error ? { error } : {}),
       }
     })
 

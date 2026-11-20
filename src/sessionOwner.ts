@@ -3,7 +3,7 @@ import { accessSync, constants, lstatSync, mkdirSync, readdirSync, rmSync, statS
 import { dirname, join, resolve } from 'node:path'
 import { AppServerClient } from './appServerClient.js'
 import { buildIsolatedRuntimeEnv, buildMaintenanceRuntimeEnv, normalizeBaseUrl } from './env.js'
-import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
+import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubDetailsRecord } from './errors.js'
 import {
   deriveSdkStoragePathsFromAccountKey,
   ensureSdkDirectoryChain,
@@ -43,6 +43,8 @@ import type {
   AgentEvent,
   AgentSession,
   ArtifactFileRef,
+  CompactionSummary,
+  ContextWarningLevel,
   DomainKnowledgeStatus,
   InteractionResponse,
   InvokedSkillRef,
@@ -52,13 +54,21 @@ import type {
   ResumeAgentSessionOptions,
   ResumedAgentSession,
   RunInput,
+  RunOptions,
+  RunPhase,
+  RunPhaseDetail,
   RunResult,
+  RunRetryState,
+  SessionLifecycle,
   SessionOptions,
   SessionPermissionMode,
   SessionPersistenceMode,
   SessionPersistenceState,
   SessionState,
+  SessionUsageSnapshot,
   SkillsStatus,
+  TokenUsageCounters,
+  UsageUpdatePhase,
 } from './types.js'
 
 interface InternalPendingInteraction {
@@ -83,10 +93,14 @@ interface ActiveRunState {
   userMessage: NonNullable<ActiveRunSnapshot['userMessage']>
   admitted: boolean
   cancelRequested?: boolean
-  status: 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+  status: 'admitting' | 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+  phase: RunPhase
+  phaseDetail?: RunPhaseDetail
   activeTools: Map<string, ActiveRunSnapshot['activeTools'][number]>
   compacting: boolean
+  retry?: RunRetryState
   accumulatedTextByMessage: Map<string, string>
+  completedTextByMessage: Map<string, string>
   lastCompletedMessageText: string
   candidateData?: unknown
   candidateFiles: ArtifactFileRef[]
@@ -96,9 +110,12 @@ interface ActiveRunState {
   invokedSkillsSet: Set<string>
   unresolvedSubmitError?: string
   lastErrorMessage?: string
-  inputTokens: number
-  outputTokens: number
+  persistenceError?: { code: 'session_persistence_failed'; message: string }
+  runUsage: TokenUsageCounters
   estimatedContextTokens: number
+  autoCompactThresholdTokens?: number
+  contextWarning: ContextWarningLevel
+  usage?: SessionUsageSnapshot
   resolveAdmission?: (result: { runId: string }) => void
   rejectAdmission?: (err: Error) => void
   admittedDoneResolve?: () => void
@@ -409,12 +426,25 @@ export class SessionOwner implements AgentSession {
   private readonly sessionInstanceId = randomUUID()
   private sequence = 0
   private readonly threadId: string
-  private lifecycle: 'ready' | 'closed' | 'unavailable' = 'ready'
+  private lifecycle: SessionLifecycle = 'ready'
+  private lifecycleError?: { code: AgentErrorCode; message: string }
   private activeRun: ActiveRunState | null = null
   private pendingInteractions = new Map<string, InternalPendingInteraction>()
   private resolvedInteractions = new Set<string>()
   private cancelledInteractions = new Set<string>()
   private respondingInteractions = new Map<string, Promise<ResponseReceipt>>()
+  private listeners = new Set<(event: AgentEvent) => void>()
+  private readyEmitted = false
+  private readyTimer?: ReturnType<typeof setTimeout>
+  private downgradeWarning?: string
+  private sessionUsage: TokenUsageCounters = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheCreationInputTokens: 0,
+  }
+  private latestUsage?: SessionUsageSnapshot
+  private lastCompaction?: CompactionSummary
   private domainKnowledge?: DomainKnowledgeStatus
   private skills?: SkillsStatus
   private lastResult?: RunResult
@@ -452,6 +482,7 @@ export class SessionOwner implements AgentSession {
       mode: persistenceMode,
       restored: false,
       restoredMessageCount: 0,
+      locked: false,
     }
     this.leaseKey = leaseKey
     this.ephemeralArtifactsDir = ephemeralArtifactsDir
@@ -666,60 +697,115 @@ export class SessionOwner implements AgentSession {
         mode: persistenceMode,
         restored: started.restored ?? false,
         restoredMessageCount: started.restoredMessageCount ?? 0,
+        locked: false,
       }
       const effectivePermissionMode = started.permissionMode ?? permissionMode
       owner.permissionMode = effectivePermissionMode
       result = finishStartup(owner)
       owner.startupSettled = true
     } catch (err) {
-      owner.lifecycle = 'closed'
+      owner.clearReadyTimer()
+      owner.lifecycle = 'closing'
       if (client) {
         try {
           await owner.reclaimRuntime()
         } catch (cleanupError) {
+          owner.lifecycleError = {
+            code: 'runtime_unavailable',
+            message: scrubApiKey(`Runtime cleanup failed: ${errorMessage(cleanupError)}`, normalizedModel.apiKey),
+          }
           throw new SessionStartupCleanupError(owner, err, cleanupError, normalizedModel.apiKey)
         }
       }
       owner.releaseResources()
+      owner.lifecycle = 'closed'
       if (err instanceof AgentSdkError) throw err
       throw new AgentSdkError('runtime_unavailable', `Failed to start runtime thread: ${errorMessage(err)}`, err)
     }
 
-    const downgradeWarning = owner.permissionMode !== permissionMode
+    owner.downgradeWarning = owner.permissionMode !== permissionMode
       ? `Runtime downgraded permissionMode from "${permissionMode}" to "${owner.permissionMode}"`
       : undefined
-    const readyTimer = setTimeout(() => {
-      if (owner.lifecycle === 'ready') {
-        owner.emit({
-          type: 'session.state',
-          sessionId: owner.sessionId,
-          timestamp: Date.now(),
-          state: 'ready',
-        })
-        if (downgradeWarning) {
-          owner.emitDiagnostic('warn', downgradeWarning)
-        }
-      }
+    owner.readyTimer = setTimeout(() => {
+      owner.readyTimer = undefined
+      owner.flushPendingReadyEvent()
     }, 0)
-    readyTimer.unref?.()
+    owner.readyTimer.unref?.()
 
     return result
+  }
+
+  subscribe(listener: (event: AgentEvent) => void): () => void {
+    if (typeof listener !== 'function') {
+      throw new AgentSdkError('invalid_config', 'subscribe listener must be a function')
+    }
+    this.listeners.add(listener)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.listeners.delete(listener)
+    }
   }
 
   async send(input: RunInput): Promise<{ runId: string }> {
     return this.startRun(input)
   }
 
-  async run(input: RunInput): Promise<RunResult> {
+  async run(input: RunInput, options?: RunOptions): Promise<RunResult> {
+    if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+      throw new AgentSdkError('invalid_config', 'run options must be an object')
+    }
+    const signal = options?.signal
+    if (
+      signal !== undefined &&
+      (typeof signal !== 'object' ||
+        signal === null ||
+        typeof signal.aborted !== 'boolean' ||
+        typeof signal.addEventListener !== 'function')
+    ) {
+      throw new AgentSdkError('invalid_config', 'run options.signal must be an AbortSignal')
+    }
+
+    this.validateRunPreconditions(input)
+    if (signal?.aborted) {
+      return {
+        runId: randomUUID(),
+        status: 'cancelled',
+        text: '',
+        files: [],
+        referenceFiles: [],
+        invokedSkills: [],
+      }
+    }
+
     let resolveResult!: (result: RunResult) => void
     const result = new Promise<RunResult>(resolve => { resolveResult = resolve })
-    await this.startRun(input, resolveResult)
-    return result
+    const admission = this.startRun(input, resolveResult)
+    const onAbort = () => {
+      void this.cancel()
+    }
+    if (signal) {
+      if (signal.aborted) {
+        onAbort()
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+    try {
+      await admission
+      return await result
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
   }
 
-  private startRun(input: RunInput, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
-    if (this.lifecycle === 'closed') {
-      throw new AgentSdkError('session_closed', 'Session is closed')
+  private validateRunPreconditions(input: RunInput): {
+    text: string
+    skillInvocation: ReturnType<typeof validateSkillInvocationInput>
+  } {
+    if (this.lifecycle === 'closed' || this.lifecycle === 'closing') {
+      throw new AgentSdkError('session_closed', this.lifecycle === 'closing' ? 'Session is closing' : 'Session is closed')
     }
     if (this.lifecycle === 'unavailable') {
       throw new AgentSdkError('runtime_crashed', 'Runtime is unavailable')
@@ -744,6 +830,14 @@ export class SessionOwner implements AgentSession {
         `Explicit skill invocation ("${skillInvocation.name}") requires SessionOptions.skillsDirs`,
       )
     }
+    return { text, skillInvocation }
+  }
+
+  private startRun(input: RunInput, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
+    let { text, skillInvocation } = this.validateRunPreconditions(input)
+    this.flushPendingReadyEvent()
+    // Re-check after ready listeners in case a re-entrant callback disposed or started another run.
+    ;({ text, skillInvocation } = this.validateRunPreconditions(input))
 
     const runId = randomUUID()
     const requiresAdmission = this.persistenceState.mode !== 'disabled'
@@ -772,19 +866,27 @@ export class SessionOwner implements AgentSession {
       runId,
       userMessage: { messageId: runId, text: scrubApiKey(text, this.options.model.apiKey) },
       admitted: false,
-      status: 'running',
+      status: requiresAdmission ? 'admitting' : 'running',
+      phase: requiresAdmission ? 'admitting' : 'waiting_model',
       activeTools: new Map(),
       compacting: false,
       accumulatedTextByMessage: new Map(),
+      completedTextByMessage: new Map(),
       lastCompletedMessageText: '',
       candidateFiles: [],
       referenceFiles: [],
       referenceFilesSet: new Set(),
       invokedSkills: [],
       invokedSkillsSet: new Set(),
-      inputTokens: 0,
-      outputTokens: 0,
-      estimatedContextTokens: 0,
+      runUsage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+      },
+      estimatedContextTokens: this.latestUsage?.estimatedContextTokens ?? 0,
+      autoCompactThresholdTokens: this.latestUsage?.autoCompactThresholdTokens,
+      contextWarning: this.latestUsage?.contextWarning ?? 'none',
       resolveAdmission,
       rejectAdmission,
       admittedDoneResolve,
@@ -868,8 +970,7 @@ export class SessionOwner implements AgentSession {
           run.admittedDoneResolve?.()
           run.settleResolve()
           if (rawCode === 'session_persistence_failed') {
-            this.persistenceLocked = true
-            this.persistenceFailureMessage = scrubApiKey(errorMessage(err), this.options.model.apiKey)
+            this.lockPersistence(errorMessage(err))
           }
           run.rejectAdmission?.(
             err instanceof AgentSdkError
@@ -896,12 +997,7 @@ export class SessionOwner implements AgentSession {
 
   getState(): SessionState {
     const run = this.activeRun
-    const pendingInteractions: PendingInteraction[] = []
-    if (run) {
-      for (const entry of this.pendingInteractions.values()) {
-        if (entry.interaction.runId === run.runId) pendingInteractions.push(entry.interaction)
-      }
-    }
+    const pendingInteractions = run ? this.getPendingInteractionsForRun(run.runId) : []
     const pendingInteraction = pendingInteractions[0]
 
     return structuredClone({
@@ -909,21 +1005,29 @@ export class SessionOwner implements AgentSession {
       sessionInstanceId: this.sessionInstanceId,
       sequence: this.sequence,
       lifecycle: this.lifecycle,
+      ...(this.lifecycleError ? { error: { ...this.lifecycleError } } : {}),
       permissionMode: this.permissionMode,
       activeRun: run
         ? {
             runId: run.runId,
             status: run.status,
+            phase: run.phase,
+            ...(run.phaseDetail ? { phaseDetail: { ...run.phaseDetail } } : {}),
             ...(run.admitted ? { userMessage: run.userMessage } : {}),
             assistantMessages: Array.from(run.accumulatedTextByMessage, ([messageId, text]) => ({ messageId, text })),
             activeTools: Array.from(run.activeTools.values()),
             ...(pendingInteraction ? { pendingInteraction } : {}),
             pendingInteractions,
+            referenceFiles: [...run.referenceFiles],
             invokedSkills: [...run.invokedSkills],
             compacting: run.compacting,
+            ...(run.retry ? { retry: { ...run.retry } } : {}),
+            ...(run.usage ? { usage: run.usage } : {}),
           }
         : null,
       persistence: { ...this.persistenceState },
+      ...(this.latestUsage ? { usage: this.latestUsage } : {}),
+      ...(this.lastCompaction ? { lastCompaction: this.lastCompaction } : {}),
       ...(this.domainKnowledge ? { domainKnowledge: { ...this.domainKnowledge } } : {}),
       ...(this.skills ? { skills: this.skills } : {}),
       ...(this.lastResult ? { lastResult: { ...this.lastResult } } : {}),
@@ -1002,11 +1106,8 @@ export class SessionOwner implements AgentSession {
     this.pendingInteractions.delete(id)
     this.resolvedInteractions.add(id)
 
-    if (this.activeRun && this.activeRun.runId === pending.interaction.runId && this.pendingInteractions.size === 0) {
-      if (this.activeRun.status !== 'cancelling') {
-        this.activeRun.status = 'running'
-      }
-    }
+    const run = this.activeRun && this.activeRun.runId === pending.interaction.runId ? this.activeRun : null
+    const transition = run ? this.computeNextInteractionState(run) : undefined
 
     this.emit({
       type: 'interaction.resolved',
@@ -1018,14 +1119,20 @@ export class SessionOwner implements AgentSession {
       ...(input.kind === 'approval' && input.reason ? { reason: input.reason } : {}),
     })
 
+    if (run && transition) {
+      this.emitPostInteractionTransition(run, transition)
+    }
+
     return { interactionId: id, status: 'applied' }
   }
 
   async cancel(): Promise<{ confirmed: boolean }> {
     const run = this.activeRun
     if (!run || this.lifecycle !== 'ready') {
+      if (this.lifecycle === 'ready') this.flushPendingReadyEvent()
       return { confirmed: true }
     }
+    this.flushPendingReadyEvent()
     if (run.cancelPromise) return run.cancelPromise
     const admittedWhenCancelled = run.admitted
     run.status = 'cancelling'
@@ -1064,9 +1171,19 @@ export class SessionOwner implements AgentSession {
   }
 
   dispose(): Promise<void> {
+    if (this.lifecycle === 'closed') return Promise.resolve()
     if (this.disposePromise) return this.disposePromise
-    this.lifecycle = 'closed'
-    const pending = Promise.resolve().then(() => this.doDispose()).catch((err) => {
+    if (this.lifecycle === 'ready' && this.startupSettled) {
+      this.flushPendingReadyEvent()
+      // A re-entrant listener invoked during ready delivery may have started or finished dispose().
+      if ((this.lifecycle as SessionLifecycle) === 'closed') return Promise.resolve()
+      if (this.disposePromise) return this.disposePromise
+    } else {
+      this.clearReadyTimer()
+    }
+    const wasClosing = this.lifecycle === 'closing'
+    this.lifecycle = 'closing'
+    const pending = Promise.resolve().then(() => this.doDispose(wasClosing)).catch((err) => {
       if (this.disposePromise === pending) {
         this.disposePromise = null
       }
@@ -1076,7 +1193,16 @@ export class SessionOwner implements AgentSession {
     return pending
   }
 
-  private async doDispose(): Promise<void> {
+  private async doDispose(wasClosing: boolean): Promise<void> {
+    if (this.startupSettled && !wasClosing) {
+      this.emit({
+        type: 'session.state',
+        sessionId: this.sessionId,
+        timestamp: Date.now(),
+        state: 'closing',
+      })
+    }
+
     if (this.runtimeExitSettlingPromise) {
       await this.runtimeExitSettlingPromise.catch(() => {})
     }
@@ -1105,14 +1231,203 @@ export class SessionOwner implements AgentSession {
     } catch {
       /* best-effort before process shutdown */
     }
-    await this.reclaimRuntime()
+    try {
+      await this.reclaimRuntime()
+    } catch (err) {
+      this.lifecycleError = {
+        code: 'runtime_unavailable',
+        message: scrubApiKey(`Runtime cleanup failed: ${errorMessage(err)}`, this.options.model.apiKey),
+      }
+      throw err
+    }
     this.releaseResources()
+    this.lifecycle = 'closed'
+    this.lifecycleError = undefined
 
+    if (this.startupSettled) {
+      this.emit({
+        type: 'session.state',
+        sessionId: this.sessionId,
+        timestamp: Date.now(),
+        state: 'closed',
+      })
+    }
+  }
+
+  private clearReadyTimer(): void {
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer)
+      this.readyTimer = undefined
+    }
+  }
+
+  private flushPendingReadyEvent(): void {
+    this.clearReadyTimer()
+    if (this.readyEmitted || this.lifecycle !== 'ready' || !this.startupSettled) return
+    this.readyEmitted = true
     this.emit({
       type: 'session.state',
       sessionId: this.sessionId,
       timestamp: Date.now(),
-      state: 'closed',
+      state: 'ready',
+    })
+    if (this.downgradeWarning) {
+      const warning = this.downgradeWarning
+      this.downgradeWarning = undefined
+      this.emitDiagnostic('warn', warning)
+    }
+  }
+
+  private getPendingInteractionsForRun(runId: string): PendingInteraction[] {
+    const list: PendingInteraction[] = []
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.interaction.runId === runId) list.push(entry.interaction)
+    }
+    return list
+  }
+
+  private computeNextInteractionState(
+    run: ActiveRunState,
+  ): { statusChanged: boolean; nextStatus: ActiveRunState['status']; phaseChanged: boolean; nextPhase: RunPhase } {
+    if (run.status === 'cancelling') {
+      return { statusChanged: false, nextStatus: run.status, phaseChanged: false, nextPhase: run.phase }
+    }
+    const remaining = this.getPendingInteractionsForRun(run.runId)
+    const nextStatus: ActiveRunState['status'] =
+      remaining.length === 0
+        ? 'running'
+        : remaining[0]!.kind === 'question'
+          ? 'waiting_input'
+          : 'waiting_approval'
+    const statusChanged = nextStatus !== run.status
+    run.status = nextStatus
+
+    const nextPhase: RunPhase =
+      remaining.length > 0
+        ? 'waiting_interaction'
+        : run.compacting
+          ? 'compacting'
+          : run.activeTools.size > 0
+            ? 'executing_tools'
+            : 'waiting_model'
+    const phaseChanged = nextPhase !== run.phase
+    if (phaseChanged) {
+      run.phase = nextPhase
+      run.phaseDetail = undefined
+    }
+    return { statusChanged, nextStatus, phaseChanged, nextPhase }
+  }
+
+  private emitPostInteractionTransition(
+    run: ActiveRunState,
+    transition: { statusChanged: boolean; nextStatus: ActiveRunState['status']; phaseChanged: boolean; nextPhase: RunPhase },
+  ): void {
+    if (this.lifecycle !== 'ready' || this.activeRun !== run || run.status === 'cancelling') return
+    if (
+      transition.statusChanged &&
+      (transition.nextStatus === 'running' ||
+        transition.nextStatus === 'waiting_input' ||
+        transition.nextStatus === 'waiting_approval')
+    ) {
+      this.emit({
+        type: 'run.state',
+        sessionId: this.sessionId,
+        runId: run.runId,
+        timestamp: Date.now(),
+        status: transition.nextStatus,
+      })
+    }
+    if (transition.phaseChanged && this.lifecycle === 'ready' && this.activeRun === run && run.phase === transition.nextPhase) {
+      this.emit({
+        type: 'run.phase',
+        sessionId: this.sessionId,
+        runId: run.runId,
+        timestamp: Date.now(),
+        phase: transition.nextPhase,
+      })
+    }
+  }
+
+  private setRunPhase(run: ActiveRunState, phase: RunPhase, detail?: RunPhaseDetail, forceEmit = false): void {
+    if (this.lifecycle !== 'ready' || this.activeRun !== run) return
+    if (run.status === 'cancelling' && phase !== 'committing') return
+    if (phase !== 'retrying_model' && run.retry) {
+      run.retry = undefined
+    }
+    const detailChanged = JSON.stringify(run.phaseDetail ?? null) !== JSON.stringify(detail ?? null)
+    if (!forceEmit && run.phase === phase && !detailChanged) return
+    run.phase = phase
+    run.phaseDetail = detail ? { ...detail } : undefined
+    this.emit({
+      type: 'run.phase',
+      sessionId: this.sessionId,
+      runId: run.runId,
+      timestamp: Date.now(),
+      phase,
+      ...(detail ? { detail: { ...detail } } : {}),
+    })
+  }
+
+  private lockPersistence(rawMessage: string, run?: ActiveRunState): void {
+    const message = scrubApiKey(rawMessage, this.options.model.apiKey)
+    const error = { code: 'session_persistence_failed' as const, message }
+    this.persistenceLocked = true
+    this.persistenceFailureMessage = message
+    this.persistenceState = {
+      ...this.persistenceState,
+      locked: true,
+      error,
+    }
+    if (run) {
+      run.persistenceError = error
+    }
+    this.emit({
+      type: 'session.persistence',
+      sessionId: this.sessionId,
+      ...(run ? { runId: run.runId } : {}),
+      timestamp: Date.now(),
+      locked: true,
+      error,
+    })
+    this.emitDiagnostic('error', message, 'session_persistence_failed')
+  }
+
+  private buildUsageSnapshot(run: ActiveRunState, timestamp: number): SessionUsageSnapshot {
+    return {
+      run: { ...run.runUsage },
+      session: { ...this.sessionUsage },
+      estimatedContextTokens: run.estimatedContextTokens,
+      maxContextTokens: this.options.model.maxContextTokens,
+      ...(run.autoCompactThresholdTokens !== undefined
+        ? { autoCompactThresholdTokens: run.autoCompactThresholdTokens }
+        : {}),
+      contextWarning: run.contextWarning,
+      updatedAt: timestamp,
+    }
+  }
+
+  private emitUsageUpdated(run: ActiveRunState, phase?: UsageUpdatePhase): void {
+    const now = Date.now()
+    const snapshot = this.buildUsageSnapshot(run, now)
+    run.usage = snapshot
+    this.latestUsage = snapshot
+    this.emit({
+      type: 'usage.updated',
+      sessionId: this.sessionId,
+      runId: run.runId,
+      timestamp: now,
+      inputTokens: run.runUsage.inputTokens,
+      outputTokens: run.runUsage.outputTokens,
+      cacheReadInputTokens: run.runUsage.cacheReadInputTokens,
+      cacheCreationInputTokens: run.runUsage.cacheCreationInputTokens,
+      estimatedContextTokens: run.estimatedContextTokens,
+      maxContextTokens: this.options.model.maxContextTokens,
+      ...(run.autoCompactThresholdTokens !== undefined
+        ? { autoCompactThresholdTokens: run.autoCompactThresholdTokens }
+        : {}),
+      contextWarning: run.contextWarning,
+      ...(phase ? { phase } : {}),
+      sessionTotals: { ...this.sessionUsage },
     })
   }
 
@@ -1120,6 +1435,11 @@ export class SessionOwner implements AgentSession {
     if (run.admitted) return
     const cancelledBeforeAdmission = run.cancelRequested
     run.admitted = true
+    if (!cancelledBeforeAdmission) {
+      run.status = 'running'
+      run.phase = 'waiting_model'
+      run.phaseDetail = undefined
+    }
     this.emit({
       type: 'run.state',
       sessionId: this.sessionId,
@@ -1137,6 +1457,14 @@ export class SessionOwner implements AgentSession {
         runId: run.runId,
         timestamp: Date.now(),
         status: 'cancelling',
+      })
+    } else if (this.lifecycle === 'ready' && this.activeRun === run && run.phase === 'waiting_model') {
+      this.emit({
+        type: 'run.phase',
+        sessionId: this.sessionId,
+        runId: run.runId,
+        timestamp: Date.now(),
+        phase: 'waiting_model',
       })
     }
     run.admittedDoneResolve?.()
@@ -1189,14 +1517,14 @@ export class SessionOwner implements AgentSession {
           persistenceFailed: event.persistenceFailed,
           persistenceError: event.persistenceError,
         }
+        if (run.admitted) {
+          this.setRunPhase(run, 'committing')
+        }
         if (event.persistenceFailed) {
-          this.persistenceLocked = true
-          const msg = scrubApiKey(
+          this.lockPersistence(
             event.persistenceError ?? 'Session journal write or fsync failed; subsequent turns blocked',
-            this.options.model.apiKey,
+            run,
           )
-          this.persistenceFailureMessage = msg
-          this.emitDiagnostic('error', msg, 'session_persistence_failed')
         }
         break
       }
@@ -1205,6 +1533,7 @@ export class SessionOwner implements AgentSession {
         if (!run) break
         const prev = run.accumulatedTextByMessage.get(event.messageId) ?? ''
         run.accumulatedTextByMessage.set(event.messageId, prev + event.delta)
+        this.setRunPhase(run, 'streaming_text')
         this.emit({
           type: 'message.delta',
           sessionId: this.sessionId,
@@ -1220,6 +1549,8 @@ export class SessionOwner implements AgentSession {
         if (!run) break
         run.lastCompletedMessageText = event.text
         run.accumulatedTextByMessage.set(event.messageId, event.text)
+        run.completedTextByMessage.set(event.messageId, event.text)
+        this.setRunPhase(run, 'streaming_text')
         this.emit({
           type: 'message.completed',
           sessionId: this.sessionId,
@@ -1231,6 +1562,50 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'message_discarded': {
+        if (!run) break
+        for (const id of event.messageIds) {
+          run.accumulatedTextByMessage.delete(id)
+          run.completedTextByMessage.delete(id)
+        }
+        let lastText = ''
+        for (const value of run.completedTextByMessage.values()) {
+          lastText = value
+        }
+        run.lastCompletedMessageText = lastText
+        this.emit({
+          type: 'message.discarded',
+          sessionId: this.sessionId,
+          runId: run.runId,
+          timestamp: Date.now(),
+          messageIds: [...event.messageIds],
+          reason: event.reason,
+        })
+        break
+      }
+
+      case 'tool_input_started': {
+        if (!run) break
+        this.setRunPhase(
+          run,
+          'preparing_tool',
+          { toolUseId: event.toolUseId, toolName: event.toolName, inputBytes: 0 },
+          true,
+        )
+        break
+      }
+
+      case 'tool_input_progress': {
+        if (!run) break
+        this.setRunPhase(
+          run,
+          'preparing_tool',
+          { toolUseId: event.toolUseId, toolName: event.toolName, inputBytes: event.inputBytes },
+          true,
+        )
+        break
+      }
+
       case 'tool_use': {
         if (!run) break
         run.activeTools.set(event.toolUseId, {
@@ -1239,6 +1614,7 @@ export class SessionOwner implements AgentSession {
           input: event.input,
           progressPreview: '',
         })
+        this.setRunPhase(run, 'executing_tools', { toolUseId: event.toolUseId, toolName: event.name })
         this.emit({
           type: 'tool.started',
           sessionId: this.sessionId,
@@ -1281,6 +1657,26 @@ export class SessionOwner implements AgentSession {
           isError: event.isError,
           outputPreview: event.result.slice(0, TOOL_PREVIEW_LENGTH),
         })
+        if (
+          this.lifecycle === 'ready' &&
+          this.activeRun === run &&
+          run.activeTools.size === 0 &&
+          !run.compacting &&
+          this.getPendingInteractionsForRun(run.runId).length === 0
+        ) {
+          this.setRunPhase(run, 'waiting_model')
+        }
+        break
+      }
+
+      case 'run_recovery': {
+        if (!run) break
+        this.setRunPhase(
+          run,
+          'recovering_output',
+          { attempt: event.attempt, maxAttempts: event.maxAttempts },
+          true,
+        )
         break
       }
 
@@ -1313,6 +1709,7 @@ export class SessionOwner implements AgentSession {
           break
         }
         run.status = isQuestion ? 'waiting_input' : 'waiting_approval'
+        this.setRunPhase(run, 'waiting_interaction')
 
         this.emit({
           type: 'run.state',
@@ -1337,9 +1734,8 @@ export class SessionOwner implements AgentSession {
         if (!entry) break
         this.pendingInteractions.delete(event.requestId)
         this.cancelledInteractions.add(event.requestId)
-        if (run && run.runId === entry.interaction.runId && this.pendingInteractions.size === 0 && run.status !== 'cancelling') {
-          run.status = 'running'
-        }
+        const targetRun = run && run.runId === entry.interaction.runId ? run : null
+        const transition = targetRun ? this.computeNextInteractionState(targetRun) : undefined
         this.emit({
           type: 'interaction.resolved',
           sessionId: this.sessionId,
@@ -1349,6 +1745,9 @@ export class SessionOwner implements AgentSession {
           resolution: 'cancelled',
           reason: event.reason,
         })
+        if (targetRun && transition) {
+          this.emitPostInteractionTransition(targetRun, transition)
+        }
         break
       }
 
@@ -1363,6 +1762,9 @@ export class SessionOwner implements AgentSession {
           ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
         }
         this.domainKnowledge = status
+        if (run.phase === 'waiting_model' || run.phase === 'admitting') {
+          this.setRunPhase(run, 'preparing_context')
+        }
         this.emit({
           type: 'context.domain_knowledge',
           sessionId: this.sessionId,
@@ -1394,6 +1796,9 @@ export class SessionOwner implements AgentSession {
           ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
         }
         this.skills = status
+        if (run.phase === 'waiting_model' || run.phase === 'admitting') {
+          this.setRunPhase(run, 'preparing_context')
+        }
         this.emit({
           type: 'context.skills',
           sessionId: this.sessionId,
@@ -1406,16 +1811,24 @@ export class SessionOwner implements AgentSession {
 
       case 'skill_invoked': {
         if (!run) break
+        const ref: InvokedSkillRef = {
+          name: event.name,
+          skillDir: event.skillDir,
+          skillFile: event.skillFile,
+          trigger: event.trigger,
+        }
         const dedupeKey = `${event.name}:${event.trigger}`
         if (!run.invokedSkillsSet.has(dedupeKey)) {
           run.invokedSkillsSet.add(dedupeKey)
-          run.invokedSkills.push({
-            name: event.name,
-            skillDir: event.skillDir,
-            skillFile: event.skillFile,
-            trigger: event.trigger,
-          })
+          run.invokedSkills.push(ref)
         }
+        this.emit({
+          type: 'context.skill_invoked',
+          sessionId: this.sessionId,
+          runId: run.runId,
+          timestamp: Date.now(),
+          skill: ref,
+        })
         break
       }
 
@@ -1433,36 +1846,115 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'compaction_status': {
+        const now = Date.now()
+        const compacting = event.phase === 'started'
+        const mappedError = event.phase === 'failed'
+          ? {
+              code: mapRuntimeErrorCode(event.errorCode, event.errorMessage),
+              message: scrubApiKey(event.errorMessage ?? 'Context compaction failed', this.options.model.apiKey),
+            }
+          : undefined
+        if (run) {
+          run.compacting = compacting
+          if (compacting) {
+            this.setRunPhase(run, 'compacting')
+          }
+        }
+        if (event.phase !== 'started') {
+          this.lastCompaction = {
+            phase: event.phase,
+            trigger: event.trigger,
+            timestamp: now,
+            ...(event.preTokens !== undefined ? { preTokens: event.preTokens } : {}),
+            ...(event.postTokens !== undefined ? { postTokens: event.postTokens } : {}),
+            ...(event.ptlTruncatedAttempts !== undefined ? { ptlTruncatedAttempts: event.ptlTruncatedAttempts } : {}),
+            ...(event.usage ? { usage: { ...event.usage } } : {}),
+            ...(event.reason !== undefined ? { reason: event.reason } : {}),
+            ...(mappedError ? { error: mappedError } : {}),
+            ...(event.consecutiveFailures !== undefined ? { consecutiveFailures: event.consecutiveFailures } : {}),
+            ...(event.circuitBroken !== undefined ? { circuitBroken: event.circuitBroken } : {}),
+          }
+        }
+        this.emit({
+          type: 'context.compaction',
+          sessionId: this.sessionId,
+          ...(run ? { runId: run.runId } : {}),
+          timestamp: now,
+          compacting,
+          phase: event.phase,
+          trigger: event.trigger,
+          ...(event.preTokens !== undefined ? { preTokens: event.preTokens } : {}),
+          ...(event.postTokens !== undefined ? { postTokens: event.postTokens } : {}),
+          ...(event.ptlTruncatedAttempts !== undefined ? { ptlTruncatedAttempts: event.ptlTruncatedAttempts } : {}),
+          ...(event.usage ? { usage: { ...event.usage } } : {}),
+          ...(event.reason !== undefined ? { reason: event.reason } : {}),
+          ...(mappedError ? { error: mappedError } : {}),
+          ...(event.consecutiveFailures !== undefined ? { consecutiveFailures: event.consecutiveFailures } : {}),
+          ...(event.circuitBroken !== undefined ? { circuitBroken: event.circuitBroken } : {}),
+        })
+        if (run && !compacting && this.lifecycle === 'ready' && this.activeRun === run && run.phase === 'compacting') {
+          const nextPhase: RunPhase =
+            this.getPendingInteractionsForRun(run.runId).length > 0
+              ? 'waiting_interaction'
+              : run.activeTools.size > 0
+                ? 'executing_tools'
+                : 'waiting_model'
+          this.setRunPhase(run, nextPhase)
+        }
+        break
+      }
+
       case 'session_status': {
         if (!run) break
         const nextCompacting = event.status === 'compacting' ? true : event.status === null && event.permissionMode === undefined ? false : run.compacting
         if (nextCompacting !== run.compacting) {
+          const now = Date.now()
           run.compacting = nextCompacting
+          if (nextCompacting) {
+            this.setRunPhase(run, 'compacting')
+          } else {
+            this.lastCompaction = {
+              phase: 'completed',
+              trigger: 'auto',
+              timestamp: now,
+            }
+          }
           this.emit({
             type: 'context.compaction',
             sessionId: this.sessionId,
             runId: run.runId,
-            timestamp: Date.now(),
+            timestamp: now,
             compacting: nextCompacting,
+            phase: nextCompacting ? 'started' : 'completed',
+            trigger: 'auto',
           })
+          if (!nextCompacting && this.lifecycle === 'ready' && this.activeRun === run && run.phase === 'compacting') {
+            const nextPhase: RunPhase =
+              this.getPendingInteractionsForRun(run.runId).length > 0
+                ? 'waiting_interaction'
+                : run.activeTools.size > 0
+                  ? 'executing_tools'
+                  : 'waiting_model'
+            this.setRunPhase(run, nextPhase)
+          }
         }
         break
       }
 
       case 'api_usage': {
         if (!run) break
-        run.inputTokens += event.usage.inputTokens
-        run.outputTokens += event.usage.outputTokens
-        this.emit({
-          type: 'usage.updated',
-          sessionId: this.sessionId,
-          runId: run.runId,
-          timestamp: Date.now(),
-          inputTokens: run.inputTokens,
-          outputTokens: run.outputTokens,
-          estimatedContextTokens: run.estimatedContextTokens,
-          maxContextTokens: this.options.model.maxContextTokens,
-        })
+        const cacheRead = event.usage.cacheReadInputTokens ?? 0
+        const cacheCreation = event.usage.cacheCreationInputTokens ?? 0
+        run.runUsage.inputTokens += event.usage.inputTokens
+        run.runUsage.outputTokens += event.usage.outputTokens
+        run.runUsage.cacheReadInputTokens += cacheRead
+        run.runUsage.cacheCreationInputTokens += cacheCreation
+        this.sessionUsage.inputTokens += event.usage.inputTokens
+        this.sessionUsage.outputTokens += event.usage.outputTokens
+        this.sessionUsage.cacheReadInputTokens += cacheRead
+        this.sessionUsage.cacheCreationInputTokens += cacheCreation
+        this.emitUsageUpdated(run, 'message_stop')
         break
       }
 
@@ -1470,25 +1962,80 @@ export class SessionOwner implements AgentSession {
         if (!run) break
         const current = typeof event.data.current === 'number' ? event.data.current : run.estimatedContextTokens
         run.estimatedContextTokens = current
-        this.emit({
-          type: 'usage.updated',
-          sessionId: this.sessionId,
-          runId: run.runId,
-          timestamp: Date.now(),
-          inputTokens: run.inputTokens,
-          outputTokens: run.outputTokens,
-          estimatedContextTokens: run.estimatedContextTokens,
-          maxContextTokens: this.options.model.maxContextTokens,
-        })
+        if (typeof event.data.threshold === 'number' && Number.isFinite(event.data.threshold)) {
+          run.autoCompactThresholdTokens = event.data.threshold > 0 ? event.data.threshold : undefined
+        }
+        run.contextWarning =
+          event.data.warning === 'approaching' || event.data.warning === 'critical'
+            ? event.data.warning
+            : 'none'
+        const rawPhase = event.data.phase
+        const phase: UsageUpdatePhase | undefined =
+          rawPhase === 'pre_call' || rawPhase === 'message_stop' || rawPhase === 'post_compact' || rawPhase === 'turn_end'
+            ? rawPhase
+            : undefined
+        this.emitUsageUpdated(run, phase)
         break
       }
 
       case 'api_retry': {
-        this.emitDiagnostic(
-          'warn',
-          `Model request retrying (attempt=${event.attempt ?? '?'}, status=${event.errorStatus ?? 'network'})`,
-          event.errorStatus === 429 ? 'model_rate_limited' : undefined,
-        )
+        const attempt = event.attempt ?? ((run?.retry?.attempt ?? 0) + 1)
+        const errorCode: AgentErrorCode | undefined =
+          event.errorStatus === 429
+            ? 'model_rate_limited'
+            : event.errorStatus === 401 || event.errorStatus === 403
+              ? 'model_auth_error'
+              : event.errorStatus === 408 || event.errorStatus === 504 || event.errorCategory === 'timeout'
+                ? 'model_timeout'
+                : event.errorCategory === 'connection' || event.errorCategory === 'stream'
+                  ? 'stream_interrupted'
+                  : event.errorStatus != null && event.errorStatus >= 400
+                    ? 'model_request_error'
+                    : undefined
+        const retryMessage = `Model request retrying (attempt=${event.attempt ?? '?'}, status=${event.errorStatus ?? 'network'})`
+        const now = Date.now()
+        if (run && run.admitted) {
+          const retryState: RunRetryState = {
+            attempt,
+            ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
+            ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
+            ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
+            ...(errorCode ? { errorCode } : {}),
+            ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
+            message: retryMessage,
+            timestamp: now,
+          }
+          run.retry = retryState
+          this.setRunPhase(
+            run,
+            'retrying_model',
+            {
+              attempt,
+              ...(event.maxRetries !== undefined ? { maxAttempts: event.maxRetries } : {}),
+            },
+            true,
+          )
+          this.emit({
+            type: 'model.retry',
+            sessionId: this.sessionId,
+            runId: run.runId,
+            timestamp: now,
+            attempt,
+            ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
+            ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
+            ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
+            ...(errorCode ? { errorCode } : {}),
+            ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
+            message: retryMessage,
+          })
+        }
+        this.emitDiagnostic('warn', retryMessage, errorCode, {
+          attempt,
+          ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
+          ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
+          ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
+          ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
+        })
         break
       }
 
@@ -1553,13 +2100,27 @@ export class SessionOwner implements AgentSession {
   }
 
   private handleRuntimeExit(info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }): void {
-    if (this.lifecycle === 'closed' || this.runtimeExitSettlingPromise) return
+    if (this.lifecycle === 'closed' || this.lifecycle === 'closing' || this.runtimeExitSettlingPromise) return
+    this.clearReadyTimer()
     this.lifecycle = 'unavailable'
-    const errMsg = `Runtime process exited unexpectedly (code=${String(info.code)}, signal=${String(info.signal)})`
-    this.runtimeExitSettlingPromise = this.settleRuntimeExit(errMsg)
+    const errMsg = scrubApiKey(
+      `Runtime process exited unexpectedly (code=${String(info.code)}, signal=${String(info.signal)})`,
+      this.options.model.apiKey,
+    )
+    const stderrTail = scrubApiKey(info.stderrTail ?? '', this.options.model.apiKey).slice(-4096).trim()
+    this.lifecycleError = {
+      code: 'runtime_crashed',
+      message: errMsg,
+    }
+    this.runtimeExitSettlingPromise = this.settleRuntimeExit(errMsg, info.code, info.signal, stderrTail)
   }
 
-  private async settleRuntimeExit(errMsg: string): Promise<void> {
+  private async settleRuntimeExit(
+    errMsg: string,
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+    stderrTail: string,
+  ): Promise<void> {
     let reclaimed = false
     try {
       await this.reclaimRuntime()
@@ -1587,12 +2148,19 @@ export class SessionOwner implements AgentSession {
     if (reclaimed) this.releaseResources()
 
     if (this.lifecycle === 'unavailable' && this.startupSettled) {
+      if (stderrTail) {
+        this.emitDiagnostic('error', errMsg, 'runtime_crashed', {
+          exitCode,
+          signal,
+          stderrTail,
+        })
+      }
       this.emit({
         type: 'session.state',
         sessionId: this.sessionId,
         timestamp: Date.now(),
         state: 'unavailable',
-        error: {
+        error: this.lifecycleError ?? {
           code: 'runtime_crashed',
           message: errMsg,
         },
@@ -1657,6 +2225,8 @@ export class SessionOwner implements AgentSession {
       files: outcome.status === 'completed' ? run.candidateFiles : [],
       referenceFiles: [...run.referenceFiles],
       invokedSkills: [...run.invokedSkills],
+      ...(run.usage ? { usage: run.usage } : {}),
+      ...(run.persistenceError ? { persistenceError: run.persistenceError } : {}),
       ...(outcome.error ? { error: outcome.error } : {}),
     }
 
@@ -1687,8 +2257,10 @@ export class SessionOwner implements AgentSession {
 
   private handleProtocolError(message: string): void {
     if (this.lifecycle !== 'ready') return
+    this.clearReadyTimer()
     this.lifecycle = 'unavailable'
     const error = { code: 'protocol_mismatch' as const, message: scrubApiKey(message, this.options.model.apiKey) }
+    this.lifecycleError = error
     if (this.activeRun && !this.activeRun.admitted) {
       const run = this.activeRun
       this.activeRun = null
@@ -1763,7 +2335,13 @@ export class SessionOwner implements AgentSession {
     }
   }
 
-  private emitDiagnostic(level: 'info' | 'warn' | 'error', message: string, code?: AgentErrorCode): void {
+  private emitDiagnostic(
+    level: 'info' | 'warn' | 'error',
+    message: string,
+    code?: AgentErrorCode,
+    details?: Record<string, unknown>,
+  ): void {
+    const scrubbedDetails = details ? scrubDetailsRecord(details, this.options.model.apiKey) : undefined
     this.emit({
       type: 'diagnostic',
       sessionId: this.sessionId,
@@ -1772,19 +2350,30 @@ export class SessionOwner implements AgentSession {
       level,
       ...(code ? { code } : {}),
       message: scrubApiKey(message, this.options.model.apiKey),
+      ...(scrubbedDetails && Object.keys(scrubbedDetails).length > 0 ? { details: scrubbedDetails } : {}),
     })
   }
 
   private emit(event: EventPayload): void {
     const sequence = ++this.sequence
-    try {
-      this.options.onEvent(structuredClone({ ...event, sessionInstanceId: this.sessionInstanceId, sequence }))
-    } catch (err) {
-      // Isolate host callback failures; never interrupt agent execution.
+    const fullEvent = { ...event, sessionInstanceId: this.sessionInstanceId, sequence } as AgentEvent
+    const deliver = (fn: (ev: AgentEvent) => void, label: string): void => {
       try {
-        console.error('[loom-agent-sdk] onEvent callback threw:', scrubApiKey(errorMessage(err), this.options.model.apiKey))
-      } catch {
-        /* ignore */
+        fn(structuredClone(fullEvent))
+      } catch (err) {
+        // Isolate host callback failures; never interrupt agent execution.
+        try {
+          console.error(`[loom-agent-sdk] ${label} callback threw:`, scrubApiKey(errorMessage(err), this.options.model.apiKey))
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    deliver(this.options.onEvent, 'onEvent')
+    if (this.listeners.size > 0) {
+      for (const listener of Array.from(this.listeners)) {
+        if (!this.listeners.has(listener)) continue
+        deliver(listener, 'subscribe')
       }
     }
   }

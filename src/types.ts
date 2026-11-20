@@ -13,10 +13,16 @@ export type AgentErrorCode =
   | 'model_rate_limited'
   | 'model_timeout'
   | 'model_request_error'
+  | 'context_length_exceeded'
+  | 'content_filtered'
+  | 'max_output_tokens_exceeded'
+  | 'stream_repetition_detected'
   | 'stream_interrupted'
   | 'tool_execution_error'
   | 'invalid_result_submission'
   | 'runtime_crashed'
+
+export type SessionLifecycle = 'ready' | 'closing' | 'closed' | 'unavailable'
 
 export type SessionPersistenceMode = 'disabled' | 'create_or_resume' | 'resume_only'
 
@@ -24,6 +30,11 @@ export interface SessionPersistenceState {
   mode: SessionPersistenceMode
   restored: boolean
   restoredMessageCount: number
+  locked: boolean
+  error?: {
+    code: 'session_persistence_failed'
+    message: string
+  }
 }
 
 export type SessionPermissionMode = 'default' | 'bypassPermissions'
@@ -62,11 +73,16 @@ export interface RunInput {
   skill?: string | SkillInvocationInput
 }
 
+export interface RunOptions {
+  signal?: AbortSignal
+}
+
 export interface AgentSession {
   readonly sessionId: string
 
   send(input: RunInput): Promise<{ runId: string }>
-  run(input: RunInput): Promise<RunResult>
+  run(input: RunInput, options?: RunOptions): Promise<RunResult>
+  subscribe(listener: (event: AgentEvent) => void): () => void
   getState(): SessionState
   respond(input: InteractionResponse): Promise<ResponseReceipt>
   cancel(): Promise<{ confirmed: boolean }>
@@ -130,6 +146,7 @@ export interface EventBase {
 }
 
 export type RunStatus =
+  | 'admitting'
   | 'running'
   | 'waiting_input'
   | 'waiting_approval'
@@ -138,6 +155,86 @@ export type RunStatus =
   | 'failed'
   | 'cancelled'
   | 'interrupted'
+
+export type RunPhase =
+  | 'admitting'
+  | 'preparing_context'
+  | 'waiting_model'
+  | 'streaming_text'
+  | 'preparing_tool'
+  | 'executing_tools'
+  | 'compacting'
+  | 'retrying_model'
+  | 'recovering_output'
+  | 'waiting_interaction'
+  | 'committing'
+
+export interface RunPhaseDetail {
+  toolUseId?: string
+  toolName?: string
+  inputBytes?: number
+  attempt?: number
+  maxAttempts?: number
+}
+
+export type CompactionPhase = 'started' | 'completed' | 'failed' | 'skipped'
+export type CompactionTrigger = 'auto' | 'manual'
+export type CompactionReason = 'circuit_breaker_open' | 'not_enough_messages' | 'cancelled'
+
+export interface CompactionUsage {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens?: number
+  cacheCreationInputTokens?: number
+}
+
+export interface CompactionSummary {
+  phase: Exclude<CompactionPhase, 'started'>
+  trigger: CompactionTrigger
+  timestamp: number
+  preTokens?: number
+  postTokens?: number
+  ptlTruncatedAttempts?: number
+  usage?: CompactionUsage
+  reason?: CompactionReason
+  error?: {
+    code: AgentErrorCode
+    message: string
+  }
+  consecutiveFailures?: number
+  circuitBroken?: boolean
+}
+
+export type ContextWarningLevel = 'none' | 'approaching' | 'critical'
+export type UsageUpdatePhase = 'pre_call' | 'message_stop' | 'post_compact' | 'turn_end'
+
+export interface TokenUsageCounters {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+export interface SessionUsageSnapshot {
+  run: TokenUsageCounters
+  session: TokenUsageCounters
+  estimatedContextTokens: number
+  maxContextTokens: number
+  autoCompactThresholdTokens?: number
+  contextWarning: ContextWarningLevel
+  updatedAt: number
+}
+
+export interface RunRetryState {
+  attempt: number
+  maxRetries?: number
+  retryDelayMs?: number
+  errorStatus?: number | null
+  errorCode?: AgentErrorCode
+  errorCategory?: string
+  message: string
+  timestamp: number
+}
 
 export interface DomainKnowledgeStatus {
   directory: string
@@ -206,6 +303,11 @@ export interface RunResult {
   files: ArtifactFileRef[]
   referenceFiles: string[]
   invokedSkills: InvokedSkillRef[]
+  usage?: SessionUsageSnapshot
+  persistenceError?: {
+    code: 'session_persistence_failed'
+    message: string
+  }
   error?: {
     code: AgentErrorCode
     message: string
@@ -215,14 +317,25 @@ export interface RunResult {
 export type AgentEvent =
   | (EventBase & {
       type: 'session.state'
-      state: 'ready' | 'closed' | 'unavailable'
+      state: SessionLifecycle
       error?: { code: AgentErrorCode; message: string }
+    })
+  | (EventBase & {
+      type: 'session.persistence'
+      locked: boolean
+      error?: { code: 'session_persistence_failed'; message: string }
     })
   | (EventBase & {
       type: 'run.state'
       runId: string
-      status: 'started' | 'waiting_input' | 'waiting_approval' | 'cancelling'
+      status: 'started' | 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
       userMessage?: { messageId: string; text: string }
+    })
+  | (EventBase & {
+      type: 'run.phase'
+      runId: string
+      phase: RunPhase
+      detail?: RunPhaseDetail
     })
   | (EventBase & {
       type: 'run.completed'
@@ -240,6 +353,12 @@ export type AgentEvent =
       runId: string
       messageId: string
       text: string
+    })
+  | (EventBase & {
+      type: 'message.discarded'
+      runId: string
+      messageIds: string[]
+      reason: 'stream_retry' | 'content_refusal'
     })
   | (EventBase & {
       type: 'tool.started'
@@ -286,34 +405,72 @@ export type AgentEvent =
       skills: SkillsStatus
     })
   | (EventBase & {
-      type: 'context.compaction'
+      type: 'context.skill_invoked'
       runId: string
+      skill: InvokedSkillRef
+    })
+  | (EventBase & {
+      type: 'context.compaction'
+      runId?: string
       compacting: boolean
+      phase: CompactionPhase
+      trigger: CompactionTrigger
+      preTokens?: number
+      postTokens?: number
+      ptlTruncatedAttempts?: number
+      usage?: CompactionUsage
+      reason?: CompactionReason
+      error?: { code: AgentErrorCode; message: string }
+      consecutiveFailures?: number
+      circuitBroken?: boolean
+    })
+  | (EventBase & {
+      type: 'model.retry'
+      runId: string
+      attempt: number
+      maxRetries?: number
+      retryDelayMs?: number
+      errorStatus?: number | null
+      errorCode?: AgentErrorCode
+      errorCategory?: string
+      message: string
     })
   | (EventBase & {
       type: 'usage.updated'
       runId: string
       inputTokens: number
       outputTokens: number
+      cacheReadInputTokens: number
+      cacheCreationInputTokens: number
       estimatedContextTokens: number
       maxContextTokens: number
+      autoCompactThresholdTokens?: number
+      contextWarning: ContextWarningLevel
+      phase?: UsageUpdatePhase
+      sessionTotals: TokenUsageCounters
     })
   | (EventBase & {
       type: 'diagnostic'
       level: 'info' | 'warn' | 'error'
       code?: AgentErrorCode
       message: string
+      details?: Record<string, unknown>
     })
+
+export type AgentEventType = AgentEvent['type']
 
 export interface SessionState {
   sessionId: string
   sessionInstanceId: string
   sequence: number
-  lifecycle: 'ready' | 'closed' | 'unavailable'
+  lifecycle: SessionLifecycle
+  error?: { code: AgentErrorCode; message: string }
   permissionMode: SessionPermissionMode
   activeRun: {
     runId: string
     status: Exclude<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>
+    phase: RunPhase
+    phaseDetail?: RunPhaseDetail
     userMessage?: { messageId: string; text: string }
     assistantMessages: Array<{ messageId: string; text: string }>
     activeTools: Array<{
@@ -324,10 +481,15 @@ export interface SessionState {
     }>
     pendingInteraction?: PendingInteraction
     pendingInteractions: PendingInteraction[]
+    referenceFiles: string[]
     invokedSkills: InvokedSkillRef[]
     compacting: boolean
+    retry?: RunRetryState
+    usage?: SessionUsageSnapshot
   } | null
   persistence: SessionPersistenceState
+  usage?: SessionUsageSnapshot
+  lastCompaction?: CompactionSummary
   domainKnowledge?: DomainKnowledgeStatus
   skills?: SkillsStatus
   lastResult?: RunResult
@@ -353,6 +515,10 @@ export interface PersistedTurn {
   runId: string
   status: HistoryRunStatus
   messages: PersistedMessage[]
+  error?: {
+    code: AgentErrorCode
+    message: string
+  }
 }
 
 export interface ResumeAgentSessionOptions extends Omit<SessionOptions, 'persistence' | 'sessionId'> {
