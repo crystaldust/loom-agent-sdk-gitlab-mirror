@@ -60,7 +60,7 @@ export interface EventBase {
 5. `usage.updated` —— 首轮模型调用在 `message_stop` 时推送累计服务端用量
 6. `tool.started` (`toolName: 'Bash'`, `toolUseId: 'tu_2'`)
 7. `run.state` (`status: 'waiting_approval'`) -> `interaction.requested` (`kind: 'approval'`)
-8. 宿主调用 `session.respond({ interactionId, kind: 'approval', decision: 'allow' })` -> `interaction.resolved` (`resolution: 'responded'`)
+8. 宿主调用 `session.respond({ interactionId, kind: 'approval', decision: 'allow' })` -> `interaction.resolved` (`resolution: 'responded'`) -> `run.state` (`status: 'running'`)
 9. `tool.progress` (`toolUseId: 'tu_2'`) 多次 -> `tool.completed` (`toolUseId: 'tu_2'`)
 10. `tool.started('submit_result')` -> `usage.updated`（第二轮模型调用在 `message_stop` 时推送，可能穿插在同步/并行工具之间） -> `tool.completed('submit_result')`
 11. `message.delta` 多次 -> `message.completed` -> `usage.updated`（第三轮模型调用 `message_stop`）
@@ -138,6 +138,21 @@ type RunStateEvent = EventBase & {
   userMessage?: { messageId: string; text: string } // Only carried by started
 }
 ```
+```json
+{
+  "type": "run.state",
+  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
+  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
+  "sequence": 3,
+  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
+  "timestamp": 1795000001000,
+  "status": "started",
+  "userMessage": {
+    "messageId": "d3b07384-d113-4ec6-aaab-112233445566",
+    "text": "说明当前工作区目录结构。"
+  }
+}
+```
 
 #### `run.phase`
 ```ts
@@ -161,21 +176,6 @@ type RunPhaseEvent = EventBase & {
     "toolUseId": "toolu_01WRITE",
     "toolName": "Write",
     "inputBytes": 8192
-  }
-}
-```
-```json
-{
-  "type": "run.state",
-  "sessionId": "8f2a9c4b-1234-4a5b-9c0d-112233445566",
-  "sessionInstanceId": "6be657e7-4fac-4c18-aaab-998877665544",
-  "sequence": 3,
-  "runId": "d3b07384-d113-4ec6-aaab-112233445566",
-  "timestamp": 1795000001000,
-  "status": "started",
-  "userMessage": {
-    "messageId": "d3b07384-d113-4ec6-aaab-112233445566",
-    "text": "说明当前工作区目录结构。"
   }
 }
 ```
@@ -471,7 +471,7 @@ type SkillInvokedEvent = EventBase & {
 ```ts
 type CompactionEvent = EventBase & {
   type: 'context.compaction'
-  runId?: string
+  runId: string
   compacting: boolean
   phase: 'started' | 'completed' | 'failed' | 'skipped'
   trigger: 'auto' | 'manual'

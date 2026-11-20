@@ -74,13 +74,13 @@ export function extractRunFailure(result: RunResult): string | null {
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
-| invalid_config | Promise reject（createAgentSession、resumeAgentSession、托管器、listSkills、历史读写删、send、run、respond） | 缺少回调；workspaceRoot 不存在或不可读；outputDir 不可写或为符号链接；domainKnowledgeDir 为空串/空白；skillsDirs 非数组/空数组/超 16 项/含空项或 listSkills 入参非法；instructions 非字符串；permissionMode 非 default/bypassPermissions；sessionId/userId 不合规或 resume_only 缺 sessionId；limit（1-100）/limitTurns（1-50）/historyLimitTurns（1-50）越界或游标跨账户/logId 失效；ModelConfig 缺失或含多余字段；baseUrl 带 /v1/messages、凭证、query 或 fragment；空文本或未配 skillsDirs 却传 skill / 非法 skill 名称或超 16 KiB args 的 send/run；respond 参数不合法；disabled 模式下 ~/.loom 路径异常 | 若已创建则保持 ready | 提示核对路径、配置字段、技能参数、userId 或游标后重试 |
+| invalid_config | Promise reject 或同步抛出（createAgentSession、resumeAgentSession、托管器、listSkills、历史读写删、send、run、subscribe、respond） | 缺少回调或 subscribe 监听非函数；workspaceRoot 不存在或不可读；outputDir 不可写或为符号链接；domainKnowledgeDir 为空串/空白；skillsDirs 非数组/空数组/超 16 项/含空项或 listSkills 入参非法；instructions 非字符串；permissionMode 非 default/bypassPermissions；sessionId/userId 不合规或 resume_only 缺 sessionId；limit（1-100）/limitTurns（1-50）/historyLimitTurns（1-50）越界或游标跨账户/logId 失效；ModelConfig 缺失或含多余字段；baseUrl 带 /v1/messages、凭证、query 或 fragment；空文本或未配 skillsDirs 却传 skill / 非法 skill 名称或超 16 KiB args 的 send/run；run options.signal 非法；respond 参数不合法；disabled 模式下 ~/.loom 路径异常 | 若已创建则保持 ready | 提示核对路径、配置字段、技能参数、userId 或游标后重试 |
 
 ### 2.2 Runtime 启动、协议与崩溃
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
-| runtime_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、有存档待删时的 deletePersistedSession） | 未配置 external 或 asarUnpack 导致找不到平台二进制；无 0755 可执行权限；noexec 分区或系统 ELF 验签策略拦截；glibc 过低；启动握手失败 | 未创建成功或删除失败 | 核对打包配置、权限、挂载与系统兼容策略 |
+| runtime_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、有存档待删时的 deletePersistedSession、dispose 回收失败）、SessionState.error 与 diagnostic | 未配置 external 或 asarUnpack 导致找不到平台二进制；无 0755 可执行权限；noexec 分区或系统 ELF 验签策略拦截；glibc 过低；启动握手失败；dispose() 回收子进程树失败 | 未创建成功、删除失败，或停留在 closing 态可重试 dispose() | 核对打包配置、权限、挂载与系统兼容策略；回收失败时可重试 dispose() |
 | protocol_mismatch | Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、send、run、respond）或 run.completed / session.state | SDK 与 Runtime 版本不匹配或缺少所需能力声明（如配置 skillsDirs 时缺少 sdk-skills-v1）；Runtime 返回完整换行 JSON 畸形/schema 非法或帧 ID 错配；拒绝合法回填（注：崩溃截断的未换行半截尾片会被丢弃而非报本码） | 握手/帧错误变为 unavailable；仅 respond() 返回 ok=false 拒绝时保持 ready | 避免混用不同版本二进制；变为 unavailable 时调用 dispose() 后重建 |
 | runtime_crashed | Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、send、run、respond）或 run.completed / session.state | Runtime 子进程意外退出、stdout 提前关闭或本地管道故障 | unavailable | 保存脱敏诊断，调用 dispose() 清理后重建新会话 |
 
@@ -89,7 +89,7 @@ export function extractRunFailure(result: RunResult): string | null {
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
 | session_busy | Promise reject（send、run、创建、续聊、托管器切换、删除） | 已有在途轮次或会话切换，或同账户同会话的持久化锁尚未释放 | 既有会话保持原状态 | 等待轮次或切换完成，需主动中断时显式关闭 |
-| session_closed | Promise reject（send、run、respond、托管器）或轮次结果 | 会话或托管器已开始关闭，或回收时中断已接纳的轮次 | closed（不可复用） | 按需创建新会话或托管器 |
+| session_closed | Promise reject（send、run、respond、托管器）或轮次结果 | 会话或托管器处于 closing / closed 状态，或回收时中断已接纳的轮次 | closing 或 closed（不可再发起新轮次） | 等待关闭完成后按需创建新会话或托管器 |
 | session_not_found | Promise reject（resume_only、resumeAgentSession、getSessionMessages） | 对应账户下找不到指定会话的历史文件 | 打开或读取失败 | 核对 userId，刷新列表改选历史，或创建新会话 |
 | session_recovery_failed | Promise reject（创建、续聊、历史读写删） | 目录链异常、同会话 ID 重复、日志归属或 logId 失配、残留产物、日志或检查点受损 | 读取失败或会话启动失败 | 核对归属及日志，确认无需保留时再清理坏档 |
 | session_persistence_failed | Promise reject（send、run）、session.persistence、RunResult.persistenceError 与 diagnostic | 日志写入或 fsync 失败（磁盘满、只读挂载、权限变更） | 当前会话保持 ready 但 SessionState.persistence.locked 为 true，阻断后续轮次 | 排查磁盘或权限，关闭后再恢复会话 |

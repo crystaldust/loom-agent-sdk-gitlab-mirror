@@ -122,8 +122,8 @@ stateDiagram-v2
 
   running --> waiting_input : 收到 AskUserQuestion → run.state(waiting_input)
   running --> waiting_approval : 收到工具审批请求 → run.state(waiting_approval)
-  waiting_input --> waiting_approval : 并行收到审批或提问解决后余审批 → run.state(waiting_approval)
-  waiting_approval --> waiting_input : 并行收到提问或审批解决后余提问 → run.state(waiting_input)
+  waiting_input --> waiting_approval : 队首提问解决后余队首为审批 → run.state(waiting_approval)
+  waiting_approval --> waiting_input : 队首审批解决后余队首为提问 → run.state(waiting_input)
   waiting_input --> running : 全部挂起交互清空 → interaction.resolved + run.state(running)
   waiting_approval --> running : 全部挂起交互清空 → interaction.resolved + run.state(running)
 

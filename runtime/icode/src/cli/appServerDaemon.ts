@@ -4,6 +4,7 @@ import { errorMessage } from '../utils/errors.js'
 import { createThreadState, disposeThreadState } from '../bootstrap/state.js'
 import { runInThread, setThreadSessionId, clearThreadSessionId } from '../bootstrap/threadContext.js'
 import { AppServerNormalizer } from './appServerNormalizer.js'
+import { validateModeFromEnv, validateServerEvent } from './appServerEventValidation.js'
 import { logResultErrorDiagnostic, logTurnFailureDiagnostic } from './appServerResultDiagnostic.js'
 import { drainSdkEventsForThread } from '../utils/sdkEventQueue.js'
 import { clearSessionDate } from '../sessionLogger.js'
@@ -580,6 +581,14 @@ export async function runAppServerDispatch(
                   allowedTools,
                   modelConfig: rawModelConfig,
                   emit: (ev) => {
+                    const validateMode = validateModeFromEnv()
+                    if (validateMode !== 'off') {
+                      const err = validateServerEvent(ev)
+                      if (err !== null) {
+                        if (validateMode === 'throw') throw new Error(`appServerDaemon direct-emit invalid event: ${err}`)
+                        process.stderr.write(`[appServerDaemon] invalid direct-emit event: ${err}\n`)
+                      }
+                    }
                     if (ev.type === 'error' && ev.fatal === true) {
                       const dp = getDirectProviderThreadState(threadId)
                       if (dp) {

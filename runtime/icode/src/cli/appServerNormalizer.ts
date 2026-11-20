@@ -1527,42 +1527,56 @@ function normalizeApiErrorAssistant(
         : ''
   const stopReason = typeof message.stop_reason === 'string' ? message.stop_reason : ''
 
-  let code = 'model_request_error'
+  let code = rawApiError || 'api_error'
   if (
+    rawApiError === 'blocking_limit' ||
+    rawApiError === 'context_limit_blocking' ||
+    rawApiError === 'prompt_too_long' ||
     lower.includes('prompt is too long') ||
+    lower.includes('blocking limit') ||
+    lower.includes('conversation too long') ||
     lower.includes('context_length_exceeded') ||
     lower.includes('maximum context length') ||
-    /\b(?:http\s*)?413\b/.test(lower)
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*413\b/.test(lower)
   ) {
     code = 'context_length_exceeded'
   } else if (
     stopReason === 'refusal' ||
+    rawApiError === 'refusal' ||
     rawApiError === 'content_filter' ||
     lower.includes('content_filter') ||
+    lower.includes('content safety') ||
     lower.includes('内容安全策略') ||
     lower.includes('unable to respond to this request')
   ) {
     code = 'content_filtered'
   } else if (
     rawApiError === 'max_output_tokens' ||
+    lower.includes('max_output_tokens') ||
     lower.includes('output token maximum') ||
     lower.includes('reached its context window limit')
   ) {
     code = 'max_output_tokens_exceeded'
   } else if (
     rawApiError === 'stream_repetition' ||
+    rawApiError === 'stream_repetition_loop' ||
+    rawApiError === 'repetition_loop' ||
     lower.includes('stream_repetition') ||
     lower.includes('repetition loop')
   ) {
     code = 'stream_repetition_detected'
   } else if (
     rawApiError === 'authentication_failed' ||
-    lower.includes('401') ||
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*401\b/.test(lower) ||
     lower.includes('authentication') ||
     lower.includes('invalid api key')
   ) {
     code = 'model_auth_error'
-  } else if (rawApiError === 'rate_limit' || lower.includes('429') || lower.includes('rate limit')) {
+  } else if (
+    rawApiError === 'rate_limit' ||
+    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*429\b/.test(lower) ||
+    lower.includes('rate limit')
+  ) {
     code = 'model_rate_limited'
   } else if (lower.includes('timeout') || lower.includes('timed out')) {
     code = 'model_timeout'

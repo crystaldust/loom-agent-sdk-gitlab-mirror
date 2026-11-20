@@ -3040,7 +3040,7 @@ async function* queryModel(
         // 将已产出的半截消息标记为 orphaned，并在错误消息到达时发 tombstone，防止孤儿块污染历史。
         if (
           streamRepetition &&
-          newMessages.length > 0 &&
+          (newMessages.length > 0 || partialMessage !== undefined) &&
           options.onStreamingFallback
         ) {
           options.onStreamingFallback()

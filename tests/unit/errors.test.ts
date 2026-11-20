@@ -3,6 +3,7 @@ import {
   AgentSdkError,
   isRetryableErrorCode,
   mapRuntimeErrorCode,
+  scrubApiKey,
   scrubDetailsRecord,
 } from '../../src/errors.js'
 import type { AgentErrorCode } from '../../src/types.js'
@@ -81,12 +82,22 @@ describe('private bridge error mapping', () => {
   })
 
   it('scrubs secrets and bounds nested values in diagnostic details', () => {
+    const cyclic: Record<string, unknown> = { label: 'root' }
+    cyclic.self = cyclic
+    const err = new Error('Boom with Bearer abcDEF123+/== and {"x-api-key": "custom-secret-val"}')
     const scrubbed = scrubDetailsRecord(
       {
         secret: 'Authorization: Bearer sk-secret-1234567890',
+        accessToken: 'raw-access-token',
+        inputTokens: 1200,
+        outputTokens: 340,
+        maxContextTokens: 64000,
+        preTokens: 50000,
         nested: {
           apiKey: 'sk-secret-1234567890',
           list: ['ok', 'x-api-key: sk-secret-1234567890'],
+          err,
+          cyclic,
         },
         long: 'a'.repeat(5000),
       },
@@ -94,6 +105,47 @@ describe('private bridge error mapping', () => {
     )
     expect(scrubbed).toBeDefined()
     expect(JSON.stringify(scrubbed)).not.toContain('sk-secret-1234567890')
-    expect((scrubbed?.long as string).length).toBeLessThanOrEqual(4096)
+    expect(JSON.stringify(scrubbed)).not.toContain('raw-access-token')
+    expect(JSON.stringify(scrubbed)).not.toContain('abcDEF123+/==')
+    expect(JSON.stringify(scrubbed)).not.toContain('custom-secret-val')
+    // Numeric token metrics must NOT be redacted
+    expect(scrubbed.inputTokens).toBe(1200)
+    expect(scrubbed.outputTokens).toBe(340)
+    expect(scrubbed.maxContextTokens).toBe(64000)
+    expect(scrubbed.preTokens).toBe(50000)
+    // Error instances serialize name/message instead of collapsing to {}
+    const nested = scrubbed.nested as Record<string, unknown>
+    expect(nested.err).toMatchObject({ name: 'Error' })
+    expect((nested.err as { message: string }).message).toContain('Boom with')
+    // Cycles are broken cleanly with [CIRCULAR]
+    expect((nested.cyclic as Record<string, unknown>).self).toBe('[CIRCULAR]')
+    expect((scrubbed.long as string).length).toBeLessThanOrEqual(4096)
+    expect(scrubApiKey('{"x-api-key":"my-key-123"}')).not.toContain('my-key-123')
+    expect(scrubApiKey('Bearer AbCdEfGh+/==')).not.toContain('AbCdEfGh+/==')
+  })
+
+  it('avoids false-positive HTTP status and tool failure misclassifications in mapRuntimeErrorCode', () => {
+    // Bare numbers that are NOT HTTP statuses must not trigger model error codes
+    expect(mapRuntimeErrorCode(undefined, 'Error at offset 16401')).toBe('runtime_crashed')
+    expect(mapRuntimeErrorCode(undefined, 'Operation took 4290ms')).toBe('runtime_crashed')
+    expect(mapRuntimeErrorCode(undefined, 'Syntax error at line 413')).toBe('runtime_crashed')
+    expect(mapRuntimeErrorCode(undefined, 'Assertion failed at line 500')).toBe('runtime_crashed')
+
+    // Contextual HTTP statuses still classify accurately
+    expect(mapRuntimeErrorCode(undefined, 'API Error: 401 unauthorized')).toBe('model_auth_error')
+    expect(mapRuntimeErrorCode(undefined, 'HTTP 429 Too Many Requests')).toBe('model_rate_limited')
+    expect(mapRuntimeErrorCode(undefined, 'HTTP status 413 Payload Too Large')).toBe('context_length_exceeded')
+    expect(mapRuntimeErrorCode(undefined, 'status code: 503 Service Unavailable')).toBe('model_request_error')
+
+    // turn_failed tool errors stay tool_execution_error instead of runtime_unavailable/model_timeout/model_auth_error/protocol_mismatch
+    expect(mapRuntimeErrorCode('turn_failed', 'ENOENT: no such file or directory')).toBe('tool_execution_error')
+    expect(mapRuntimeErrorCode('turn_failed', 'Bash command timed out after 30s')).toBe('tool_execution_error')
+    expect(mapRuntimeErrorCode('turn_failed', 'git push: authentication failed')).toBe('tool_execution_error')
+    expect(mapRuntimeErrorCode('turn_failed', 'git protocol error: unexpected EOF')).toBe('tool_execution_error')
+
+    // invalid_request and api_error stay inside model error domain
+    expect(mapRuntimeErrorCode('invalid_request', 'timeout must be positive')).toBe('model_request_error')
+    expect(mapRuntimeErrorCode('invalid_request', 'unsupported protocol parameter')).toBe('model_request_error')
+    expect(mapRuntimeErrorCode('api_error', 'TLS protocol error')).toBe('model_request_error')
   })
 })

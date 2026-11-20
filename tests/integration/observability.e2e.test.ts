@@ -272,7 +272,10 @@ describe('Real compiled Runtime E2E lifecycle observability (sdk-observability-v
     )
     expect(postCompactIdx).toBeGreaterThan(completedIdx)
     const postCompactUsage = turn2Events[postCompactIdx]
+    expect(postCompactUsage?.type).toBe('usage.updated')
     if (postCompactUsage?.type === 'usage.updated') {
+      expect(postCompactUsage.estimatedContextTokens).toBeGreaterThan(0)
+      expect(postCompactUsage.estimatedContextTokens).toBe(compactions[1]!.postTokens)
       expect(postCompactUsage.estimatedContextTokens).toBeLessThan(compactions[0]!.preTokens!)
       expect(postCompactUsage.autoCompactThresholdTokens).toBeGreaterThan(0)
     }
@@ -485,12 +488,14 @@ describe('Real compiled Runtime E2E lifecycle observability (sdk-observability-v
     expect(recoveryPhases.length).toBeGreaterThanOrEqual(1)
     expect(recoveryPhases[0]?.detail).toMatchObject({ attempt: 1, maxAttempts: 3 })
 
-    // 4. Exhausted stream repetition guard -> stream_repetition_detected, zero message.completed
+    // 4. Exhausted stream repetition guard -> stream_repetition_detected, zero message.completed, and single-block stream discarded cleanly
     mode = 'repetition'
     const repResult = await session.run({ text: 'Trigger exhausted repetition loop' })
     expect(repResult.status).toBe('failed')
     expect(repResult.error?.code).toBe('stream_repetition_detected')
+    expect(repResult.text).toBe('')
     expect(events.filter((e) => e.type === 'message.completed' && e.runId === repResult.runId)).toHaveLength(0)
+    expect(events.some((e) => e.type === 'message.discarded' && e.runId === repResult.runId && e.reason === 'stream_retry')).toBe(true)
     expect(session.getState().lifecycle).toBe('ready')
 
     // 5. Subsequent normal turn still succeeds on the same session
@@ -740,5 +745,81 @@ describe('Real compiled Runtime E2E lifecycle observability (sdk-observability-v
       .filter((e): e is Extract<AgentEvent, { type: 'session.state' }> => e.type === 'session.state')
       .map((e) => e.state)
     expect(states).toEqual(['ready', 'closing', 'closed'])
+  }, 30_000)
+
+  it('reports cancelled auto-compaction as phase=skipped with reason=cancelled instead of failed/runtime_crashed', async () => {
+    const root = makeTempDir('e2e-obs-compact-cancel-')
+    const homeDir = join(root, 'home')
+    const workspace = join(root, 'ws')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+
+    let releaseCompactStream: (() => void) | undefined
+    const { baseUrl } = await startMockServer((body, res, idx) => {
+      if (isCompactionRequest(body)) {
+        // Hold compaction SSE open until client aborts or timeout
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+        res.write(': keepalive\n\n')
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) res.end()
+        }, 10_000)
+        releaseCompactStream = () => {
+          clearTimeout(timer)
+          if (!res.writableEnded) res.end()
+        }
+        res.on('close', () => clearTimeout(timer))
+        return
+      }
+      if (idx === 1) {
+        sendSseText(res, 'Turn 1 done with large context.', { inputTokens: 46000, outputTokens: 60 })
+        return
+      }
+      sendSseText(res, 'Fallback answer.')
+    })
+
+    const events: AgentEvent[] = []
+    let cancelTriggered = false
+    let sessionRef!: AgentSession
+    const session = await SessionOwner.create(
+      {
+        workspaceRoot: workspace,
+        persistence: 'disabled',
+        model: {
+          protocol: 'anthropic-messages',
+          baseUrl,
+          model: 'deepseek-chat',
+          apiKey: 'sk-e2e-cancel-compact-secret',
+          maxContextTokens: 64000,
+          maxOutputTokens: 8192,
+        },
+        onEvent: (ev) => {
+          events.push(ev)
+          if (ev.type === 'context.compaction' && ev.phase === 'started' && !cancelTriggered) {
+            cancelTriggered = true
+            void sessionRef.cancel()
+          }
+        },
+      },
+      { homeDir, runtimePath: HOST_RUNTIME },
+    )
+    sessionRef = session
+    openSessions.push(session)
+
+    expect((await session.run({ text: 'Build large context' })).status).toBe('completed')
+    const beforeCancelTurn = events.length
+    const cancelledRes = await session.run({ text: 'Cancel during compaction' })
+    releaseCompactStream?.()
+    expect(cancelledRes.status).toBe('cancelled')
+
+    const compactions = events
+      .slice(beforeCancelTurn)
+      .filter((e): e is Extract<AgentEvent, { type: 'context.compaction' }> => e.type === 'context.compaction')
+    expect(compactions.map((c) => c.phase)).toEqual(['started', 'skipped'])
+    expect(compactions[1]).toMatchObject({
+      compacting: false,
+      phase: 'skipped',
+      reason: 'cancelled',
+    })
+    expect(compactions[1]?.error).toBeUndefined()
   }, 30_000)
 })

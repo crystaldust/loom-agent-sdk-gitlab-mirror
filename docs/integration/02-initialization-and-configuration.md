@@ -27,7 +27,7 @@ sequenceDiagram
   SDK->>SDK: 构造隔离环境变量 (buildIsolatedRuntimeEnv，不含 apiKey)
   SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
   SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
-  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1')
+  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1')
   SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、skillsDirs、持久化、permissionMode 与 8 基础工具[配 skillsDirs 时含 Skill 共 9 工具]白名单, timeout=10s)
   RT-->>SDK: 返回匹配 threadId、logId、生效 permissionMode 与恢复摘要 (restored / restoredMessageCount)
   SDK-->>Host: resolve(AgentSession) (lifecycle='ready')
@@ -53,6 +53,8 @@ export interface SessionPersistenceState {
   mode: SessionPersistenceMode
   restored: boolean
   restoredMessageCount: number
+  locked: boolean
+  error?: { code: 'session_persistence_failed'; message: string }
 }
 
 export interface SessionOptions {

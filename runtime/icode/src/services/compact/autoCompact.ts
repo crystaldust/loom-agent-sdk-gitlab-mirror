@@ -210,6 +210,35 @@ export function buildTokenUsageFrame(
 }
 
 /**
+ * 压缩刚完成时的上下文水位帧：compact_boundary 入队瞬间 summaryMessages 尚未进入 mutableMessages，
+ * 因此以 compactMetadata.postTokens（已知的精确压缩后估算值）与模型常规阈值直接构造，避免瞬时跌落为 0。
+ */
+export function buildPostCompactTokenUsageFrame(
+  postTokens: number,
+  model: string,
+  sessionId: string,
+): { type: 'token_usage'; phase: 'post_compact' } & TokenUsageSnapshot {
+  const threshold = getAutoCompactThreshold(model)
+  const emittedThreshold =
+    threshold === AUTOCOMPACT_DISABLED_THRESHOLD ? 0 : threshold
+  const warning =
+    emittedThreshold > 0 && postTokens >= emittedThreshold * 0.95
+      ? 'critical'
+      : emittedThreshold > 0 && postTokens >= emittedThreshold * 0.85
+        ? 'approaching'
+        : undefined
+  return {
+    type: 'token_usage',
+    phase: 'post_compact',
+    sessionId,
+    current: postTokens,
+    threshold: emittedThreshold,
+    ...(warning && { warning }),
+    model,
+  }
+}
+
+/**
  * 把「进入本 ModelCall 前的上下文快照」发给宿主 ContextMeter，每个 model call 前调一次
  * （autoCompactIfNeeded 在 query 循环顶部，per model call）。两条产品线路：
  * - `--print` / SDK：stdout 直写 JSON（REPL/TUI 不 emit，binary 自带 ink ContextMeter，
@@ -544,7 +573,9 @@ export async function autoCompactIfNeeded(
   } catch (error) {
     const isAborted =
       hasExactErrorMessage(error, ERROR_MESSAGE_USER_ABORT) ||
-      toolUseContext.abortController.signal.aborted
+      toolUseContext.abortController.signal.aborted ||
+      (error instanceof Error &&
+        (error.name === 'AbortError' || error.name === 'APIUserAbortError'))
     if (!isAborted) {
       logError(error)
     }
@@ -563,18 +594,29 @@ export async function autoCompactIfNeeded(
     if (isDirectProviderMode()) {
       const errMsg = error instanceof Error ? error.message : String(error)
       const lower = errMsg.toLowerCase()
-      const errorCode = lower.includes('prompt is too long')
-        ? 'context_length_exceeded'
-        : lower.includes('401') || lower.includes('authentication')
-          ? 'model_auth_error'
-          : lower.includes('429') || lower.includes('rate limit')
-            ? 'model_rate_limited'
-            : lower.includes('timeout') || lower.includes('timed out')
-              ? 'model_timeout'
-              : 'model_request_error'
+      const errorCode =
+        lower.includes('prompt is too long') ||
+        lower.includes('conversation too long') ||
+        /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*413\b/.test(lower)
+          ? 'context_length_exceeded'
+          : lower.includes('compaction interrupted') ||
+              lower.includes('incomplete response') ||
+              lower.includes('stream ended') ||
+              lower.includes('econnreset')
+            ? 'stream_interrupted'
+            : /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*401\b/.test(lower) ||
+                lower.includes('authentication') ||
+                lower.includes('invalid api key')
+              ? 'model_auth_error'
+              : /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*429\b/.test(lower) ||
+                  lower.includes('rate limit')
+                ? 'model_rate_limited'
+                : lower.includes('timeout') || lower.includes('timed out')
+                  ? 'model_timeout'
+                  : 'api_error'
       getDirectProviderThreadState(currentThreadId())?.emit?.({
         type: 'compaction_status',
-        phase: 'failed',
+        phase: isAborted ? 'skipped' : 'failed',
         trigger: 'auto',
         preTokens: tokenCountWithEstimation(messages),
         ...(isAborted

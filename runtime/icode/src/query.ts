@@ -817,6 +817,7 @@ async function* queryLoop(
         try {
           let streamingFallbackOccured = false
           let hasEmittedSemanticOutput = false
+          let activeStreamUpstreamId: string | undefined
           const hasRawImagesInAttempt = messagesForQuery.some(
             messageHasRawImageBlocks,
           )
@@ -900,13 +901,36 @@ async function* queryLoop(
               // Yield tombstones for orphaned messages so they're removed from UI and transcript.
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
+              const discardReason = streamingFallbackOccured ? 'stream_retry' : 'content_refusal'
+              const tombstonedUpstreamIds = new Set<string>()
               for (const msg of assistantMessages) {
+                if (typeof msg.message?.id === 'string' && msg.message.id) {
+                  tombstonedUpstreamIds.add(msg.message.id)
+                }
                 yield {
                   type: 'tombstone' as const,
                   message: msg,
-                  discardReason: streamingFallbackOccured ? 'stream_retry' : 'content_refusal',
+                  discardReason,
                 } as unknown as Message
               }
+              if (
+                isDirectProviderMode() &&
+                activeStreamUpstreamId &&
+                !tombstonedUpstreamIds.has(activeStreamUpstreamId)
+              ) {
+                // Single-block stream retried/terminated before content_block_stop:
+                // partial_assistant_text was already emitted to the host under activeStreamUpstreamId
+                // even though no completed AssistantMessage reached assistantMessages yet.
+                yield {
+                  type: 'tombstone' as const,
+                  message: {
+                    type: 'assistant' as const,
+                    message: { id: activeStreamUpstreamId },
+                  },
+                  discardReason,
+                } as unknown as Message
+              }
+              activeStreamUpstreamId = undefined
               logEvent('tengu_orphaned_messages_tombstoned', {
                 orphanedMessageCount: assistantMessages.length,
                 queryChainId: queryChainIdForAnalytics,
@@ -943,8 +967,13 @@ async function* queryLoop(
               streamingFallbackOccured = false
             }
             if (message.type === 'stream_event') {
-              const evType = (message.event as { type?: string } | undefined)
-                ?.type
+              const streamEv = message.event as { type?: string; message?: { id?: string } } | undefined
+              const evType = streamEv?.type
+              if (evType === 'message_start' && typeof streamEv?.message?.id === 'string' && streamEv.message.id) {
+                activeStreamUpstreamId = streamEv.message.id
+              } else if (evType === 'message_stop') {
+                activeStreamUpstreamId = undefined
+              }
               if (
                 evType === 'content_block_start' ||
                 evType === 'content_block_delta' ||

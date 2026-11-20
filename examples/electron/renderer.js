@@ -221,7 +221,8 @@
         if (!messageNodes.has(statusId)) {
           const node = document.createElement('div')
           node.className = 'msg system'
-          node.textContent = `历史轮次状态: ${turn.status}`
+          const detail = turn.error ? ` ([${turn.error.code}] ${turn.error.message})` : ''
+          node.textContent = `历史轮次状态: ${turn.status}${detail}`
           messageNodes.set(statusId, node)
           fragment.appendChild(node)
           appended += 1
@@ -746,6 +747,16 @@
       case 'message.completed':
         if (previewState) break
         appendMessage(ev.messageId, 'assistant', ev.text)
+        break
+      case 'message.discarded':
+        if (previewState) break
+        for (const id of ev.messageIds || []) {
+          const node = messageNodes.get(id)
+          if (node) {
+            node.remove()
+            messageNodes.delete(id)
+          }
+        }
         break
       case 'tool.started':
         if (previewState) break

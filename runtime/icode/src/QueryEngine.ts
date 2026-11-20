@@ -33,7 +33,7 @@ import type { CanUseToolFn } from './types/canUseTool.js'
 import { loadMemoryPrompt } from './memdir/memdir.js'
 import { hasAutoMemPathOverride } from './memdir/paths.js'
 import { query } from './query.js'
-import { buildTokenUsageFrame } from './services/compact/autoCompact.js'
+import { buildPostCompactTokenUsageFrame, buildTokenUsageFrame } from './services/compact/autoCompact.js'
 import { stripImagesFromMessages } from './services/compact/compact.js'
 import { isDirectProviderMode } from './cli/directProviderState.js'
 import {
@@ -1086,11 +1086,11 @@ export class QueryEngine {
               compact_metadata: compactMeta,
             }
             if (isDirectProviderMode()) {
-              yield buildTokenUsageFrame(
-                this.mutableMessages,
-                mainLoopModel,
-                getSessionId(),
-                'post_compact',
+              const postTokens = message.compactMetadata.postTokens
+              yield (
+                typeof postTokens === 'number' && postTokens > 0
+                  ? buildPostCompactTokenUsageFrame(postTokens, mainLoopModel, getSessionId())
+                  : buildTokenUsageFrame(this.mutableMessages, mainLoopModel, getSessionId(), 'post_compact')
               ) as unknown as SDKMessage
             }
           }

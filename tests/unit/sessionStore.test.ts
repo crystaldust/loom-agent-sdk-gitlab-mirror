@@ -620,14 +620,24 @@ describe('sessionStore multi-account userId isolation', () => {
         type: 'turn.finished',
         runId: 'r-crash',
         status: 'interrupted',
-        errorMessage: 'Runtime terminated unexpectedly',
+        errorMessage: 'Runtime shutdown timed out before turn completion',
         seq: 8,
         ts: 3002,
+      },
+      { type: 'turn.started', runId: 'r-empty-err', messageId: 'r-empty-err', text: 'Blank error turn', seq: 9, ts: 4001 },
+      {
+        type: 'turn.finished',
+        runId: 'r-empty-err',
+        status: 'failed',
+        errorCode: 'model_request_error',
+        errorMessage: '   ',
+        seq: 10,
+        ts: 4002,
       },
     ])
 
     const page = await readSessionMessages({ sessionId, limitTurns: 10 }, { homeDir })
-    expect(page.turns).toHaveLength(3)
+    expect(page.turns).toHaveLength(4)
     expect(page.turns[0]?.error).toBeUndefined()
     expect(page.turns[1]).toMatchObject({
       runId: 'r-ptl',
@@ -638,12 +648,22 @@ describe('sessionStore multi-account userId isolation', () => {
     })
     expect(page.turns[1]?.error?.message).toContain('Prompt is too long')
     expect(page.turns[1]?.error?.message).not.toContain('sk-history-secret-999')
+    // interrupted without errorCode must stay runtime_crashed even if errorMessage mentions "timed out"
     expect(page.turns[2]).toMatchObject({
       runId: 'r-crash',
       status: 'interrupted',
       error: {
         code: 'runtime_crashed',
-        message: 'Runtime terminated unexpectedly',
+        message: 'Runtime shutdown timed out before turn completion',
+      },
+    })
+    // Empty/whitespace errorMessage falls back cleanly to "Run failed"
+    expect(page.turns[3]).toMatchObject({
+      runId: 'r-empty-err',
+      status: 'failed',
+      error: {
+        code: 'model_request_error',
+        message: 'Run failed',
       },
     })
   })

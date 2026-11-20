@@ -411,7 +411,7 @@ export type AgentEvent =
     })
   | (EventBase & {
       type: 'context.compaction'
-      runId?: string
+      runId: string
       compacting: boolean
       phase: CompactionPhase
       trigger: CompactionTrigger

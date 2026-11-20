@@ -422,7 +422,11 @@ export function readAccountSessionMessages(
   sdkPaths: SdkStoragePaths,
   sessionId: string,
   limitTurns: number,
-  { beforeCursor, expectedLogId }: { beforeCursor?: MessagesCursorPayload; expectedLogId?: string },
+  {
+    beforeCursor,
+    expectedLogId,
+    apiKeyForRedaction,
+  }: { beforeCursor?: MessagesCursorPayload; expectedLogId?: string; apiKeyForRedaction?: string },
 ): { turns: PersistedTurn[]; nextCursor: string | null } {
   const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
   if (!match) {
@@ -601,13 +605,20 @@ export function readAccountSessionMessages(
     const oldestTurn = collectedOrder[0]!
     const turns: PersistedTurn[] = collectedOrder.map((t) => {
       t.messages.sort((a, b) => a.seq - b.seq)
+      const rawErrorMessage =
+        typeof t.finished?.errorMessage === 'string' && t.finished.errorMessage.trim().length > 0
+          ? t.finished.errorMessage
+          : undefined
       const error =
         t.finished &&
         (t.finished.status === 'failed' || t.finished.status === 'interrupted') &&
         (t.finished.errorCode !== undefined || t.finished.errorMessage !== undefined)
           ? {
-              code: mapRuntimeErrorCode(t.finished.errorCode, t.finished.errorMessage),
-              message: scrubApiKey(t.finished.errorMessage ?? `Run ${t.finished.status}`),
+              code:
+                t.finished.status === 'interrupted' && !t.finished.errorCode
+                  ? 'runtime_crashed'
+                  : mapRuntimeErrorCode(t.finished.errorCode, rawErrorMessage),
+              message: scrubApiKey(rawErrorMessage ?? `Run ${t.finished.status}`, apiKeyForRedaction),
             }
           : undefined
       return {

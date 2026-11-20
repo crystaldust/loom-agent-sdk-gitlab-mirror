@@ -24,6 +24,7 @@ import {
   ModelConfigSchema,
   SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
+  SDK_SERVER_CAPABILITY_OBSERVABILITY,
   type ServerEvent,
 } from './protocol/v1.js'
 import { resolveRuntimePath, validateExecutableFile } from './runtimeResolver.js'
@@ -433,7 +434,9 @@ export class SessionOwner implements AgentSession {
   private resolvedInteractions = new Set<string>()
   private cancelledInteractions = new Set<string>()
   private respondingInteractions = new Map<string, Promise<ResponseReceipt>>()
-  private listeners = new Set<(event: AgentEvent) => void>()
+  private listeners = new Map<symbol, (event: AgentEvent) => void>()
+  private pendingEmitQueue: EventPayload[] = []
+  private isDrainingEmitQueue = false
   private readyEmitted = false
   private readyTimer?: ReturnType<typeof setTimeout>
   private downgradeWarning?: string
@@ -510,6 +513,7 @@ export class SessionOwner implements AgentSession {
       }
       const page = readAccountSessionMessages(owner.sdkPaths, owner.sessionId, limitTurns, {
         expectedLogId: owner.logId,
+        apiKeyForRedaction: owner.options.model.apiKey,
       })
       return { session: owner, ...page }
     })
@@ -739,17 +743,18 @@ export class SessionOwner implements AgentSession {
     if (typeof listener !== 'function') {
       throw new AgentSdkError('invalid_config', 'subscribe listener must be a function')
     }
-    this.listeners.add(listener)
+    const token = Symbol('subscriber')
+    this.listeners.set(token, listener)
     let active = true
     return () => {
       if (!active) return
       active = false
-      this.listeners.delete(listener)
+      this.listeners.delete(token)
     }
   }
 
   async send(input: RunInput): Promise<{ runId: string }> {
-    return this.startRun(input)
+    return this.startRun(input).admission
   }
 
   async run(input: RunInput, options?: RunOptions): Promise<RunResult> {
@@ -762,11 +767,15 @@ export class SessionOwner implements AgentSession {
       (typeof signal !== 'object' ||
         signal === null ||
         typeof signal.aborted !== 'boolean' ||
-        typeof signal.addEventListener !== 'function')
+        typeof signal.addEventListener !== 'function' ||
+        typeof signal.removeEventListener !== 'function')
     ) {
       throw new AgentSdkError('invalid_config', 'run options.signal must be an AbortSignal')
     }
 
+    this.validateRunPreconditions(input)
+    this.flushPendingReadyEvent()
+    // Re-check after ready listeners in case a re-entrant callback disposed, started a run, or aborted the signal.
     this.validateRunPreconditions(input)
     if (signal?.aborted) {
       return {
@@ -781,9 +790,11 @@ export class SessionOwner implements AgentSession {
 
     let resolveResult!: (result: RunResult) => void
     const result = new Promise<RunResult>(resolve => { resolveResult = resolve })
-    const admission = this.startRun(input, resolveResult)
+    const { runId: targetRunId, admission } = this.startRun(input, resolveResult)
     const onAbort = () => {
-      void this.cancel()
+      if (this.activeRun?.runId === targetRunId) {
+        void this.cancel()
+      }
     }
     if (signal) {
       if (signal.aborted) {
@@ -833,7 +844,10 @@ export class SessionOwner implements AgentSession {
     return { text, skillInvocation }
   }
 
-  private startRun(input: RunInput, resolveResult?: (result: RunResult) => void): Promise<{ runId: string }> {
+  private startRun(
+    input: RunInput,
+    resolveResult?: (result: RunResult) => void,
+  ): { runId: string; admission: Promise<{ runId: string }> } {
     let { text, skillInvocation } = this.validateRunPreconditions(input)
     this.flushPendingReadyEvent()
     // Re-check after ready listeners in case a re-entrant callback disposed or started another run.
@@ -899,7 +913,7 @@ export class SessionOwner implements AgentSession {
 
     if (!requiresAdmission) {
       this.markRunAdmitted(run)
-      if (this.lifecycle !== 'ready') return admissionPromise
+      if (this.lifecycle !== 'ready') return { runId, admission: admissionPromise }
     }
 
     // A terminal frame may precede the RPC drain. Do not release the run until
@@ -983,6 +997,9 @@ export class SessionOwner implements AgentSession {
           this.finalizeActiveRun(this.outcomeFromTurnFinished(run.turnFinished, scrubApiKey(errorMessage(err), this.options.model.apiKey)))
           return
         }
+        if (rawCode === 'session_persistence_failed') {
+          this.lockPersistence(errorMessage(err), run)
+        }
         this.finalizeActiveRun({
           status: rawCode === 'runtime_crashed' ? 'interrupted' : 'failed',
           error: {
@@ -992,7 +1009,7 @@ export class SessionOwner implements AgentSession {
         })
       })
 
-    return admissionPromise
+    return { runId, admission: admissionPromise }
   }
 
   getState(): SessionState {
@@ -1183,17 +1200,13 @@ export class SessionOwner implements AgentSession {
     }
     const wasClosing = this.lifecycle === 'closing'
     this.lifecycle = 'closing'
-    const pending = Promise.resolve().then(() => this.doDispose(wasClosing)).catch((err) => {
+    const pending = Promise.resolve().then(() => this.doDispose()).catch((err) => {
       if (this.disposePromise === pending) {
         this.disposePromise = null
       }
       throw err
     })
     this.disposePromise = pending
-    return pending
-  }
-
-  private async doDispose(wasClosing: boolean): Promise<void> {
     if (this.startupSettled && !wasClosing) {
       this.emit({
         type: 'session.state',
@@ -1202,7 +1215,10 @@ export class SessionOwner implements AgentSession {
         state: 'closing',
       })
     }
+    return pending
+  }
 
+  private async doDispose(): Promise<void> {
     if (this.runtimeExitSettlingPromise) {
       await this.runtimeExitSettlingPromise.catch(() => {})
     }
@@ -1234,9 +1250,13 @@ export class SessionOwner implements AgentSession {
     try {
       await this.reclaimRuntime()
     } catch (err) {
+      const reclaimMsg = scrubApiKey(`Runtime cleanup failed: ${errorMessage(err)}`, this.options.model.apiKey)
       this.lifecycleError = {
         code: 'runtime_unavailable',
-        message: scrubApiKey(`Runtime cleanup failed: ${errorMessage(err)}`, this.options.model.apiKey),
+        message: reclaimMsg,
+      }
+      if (this.startupSettled) {
+        this.emitDiagnostic('error', reclaimMsg, 'runtime_unavailable', undefined, false)
       }
       throw err
     }
@@ -1252,6 +1272,7 @@ export class SessionOwner implements AgentSession {
         state: 'closed',
       })
     }
+    this.listeners.clear()
   }
 
   private clearReadyTimer(): void {
@@ -1274,7 +1295,9 @@ export class SessionOwner implements AgentSession {
     if (this.downgradeWarning) {
       const warning = this.downgradeWarning
       this.downgradeWarning = undefined
-      this.emitDiagnostic('warn', warning)
+      if (this.lifecycle === 'ready') {
+        this.emitDiagnostic('warn', warning, undefined, undefined, false)
+      }
     }
   }
 
@@ -1288,9 +1311,21 @@ export class SessionOwner implements AgentSession {
 
   private computeNextInteractionState(
     run: ActiveRunState,
-  ): { statusChanged: boolean; nextStatus: ActiveRunState['status']; phaseChanged: boolean; nextPhase: RunPhase } {
+  ): {
+    statusChanged: boolean
+    nextStatus: ActiveRunState['status']
+    phaseChanged: boolean
+    nextPhase: RunPhase
+    nextPhaseDetail?: RunPhaseDetail
+  } {
     if (run.status === 'cancelling') {
-      return { statusChanged: false, nextStatus: run.status, phaseChanged: false, nextPhase: run.phase }
+      return {
+        statusChanged: false,
+        nextStatus: run.status,
+        phaseChanged: false,
+        nextPhase: run.phase,
+        nextPhaseDetail: run.phaseDetail,
+      }
     }
     const remaining = this.getPendingInteractionsForRun(run.runId)
     const nextStatus: ActiveRunState['status'] =
@@ -1310,17 +1345,31 @@ export class SessionOwner implements AgentSession {
           : run.activeTools.size > 0
             ? 'executing_tools'
             : 'waiting_model'
-    const phaseChanged = nextPhase !== run.phase
+    const firstActiveTool = nextPhase === 'executing_tools' ? run.activeTools.values().next().value : undefined
+    const nextPhaseDetail: RunPhaseDetail | undefined = firstActiveTool
+      ? { toolUseId: firstActiveTool.toolUseId, toolName: firstActiveTool.toolName }
+      : undefined
+    if (run.retry) {
+      run.retry = undefined
+    }
+    const detailChanged = JSON.stringify(run.phaseDetail ?? null) !== JSON.stringify(nextPhaseDetail ?? null)
+    const phaseChanged = nextPhase !== run.phase || detailChanged
     if (phaseChanged) {
       run.phase = nextPhase
-      run.phaseDetail = undefined
+      run.phaseDetail = nextPhaseDetail ? { ...nextPhaseDetail } : undefined
     }
-    return { statusChanged, nextStatus, phaseChanged, nextPhase }
+    return { statusChanged, nextStatus, phaseChanged, nextPhase, nextPhaseDetail }
   }
 
   private emitPostInteractionTransition(
     run: ActiveRunState,
-    transition: { statusChanged: boolean; nextStatus: ActiveRunState['status']; phaseChanged: boolean; nextPhase: RunPhase },
+    transition: {
+      statusChanged: boolean
+      nextStatus: ActiveRunState['status']
+      phaseChanged: boolean
+      nextPhase: RunPhase
+      nextPhaseDetail?: RunPhaseDetail
+    },
   ): void {
     if (this.lifecycle !== 'ready' || this.activeRun !== run || run.status === 'cancelling') return
     if (
@@ -1337,13 +1386,20 @@ export class SessionOwner implements AgentSession {
         status: transition.nextStatus,
       })
     }
-    if (transition.phaseChanged && this.lifecycle === 'ready' && this.activeRun === run && run.phase === transition.nextPhase) {
+    if (
+      transition.phaseChanged &&
+      this.lifecycle === 'ready' &&
+      this.activeRun === run &&
+      (run.status as ActiveRunState['status']) !== 'cancelling' &&
+      run.phase === transition.nextPhase
+    ) {
       this.emit({
         type: 'run.phase',
         sessionId: this.sessionId,
         runId: run.runId,
         timestamp: Date.now(),
         phase: transition.nextPhase,
+        ...(transition.nextPhaseDetail ? { detail: { ...transition.nextPhaseDetail } } : {}),
       })
     }
   }
@@ -1351,6 +1407,13 @@ export class SessionOwner implements AgentSession {
   private setRunPhase(run: ActiveRunState, phase: RunPhase, detail?: RunPhaseDetail, forceEmit = false): void {
     if (this.lifecycle !== 'ready' || this.activeRun !== run) return
     if (run.status === 'cancelling' && phase !== 'committing') return
+    if (
+      phase !== 'waiting_interaction' &&
+      phase !== 'committing' &&
+      this.getPendingInteractionsForRun(run.runId).length > 0
+    ) {
+      return
+    }
     if (phase !== 'retrying_model' && run.retry) {
       run.retry = undefined
     }
@@ -1371,6 +1434,12 @@ export class SessionOwner implements AgentSession {
   private lockPersistence(rawMessage: string, run?: ActiveRunState): void {
     const message = scrubApiKey(rawMessage, this.options.model.apiKey)
     const error = { code: 'session_persistence_failed' as const, message }
+    if (this.persistenceLocked) {
+      if (run && !run.persistenceError) {
+        run.persistenceError = this.persistenceState.error ?? error
+      }
+      return
+    }
     this.persistenceLocked = true
     this.persistenceFailureMessage = message
     this.persistenceState = {
@@ -1435,10 +1504,10 @@ export class SessionOwner implements AgentSession {
     if (run.admitted) return
     const cancelledBeforeAdmission = run.cancelRequested
     run.admitted = true
+    run.phase = 'waiting_model'
+    run.phaseDetail = undefined
     if (!cancelledBeforeAdmission) {
       run.status = 'running'
-      run.phase = 'waiting_model'
-      run.phaseDetail = undefined
     }
     this.emit({
       type: 'run.state',
@@ -1491,6 +1560,10 @@ export class SessionOwner implements AgentSession {
 
   private handleServerEvent(threadId: string, event: ServerEvent): void {
     if (threadId !== this.threadId || this.lifecycle !== 'ready') return
+    if (this.startupSettled && !this.readyEmitted) {
+      this.flushPendingReadyEvent()
+      if ((this.lifecycle as SessionLifecycle) !== 'ready') return
+    }
     const run = this.activeRun
 
     switch (event.type) {
@@ -1660,11 +1733,20 @@ export class SessionOwner implements AgentSession {
         if (
           this.lifecycle === 'ready' &&
           this.activeRun === run &&
-          run.activeTools.size === 0 &&
           !run.compacting &&
           this.getPendingInteractionsForRun(run.runId).length === 0
         ) {
-          this.setRunPhase(run, 'waiting_model')
+          if (run.activeTools.size === 0) {
+            this.setRunPhase(run, 'waiting_model')
+          } else if (run.phase === 'executing_tools' && run.phaseDetail?.toolUseId === event.toolUseId) {
+            const nextTool = run.activeTools.values().next().value
+            if (nextTool) {
+              this.setRunPhase(run, 'executing_tools', {
+                toolUseId: nextTool.toolUseId,
+                toolName: nextTool.toolName,
+              })
+            }
+          }
         }
         break
       }
@@ -1708,17 +1790,16 @@ export class SessionOwner implements AgentSession {
           this.expireInteractions(run.runId, 'run_cancelled')
           break
         }
-        run.status = isQuestion ? 'waiting_input' : 'waiting_approval'
-        this.setRunPhase(run, 'waiting_interaction')
-
-        this.emit({
-          type: 'run.state',
-          sessionId: this.sessionId,
-          runId: run.runId,
-          timestamp: Date.now(),
-          status: run.status,
-        })
-        if (this.lifecycle !== 'ready' || this.activeRun !== run || this.pendingInteractions.get(event.requestId)?.interaction !== interaction) break
+        const transition = this.computeNextInteractionState(run)
+        this.emitPostInteractionTransition(run, transition)
+        if (
+          this.lifecycle !== 'ready' ||
+          this.activeRun !== run ||
+          (run.status as ActiveRunState['status']) === 'cancelling' ||
+          this.pendingInteractions.get(event.requestId)?.interaction !== interaction
+        ) {
+          break
+        }
         this.emit({
           type: 'interaction.requested',
           sessionId: this.sessionId,
@@ -1762,7 +1843,7 @@ export class SessionOwner implements AgentSession {
           ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
         }
         this.domainKnowledge = status
-        if (run.phase === 'waiting_model' || run.phase === 'admitting') {
+        if (run.admitted && run.phase === 'waiting_model') {
           this.setRunPhase(run, 'preparing_context')
         }
         this.emit({
@@ -1796,7 +1877,7 @@ export class SessionOwner implements AgentSession {
           ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
         }
         this.skills = status
-        if (run.phase === 'waiting_model' || run.phase === 'admitting') {
+        if (run.admitted && run.phase === 'waiting_model') {
           this.setRunPhase(run, 'preparing_context')
         }
         this.emit({
@@ -1847,23 +1928,28 @@ export class SessionOwner implements AgentSession {
       }
 
       case 'compaction_status': {
+        if (!run) break
         const now = Date.now()
-        const compacting = event.phase === 'started'
-        const mappedError = event.phase === 'failed'
-          ? {
-              code: mapRuntimeErrorCode(event.errorCode, event.errorMessage),
-              message: scrubApiKey(event.errorMessage ?? 'Context compaction failed', this.options.model.apiKey),
-            }
-          : undefined
-        if (run) {
-          run.compacting = compacting
-          if (compacting) {
-            this.setRunPhase(run, 'compacting')
-          }
+        const isCancelled = event.reason === 'cancelled'
+        const effectivePhase = event.phase === 'failed' && isCancelled ? 'skipped' : event.phase
+        const compacting = effectivePhase === 'started'
+        const mappedError =
+          effectivePhase === 'failed'
+            ? {
+                code:
+                  event.errorCode !== undefined || event.errorMessage !== undefined
+                    ? mapRuntimeErrorCode(event.errorCode, event.errorMessage)
+                    : ('model_request_error' as const),
+                message: scrubApiKey(event.errorMessage ?? 'Context compaction failed', this.options.model.apiKey),
+              }
+            : undefined
+        run.compacting = compacting
+        if (compacting) {
+          this.setRunPhase(run, 'compacting')
         }
-        if (event.phase !== 'started') {
+        if (effectivePhase !== 'started') {
           this.lastCompaction = {
-            phase: event.phase,
+            phase: effectivePhase,
             trigger: event.trigger,
             timestamp: now,
             ...(event.preTokens !== undefined ? { preTokens: event.preTokens } : {}),
@@ -1879,10 +1965,10 @@ export class SessionOwner implements AgentSession {
         this.emit({
           type: 'context.compaction',
           sessionId: this.sessionId,
-          ...(run ? { runId: run.runId } : {}),
+          runId: run.runId,
           timestamp: now,
           compacting,
-          phase: event.phase,
+          phase: effectivePhase,
           trigger: event.trigger,
           ...(event.preTokens !== undefined ? { preTokens: event.preTokens } : {}),
           ...(event.postTokens !== undefined ? { postTokens: event.postTokens } : {}),
@@ -1893,20 +1979,30 @@ export class SessionOwner implements AgentSession {
           ...(event.consecutiveFailures !== undefined ? { consecutiveFailures: event.consecutiveFailures } : {}),
           ...(event.circuitBroken !== undefined ? { circuitBroken: event.circuitBroken } : {}),
         })
-        if (run && !compacting && this.lifecycle === 'ready' && this.activeRun === run && run.phase === 'compacting') {
+        if (
+          !compacting &&
+          this.lifecycle === 'ready' &&
+          this.activeRun === run &&
+          (run.phase === 'compacting' || run.phase === 'retrying_model')
+        ) {
           const nextPhase: RunPhase =
             this.getPendingInteractionsForRun(run.runId).length > 0
               ? 'waiting_interaction'
               : run.activeTools.size > 0
                 ? 'executing_tools'
                 : 'waiting_model'
-          this.setRunPhase(run, nextPhase)
+          const firstActiveTool = nextPhase === 'executing_tools' ? run.activeTools.values().next().value : undefined
+          this.setRunPhase(
+            run,
+            nextPhase,
+            firstActiveTool ? { toolUseId: firstActiveTool.toolUseId, toolName: firstActiveTool.toolName } : undefined,
+          )
         }
         break
       }
 
       case 'session_status': {
-        if (!run) break
+        if (!run || this.client.capabilities.includes(SDK_SERVER_CAPABILITY_OBSERVABILITY)) break
         const nextCompacting = event.status === 'compacting' ? true : event.status === null && event.permissionMode === undefined ? false : run.compacting
         if (nextCompacting !== run.compacting) {
           const now = Date.now()
@@ -1929,14 +2025,24 @@ export class SessionOwner implements AgentSession {
             phase: nextCompacting ? 'started' : 'completed',
             trigger: 'auto',
           })
-          if (!nextCompacting && this.lifecycle === 'ready' && this.activeRun === run && run.phase === 'compacting') {
+          if (
+            !nextCompacting &&
+            this.lifecycle === 'ready' &&
+            this.activeRun === run &&
+            (run.phase === 'compacting' || run.phase === 'retrying_model')
+          ) {
             const nextPhase: RunPhase =
               this.getPendingInteractionsForRun(run.runId).length > 0
                 ? 'waiting_interaction'
                 : run.activeTools.size > 0
                   ? 'executing_tools'
                   : 'waiting_model'
-            this.setRunPhase(run, nextPhase)
+            const firstActiveTool = nextPhase === 'executing_tools' ? run.activeTools.values().next().value : undefined
+            this.setRunPhase(
+              run,
+              nextPhase,
+              firstActiveTool ? { toolUseId: firstActiveTool.toolUseId, toolName: firstActiveTool.toolName } : undefined,
+            )
           }
         }
         break
@@ -1960,7 +2066,10 @@ export class SessionOwner implements AgentSession {
 
       case 'token_usage': {
         if (!run) break
-        const current = typeof event.data.current === 'number' ? event.data.current : run.estimatedContextTokens
+        const current =
+          typeof event.data.current === 'number' && Number.isFinite(event.data.current) && event.data.current >= 0
+            ? event.data.current
+            : run.estimatedContextTokens
         run.estimatedContextTokens = current
         if (typeof event.data.threshold === 'number' && Number.isFinite(event.data.threshold)) {
           run.autoCompactThresholdTokens = event.data.threshold > 0 ? event.data.threshold : undefined
@@ -1992,7 +2101,7 @@ export class SessionOwner implements AgentSession {
                   : event.errorStatus != null && event.errorStatus >= 400
                     ? 'model_request_error'
                     : undefined
-        const retryMessage = `Model request retrying (attempt=${event.attempt ?? '?'}, status=${event.errorStatus ?? 'network'})`
+        const retryMessage = `Model request retrying (attempt=${attempt}, status=${event.errorStatus ?? 'network'})`
         const now = Date.now()
         if (run && run.admitted) {
           const retryState: RunRetryState = {
@@ -2015,27 +2124,31 @@ export class SessionOwner implements AgentSession {
             },
             true,
           )
-          this.emit({
-            type: 'model.retry',
-            sessionId: this.sessionId,
-            runId: run.runId,
-            timestamp: now,
+          if (this.lifecycle === 'ready' && this.activeRun === run) {
+            this.emit({
+              type: 'model.retry',
+              sessionId: this.sessionId,
+              runId: run.runId,
+              timestamp: now,
+              attempt,
+              ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
+              ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
+              ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
+              ...(errorCode ? { errorCode } : {}),
+              ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
+              message: retryMessage,
+            })
+          }
+        }
+        if (this.lifecycle === 'ready') {
+          this.emitDiagnostic('warn', retryMessage, errorCode, {
             attempt,
             ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
             ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
             ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
-            ...(errorCode ? { errorCode } : {}),
             ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
-            message: retryMessage,
           })
         }
-        this.emitDiagnostic('warn', retryMessage, errorCode, {
-          attempt,
-          ...(event.maxRetries !== undefined ? { maxRetries: event.maxRetries } : {}),
-          ...(event.retryDelayMs !== undefined ? { retryDelayMs: event.retryDelayMs } : {}),
-          ...(event.errorStatus !== undefined ? { errorStatus: event.errorStatus } : {}),
-          ...(event.errorCategory !== undefined ? { errorCategory: event.errorCategory } : {}),
-        })
         break
       }
 
@@ -2147,14 +2260,14 @@ export class SessionOwner implements AgentSession {
 
     if (reclaimed) this.releaseResources()
 
+    if (this.startupSettled && stderrTail && (this.lifecycle === 'unavailable' || this.lifecycle === 'closing')) {
+      this.emitDiagnostic('error', errMsg, 'runtime_crashed', {
+        exitCode,
+        signal,
+        stderrTail,
+      })
+    }
     if (this.lifecycle === 'unavailable' && this.startupSettled) {
-      if (stderrTail) {
-        this.emitDiagnostic('error', errMsg, 'runtime_crashed', {
-          exitCode,
-          signal,
-          stderrTail,
-        })
-      }
       this.emit({
         type: 'session.state',
         sessionId: this.sessionId,
@@ -2340,12 +2453,16 @@ export class SessionOwner implements AgentSession {
     message: string,
     code?: AgentErrorCode,
     details?: Record<string, unknown>,
+    includeRunId = true,
   ): void {
+    if (this.lifecycle === 'ready' && this.startupSettled && !this.readyEmitted) {
+      this.flushPendingReadyEvent()
+    }
     const scrubbedDetails = details ? scrubDetailsRecord(details, this.options.model.apiKey) : undefined
     this.emit({
       type: 'diagnostic',
       sessionId: this.sessionId,
-      ...(this.activeRun ? { runId: this.activeRun.runId } : {}),
+      ...(includeRunId && this.activeRun ? { runId: this.activeRun.runId } : {}),
       timestamp: Date.now(),
       level,
       ...(code ? { code } : {}),
@@ -2355,26 +2472,36 @@ export class SessionOwner implements AgentSession {
   }
 
   private emit(event: EventPayload): void {
-    const sequence = ++this.sequence
-    const fullEvent = { ...event, sessionInstanceId: this.sessionInstanceId, sequence } as AgentEvent
-    const deliver = (fn: (ev: AgentEvent) => void, label: string): void => {
-      try {
-        fn(structuredClone(fullEvent))
-      } catch (err) {
-        // Isolate host callback failures; never interrupt agent execution.
-        try {
-          console.error(`[loom-agent-sdk] ${label} callback threw:`, scrubApiKey(errorMessage(err), this.options.model.apiKey))
-        } catch {
-          /* ignore */
+    this.pendingEmitQueue.push(event)
+    if (this.isDrainingEmitQueue) return
+    this.isDrainingEmitQueue = true
+    try {
+      while (this.pendingEmitQueue.length > 0) {
+        const next = this.pendingEmitQueue.shift()!
+        const sequence = ++this.sequence
+        const fullEvent = { ...next, sessionInstanceId: this.sessionInstanceId, sequence } as AgentEvent
+        const subscriberSnapshot = Array.from(this.listeners.keys())
+        const deliver = (fn: (ev: AgentEvent) => void, label: string): void => {
+          try {
+            fn(structuredClone(fullEvent))
+          } catch (err) {
+            // Isolate host callback failures; never interrupt agent execution.
+            try {
+              console.error(`[loom-agent-sdk] ${label} callback threw:`, scrubApiKey(errorMessage(err), this.options.model.apiKey))
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        deliver(this.options.onEvent, 'onEvent')
+        for (const token of subscriberSnapshot) {
+          const listener = this.listeners.get(token)
+          if (!listener) continue
+          deliver(listener, 'subscribe')
         }
       }
-    }
-    deliver(this.options.onEvent, 'onEvent')
-    if (this.listeners.size > 0) {
-      for (const listener of Array.from(this.listeners)) {
-        if (!this.listeners.has(listener)) continue
-        deliver(listener, 'subscribe')
-      }
+    } finally {
+      this.isDrainingEmitQueue = false
     }
   }
 }
