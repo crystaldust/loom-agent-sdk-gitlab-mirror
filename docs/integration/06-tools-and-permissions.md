@@ -7,7 +7,7 @@
 为确保桌面宿主环境下的行为可控且可审计，SDK 在启动与 `thread/start` 阶段强制执行严格工具白名单：
 
 - **固定启用的 8 个基础内置工具**：`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`AskUserQuestion`、`submit_result`。
-- **按配置启用的受控 `Skill` 工具**：仅当 `SessionOptions.skillsDirs` 配置了非空本地只读技能目录时，Runtime 额外开放受控 `Skill` 工具（只读加载授权目录内 `<skill-name>/SKILL.md` 正文，单次上限 32 KiB，跳过 `disable-model-invocation: true` 技能；严格忽略 `allowed-tools`、`hooks`、`model`、`effort`、`context`、`agent`、`shell` 等越权 frontmatter，禁止内联 `!` shell 宏展开）。未配置 `skillsDirs` 时不开放该工具。
+- **按配置启用的受控 `Skill` 工具**：仅当 `SessionOptions.skillsDirs` 配置了非空本地只读技能目录时，Runtime 额外开放受控 `Skill` 工具（只读加载授权目录内的 `SKILL.md` 正文，跳过 `disable-model-invocation: true` 且禁用越权 frontmatter 与内联 `!` shell 宏，详见 § 4.9 与 [08 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)）。未配置 `skillsDirs` 时不开放该工具。
 - **平台临时限制**：在 **Windows (`win32-x64`)** 上，`Bash` 工具当前会被 Runtime 自动从工具池移除，直到能完全验证命令后代进程在壳退出后的可靠回收。其余工具正常可用。
 - **彻底禁用的能力（fail-closed）**：
   - 子代理与团队编排工具（`Agent`、`SendMessage`、`TaskOutput`、`TaskStop`、`TodoWrite`）
@@ -17,21 +17,21 @@
 
 ## 2. 默认权限决策矩阵
 
-| 工具与目标位置 | 默认权限行为 | 底层安全校验机制 |
-|---|---|---|
-| workspaceRoot 或 outputDir 内的 Read / Glob / Grep / Edit / Write | 自动允许（受保护路径除外） | 字面路径与 realpath 均须落在允许根目录内；防止经符号链接逃逸 |
-| workspaceRoot 或 outputDir 内的受保护路径写入 | 触发一次性审批（waiting_approval） | 检查危险目录与危险文件列表（详见第 3 节），防止通过修改配置实现代码执行或提权 |
-| domainKnowledgeDir 内的 Read / Glob / Grep | 自动只读允许（受保护 SDK 子树除外） | 字面路径与 realpath 均须位于 realpath(domainKnowledgeDir) 内；命中指向目录外的符号链接直接拒绝（deny）；若误将 domainKnowledgeDir 设为 ~/.loom 等包含 SDK 目录的父路径，SDK 受保护路径拦截优先于本规则 |
-| domainKnowledgeDir 内的 Edit / Write | 直接拒绝（deny） | 严格只读守卫优先于所有规则；即使用户愿意批准也绝不触发审批弹窗，不可覆盖 |
-| skillsDirs 内的 Read / Glob / Grep 与 Skill 工具 | 自动只读允许（受保护 SDK 子树除外） | 仅放行显式配置的 skillsDirs 内部只读访问与 SKILL.md 加载（O_NOFOLLOW + realpath 防逃逸）；不隐式读取 ~/.loom/skills |
-| skillsDirs 内的 Edit / Write | 直接拒绝（deny） | 严格只读守卫优先于 bypassPermissions 与所有规则，禁止模型篡改技能文件 |
-| 当前会话外置产物（tool-results 与 user-inputs） | 仅当前会话的对应子目录允许 Read，禁止 Edit/Write 与 Glob/Grep 枚举 | 优先级高于工作区与行业资料规则；涵盖持久化 artifacts/<sessionId>/ 与 disabled 模式 tmp/thread-<sessionId>.artifacts/；禁止子目录自身为符号链接或内部逃逸 |
-| 其余受保护 SDK 根目录（~/.loom/agent-sdk 与 ~/.loom/projects/agent-sdk） | 所有读写、提交（submit_result）一律拒绝；Glob/Grep 静默剔除 | 覆盖默认空间与所有 users/<accountKey>/ 子树；若在父目录如 ~ 执行 Glob/Grep，受保护子树会被静默排除过滤（可能返回空结果） |
-| 允许根目录之外的文件读取、搜索或写入 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 包括读取/写入 workspaceRoot、outputDir、domainKnowledgeDir、skillsDirs 之外的文件（~/.loom 内部受保护状态与 Windows 非法路径仍硬拒绝）；default 下拒绝后不执行 |
-| Glob 的 pattern 解析目录在允许目录外 | default 下触发一次性审批（waiting_approval）；bypassPermissions 下免审放行 | 例如 pattern 传入允许根目录以外的绝对路径匹配时，按实际解析目录判定越界；~/.loom 受保护目录仍硬拒绝 |
-| Bash（包含 ls / pwd / cat 等只读命令） | default 下每次强制单次审批（waiting_approval）；bypassPermissions 下免审直接执行（命中 safetyCheck 仍审批） | 绕过内置只读命令免审批列表；default 下每次执行均需用户单次确认；Windows 下固定禁用 Bash |
-| AskUserQuestion | 触发交互提问（waiting_input） | 通过 interaction.requested 交给宿主 UI 收集答案 |
-| submit_result | 自动执行并内部校验 | 校验 JSON 可序列化与文件在允许目录内存在，无磁盘写入副作用 |
+| 工具与目标位置 | default 模式 | bypassPermissions 模式 | 底层安全校验机制 |
+|---|---|---|---|
+| workspaceRoot 或 outputDir 内的 Read / Glob / Grep / Edit / Write | 自动允许（受保护路径除外） | 自动允许（受保护路径除外） | 字面路径与 realpath 均须落在允许根目录内，防止经符号链接逃逸 |
+| workspaceRoot 或 outputDir 内的受保护路径写入 | 一次性审批（waiting_approval） | 仍须一次性审批（bypass-immune） | 检查危险目录与危险文件列表（见第 3 节），防止借配置修改实现提权 |
+| domainKnowledgeDir 内的 Read / Glob / Grep | 自动只读允许 | 自动只读允许 | 字面与 realpath 均须位于 realpath(domainKnowledgeDir) 内；越界符号链接直接拒绝（deny），受保护 SDK 子树拦截优先 |
+| domainKnowledgeDir 内的 Edit / Write | 直接拒绝（deny） | 直接拒绝（deny） | 严格只读守卫优先于所有规则，绝不触发审批弹窗 |
+| skillsDirs 内的 Read / Glob / Grep 与 Skill 工具 | 自动只读允许 | 自动只读允许 | 仅放行显式配置的 skillsDirs 内部只读访问与 SKILL.md 加载（O_NOFOLLOW + realpath 防逃逸），不隐式读个人技能目录 |
+| skillsDirs 内的 Edit / Write | 直接拒绝（deny） | 直接拒绝（deny） | 严格只读守卫优先于所有规则，禁止模型篡改技能文件 |
+| 当前会话外置产物（tool-results 与 user-inputs） | 仅当前会话允许 Read，禁写与 Glob/Grep 枚举 | 同左（仅 Read，禁写与枚举） | 覆盖持久化 artifacts/{sessionId}/ 与 disabled 模式 tmp/thread-{sessionId}.artifacts/，禁符号链接与内部逃逸 |
+| 其余受保护 SDK 根目录（~/.loom/agent-sdk 与 ~/.loom/projects/agent-sdk） | 所有读写与提交拒绝；Glob/Grep 静默剔除 | 同左（一律拒绝与静默剔除） | 覆盖默认空间与所有 users/{accountKey}/ 子树；在父目录（如 ~）检索时静默过滤受保护子树 |
+| 允许根目录之外的文件读写与搜索 | 一次性审批（waiting_approval） | 免审放行（受保护与非法路径除外） | 包括允许根目录之外的文件访问；~/.loom 受保护状态与 Windows 非法路径仍硬拒绝 |
+| Glob 的 pattern 解析目录在允许目录外 | 一次性审批（waiting_approval） | 免审放行（受保护路径除外） | 按 pattern 实际解析目录判定越界，~/.loom 受保护子树仍硬拒绝 |
+| Bash（含 ls / pwd / cat 等只读命令） | 每次强制单次审批（waiting_approval） | 免审执行（命中 safetyCheck 仍审批） | 绕过内置只读命令免审批列表；Windows 下固定禁用 Bash |
+| AskUserQuestion | 触发交互提问（waiting_input） | 仍触发交互提问（waiting_input） | 通过 interaction.requested 交给宿主 UI 收集答案 |
+| submit_result | 自动执行并内部校验 | 自动执行并内部校验 | 校验 JSON 可序列化与文件在允许目录内存在，无磁盘写入副作用 |
 
 > 关于 Bash 安全边界的严肃声明：
 > 一旦宿主用户对某次 `Bash` 审批返回 `allow`（或会话启用了 `bypassPermissions` 免审批模式），Runtime 会在本机操作系统直接执行该 shell 命令（**不提供操作系统级容器或虚拟沙箱隔离**）。行业目录对 `Read`/`Edit`/`Write` 工具的只读守卫**不能**隔离已执行的 `Bash` 子进程自身的系统调用。因此，在 `default` 模式下宿主 UI 应醒目展示 `input.command`；**仅在宿主运行环境自身受控或处于容器隔离内时，才建议开启 `bypassPermissions`**。
@@ -65,7 +65,7 @@
   - NTFS 备用数据流（包含非盘符冒号 `:`）与尾部带点或空格路径（含 `...` 等连续点路径段）
   - DOS 保留设备名（`CON`、`CONIN$`、`CONOUT$`、`PRN`、`AUX`、`NUL`、`COM1-9`、`LPT1-9` 及其上标/带扩展名变体）
   - 经过任何符号链接（symlink）或目录联接点（junction）的路径（逐级 `lstatSync` 检测）
-- **Windows 可疑路径强制人工审批（`waiting_approval`）**：`8.3` 短文件名（匹配 `~数字`）会触发人工审批确认（与第 09 章 Q8 一致）。
+- **8.3 短文件名可疑路径审批（全平台检测）**：命中 Windows `8.3` 短文件名模式（`~数字`）时，全平台均执行拦截——其中 `Edit` / `Write` 走 `safetyCheck` 强制审批（`bypassPermissions` 下仍不可绕过），`Read` / `Glob` / `Grep` 在 `default` 模式下触发审批（`bypassPermissions` 下放行；`domainKnowledgeDir` 与 `skillsDirs` 合法只读路径优先放行）。与第 09 章 Q8 一致。
 
 ## 4. 内置工具 Schema 与可见输出边界
 
@@ -76,7 +76,7 @@
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | file_path | string | 是 | 要读取文件的绝对路径 |
-| offset | number | 否 | 起始行号（1-based 正整数，默认 1；传入 0 等价于 1），大文件分段读取 |
+| offset | number | 否 | 起始行号（非负整数，1-based 行号，默认 1；传入 0 等价于 1），大文件分段读取 |
 | limit | number | 否 | 读取行数（> 0 的整数），配合 offset 使用 |
 | pages | string | 否 | 仅对 PDF 生效的页码范围（例如 "1-5"、"3"、"10-20"） |
 
@@ -163,7 +163,7 @@
 每个问题对象在 Runtime 侧包含：
 - `question`: string（完整问句）
 - `header`: string（短标签/芯片文本）
-- `options`: 2 到 4 个 `{ label: string, description: string }`
+- `options`: 2 到 4 个 `{ label: string, description: string, preview?: string }`
 - `multiSelect`: boolean（是否多选，默认 `false`）
 
 SDK 会将其归一化为公开类型 `PendingInteraction` (`kind: 'question'`) 交给宿主（生成稳定唯一的 `id`，且选项仅保留 `label` 与可选 `description`、剔除预览字段 `preview`）。**前端必须从 `interaction.requested` 渲染提问卡片，严禁使用无唯一 `id` 且含未裁剪字段的 `tool.started.input`。**详细回填规则见 [07. 人机交互：提问与审批回填](07-interactions-and-human-in-the-loop.md)。
@@ -181,7 +181,7 @@ SDK 会将其归一化为公开类型 `PendingInteraction` (`kind: 'question'`) 
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| skill | string | 是 | 要加载的技能名称（须匹配 ^[a-z0-9][a-z0-9._-]{0,63}$ 且位于当前轮 <available_skills> 清单中；前导斜杠会被自动剥离） |
+| skill | string | 是 | 要加载的技能名称（须匹配 ^[a-z0-9][a-z0-9._-]{0,63}$ 且位于当前轮 available_skills 清单中；前导斜杠会被自动剥离） |
 | args | string | 否 | 传给技能正文的可选参数文本（用于替换正文中的 $ARGUMENTS，或未出现占位符时追加在正文末尾） |
 
 - **权限与并发**：只读、并发安全且免审批（仅在配置 `skillsDirs` 时注册到工具池；不接受未在 `skillsDirs` 中发现的技能名）。

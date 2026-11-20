@@ -47,6 +47,70 @@ export type RunPhase =
   | 'waiting_interaction'
   | 'committing'
 
+export interface RunPhaseDetail {
+  toolUseId?: string
+  toolName?: string
+  inputBytes?: number
+  attempt?: number
+  maxAttempts?: number
+}
+
+export type CompactionPhase = 'started' | 'completed' | 'failed' | 'skipped'
+export type CompactionTrigger = 'auto' | 'manual'
+export type CompactionReason = 'circuit_breaker_open' | 'not_enough_messages' | 'cancelled'
+
+export interface CompactionUsage {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens?: number
+  cacheCreationInputTokens?: number
+}
+
+export interface CompactionSummary {
+  phase: Exclude<CompactionPhase, 'started'>
+  trigger: CompactionTrigger
+  timestamp: number
+  preTokens?: number
+  postTokens?: number
+  ptlTruncatedAttempts?: number
+  usage?: CompactionUsage
+  reason?: CompactionReason
+  error?: { code: AgentErrorCode; message: string }
+  consecutiveFailures?: number
+  circuitBroken?: boolean
+}
+
+export type ContextWarningLevel = 'none' | 'approaching' | 'critical'
+export type UsageUpdatePhase = 'pre_call' | 'message_stop' | 'post_compact' | 'turn_end'
+
+export interface TokenUsageCounters {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+export interface SessionUsageSnapshot {
+  run: TokenUsageCounters
+  session: TokenUsageCounters
+  estimatedContextTokens: number
+  maxContextTokens: number
+  autoCompactThresholdTokens?: number
+  contextWarning: ContextWarningLevel
+  updatedAt: number
+}
+
+export interface RunRetryState {
+  attempt: number
+  maxRetries?: number
+  retryDelayMs?: number
+  errorStatus?: number | null
+  errorCode?: AgentErrorCode
+  errorCategory?: string
+  message: string
+  timestamp: number
+}
+
 export interface SessionState {
   sessionId: string
   sessionInstanceId: string
@@ -137,7 +201,8 @@ stateDiagram-v2
   waiting_input --> failed : 致命错误或协议失配 → run.completed(failed)
   waiting_approval --> failed : 致命错误或协议失配 → run.completed(failed)
 
-  cancelling --> cancelled : 中断收敛或与 completed 并发竞争 → run.completed(cancelled)
+  cancelling --> cancelled : 封口前中断生效收敛 → run.completed(cancelled)
+  cancelling --> completed : 封口后竞态收敛 (权威 turn_finished 为 completed) → run.completed(completed)
   cancelling --> failed : 中断期间遭遇真实错误或协议失配 → run.completed(failed)
 
   running --> interrupted : dispose() 或 Runtime 崩溃 → run.completed(interrupted)
@@ -163,13 +228,14 @@ stateDiagram-v2
 | retrying_model | 模型请求命中可重试错误（如 429 或断流）正在退避重试 | attempt、maxAttempts |
 | recovering_output | 模型输出触发 max_tokens 后正在执行自动续写恢复 | attempt、maxAttempts |
 | waiting_interaction | 存在至少一条挂起的提问或工具审批交互 | 无 |
-| committing | 轮次已收束，等待持久化事务封口与最终收敛 | 无 |
+| committing | 轮次已收束，等待终态落盘确认与最终收敛 | 无 |
 
 > 状态同步关键细节：
-> 1. **首帧保序不变式**：`createAgentSession()` resolve 后仍安排下一 tick 发射 `session.state('ready')`，但在其尚未发出前若立即调用 `send()`、`run()`、`cancel()` 或 `dispose()`，SDK 会先同步刷出 `session.state('ready')`（及权限降级诊断）并取消定时器，确保 `session.state('ready')` 恒为 `sequence === 1`。
+> 1. **首帧保序不变式**：正常启动路径下，`createAgentSession()` resolve 后会安排下一 tick 发射 `session.state('ready')`，若在此前立即调用 `send()`、`run()`、`cancel()`、`dispose()` 或收到服务端事件，SDK 会先同步刷出 `session.state('ready')`（及权限降级诊断）并取消定时器，确保 `ready` 先于业务事件以 `sequence === 1` 投递。若在首帧刷出前 Runtime 已意外退出或协议失配，则会跳过 `ready` 直接进入 `unavailable`。
 > 2. **持久化模式启动时机**：仅 `persistence: 'disabled'` 模式会在 `send()` 中同步发布 `run.state(started)`；持久化模式（`create_or_resume` / `resume_only`）在等待 `turn_accepted` 期间 `activeRun.status` 与 `activeRun.phase` 均为 `'admitting'`（不提前发 `run.state`），收到 `turn_accepted` 后才触发 `run.state(started)`、`run.phase('waiting_model')` 与 resolve `{ runId }`。
 > 3. **交互恢复补发 `run.state('running')` 与并发重算**：解决或撤销单条挂起交互后，SDK 会按剩余 `pendingInteractions[0].kind` 重算 `activeRun.status`（若类型变化则发出对应的 `waiting_input` / `waiting_approval`）；全部挂起交互清空时，在 `interaction.resolved` 之后显式补发 `run.state('running')` 并更新 `run.phase`，不再需要宿主自行猜状态。
-> 4. **终态区分**：`protocol_mismatch` 或运行期 `fatal: true` 致命错会将等待或运行中的 Run 置为 `failed`；`runtime_crashed` 或 `dispose()` 置为 `interrupted`（若 `cancelling` 期间已落盘 `cancelled` 后才崩溃，按日志收敛为 `cancelled`）。如果 `cancel()` 与正常 `completed` 并发竞争，SDK 会将其收敛为 `cancelled`。
+> 4. **终态区分与封口竞态**：`protocol_mismatch` 或运行期 `fatal: true` 致命错会将等待或运行中的 Run 置为 `failed`；`runtime_crashed` 或 `dispose()` 置为 `interrupted`（若 `cancelling` 期间已落盘 `cancelled` 后才崩溃，按日志收敛为 `cancelled`）。当 `cancel()` 发生在 Runtime 封口前，中断生效并收敛为 `cancelled`；若 `cancel()` 到达时 Runtime 已进入封口阶段并发出权威 `turn_finished(status='completed')`，SDK 尊重已提交终态并收敛为 `completed`（仅无 `turn_finished` 兜底路径才按 `cancelled` 收敛）。
+> 5. **快照结构注意**：`SessionState.usage` / `activeRun.usage` / `RunResult.usage` 使用嵌套结构 `SessionUsageSnapshot`（`usage.run.inputTokens`、`usage.session.inputTokens`），与 `usage.updated` 事件的扁平字段（`event.inputTokens`、`event.sessionTotals`）不同，消费时请勿混用。
 
 ## 3. 方法行为与并发契约
 
@@ -181,7 +247,7 @@ stateDiagram-v2
   - 持久化落盘异常锁定（`persistence.locked === true`）抛出 `AgentSdkError('session_persistence_failed')`（需 `dispose()` 后恢复会话）。
   - `activeRun !== null` 抛出 `AgentSdkError('session_busy')`（含准入中、等待交互与取消阶段）。
   - `input` 非对象、`text` 非字符串或 `trim().length === 0` 抛出 `AgentSdkError('invalid_config')`。
-  - 传入可选 `input.skill` 时：若当前会话未配置 `skillsDirs`，或技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、对象包含除 `name`/`args` 外的未知字段、`args` 非字符串或超过 16 KiB UTF-8，均同步抛出 `AgentSdkError('invalid_config')`。
+  - 传入可选 `input.skill` 时：若当前会话未配置 `skillsDirs`，或技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、对象包含除 `name`/`args` 外的未知字段、`args` 非字符串或超过 16 KiB UTF-8，均直接 reject `AgentSdkError('invalid_config')`。
 - **接纳与完成边界**：resolve `{ runId }` 仅代表已接纳进入队列，不代表执行结束；宿主在收到 `run.completed` 事件后再发送下一条，不会触发 `session_busy`（内部协议要等到 Runtime 完成事务提交与 `turn_finished` 并对 RPC ACK 后才清理 `activeRun` 并发出 `run.completed`）。
 
 ### 3.2 `session.getState()`
@@ -198,7 +264,7 @@ stateDiagram-v2
 2. 若在持久化模式尚在等待 Runtime `turn_accepted` 期间调用 `cancel()`：在被接纳前不会提前发孤立 `cancelling`；接纳后立即补发 `cancelling` 并发送 `turn/interrupt`。
 3. 对已接纳 Run，首次 `cancel()` 会先同步将 `activeRun.status` 置为 `'cancelling'` 并撤销全部挂起交互（触发 `interaction.resolved(reason='run_cancelled')`），在下一微任务发出 `run.state(status='cancelling')`，随后等待最多 `15,000ms`（内部 `turn/interrupt` RPC 超时 `5,000ms` 已吞掉为 `{ confirmed: false }` 收敛，不会抛出 `model_timeout`）。
 4. **返回含义**：
-   - `{ confirmed: true }`：Run 已在窗口内收尾（最终态仍看 `run.completed.result.status`，可能为 `'cancelled'` 或竞态 `'failed'`）。
+   - `{ confirmed: true }`：Run 已在窗口内收尾（最终态仍以 `run.completed.result.status` 为准，可能为 `'cancelled'`、封口后竞态 `'completed'`、`'failed'` 或 `'interrupted'`）。
    - `{ confirmed: false }`：超时未收敛，Run 仍停留在 `'cancelling'` 且 Runtime 存活；可由 UI 提示用户是否强行 `dispose()` 重建。
 
 ### 3.4 `session.dispose()`
@@ -212,12 +278,32 @@ stateDiagram-v2
 
 ### 3.5 `session.run(input, options?)` 与 `session.subscribe(listener)`
 
-- **`run(input, options?)`**：与 `send()` 共用输入校验、持久化准入和单轮互斥；支持传入可选 `{ signal?: AbortSignal }`。若在通过前置校验后 `signal.aborted` 已为 `true`，直接返回 `status: 'cancelled'` 的空结果而不触达 Runtime；若在运行或准入途中触发 `abort`，自动联动 `session.cancel()` 并在收敛后自动移除监听防泄漏。准入失败时拒绝 Promise；准入成功后返回与唯一 `run.completed` 事件一致的 `RunResult`。
-- **`subscribe(listener)`**：注册额外事件监听器并返回幂等退订函数。每次事件派发时先调用构造期 `onEvent`，再按注册顺序向各订阅者投递独立的 `structuredClone` 拷贝，且对单监听器异常做隔离，互不干扰。
+- **`run(input, options?)`**：与 `send()` 共用输入校验、持久化准入和单轮互斥；支持传入可选 `{ signal?: AbortSignal }`。若在通过前置校验（及刷出首帧 `ready`）后 `signal.aborted` 已为 `true`，直接返回 `status: 'cancelled'` 的空结果且**不触发 `run.state` / `run.completed`、不更新 `lastResult`**、不触达 Runtime；若在运行或准入途中触发 `abort`，自动按当前 `runId` 联动 `session.cancel()` 并在收敛后自动移除监听防泄漏。准入失败时拒绝 Promise；准入成功后返回与唯一 `run.completed` 事件一致的 `RunResult`。
+- **`subscribe(listener)`**：注册额外事件监听器并返回幂等退订函数（同一函数重复注册各自独立退订）。每次事件派发按严格 FIFO 队列先调用构造期 `onEvent`，再向该事件派发前已注册的订阅者投递独立的 `structuredClone` 拷贝，且对单监听器同步异常做隔离，互不干扰；`session.state('closed')` 派发后自动清空订阅表。
 
 ### 3.6 单会话托管器
 
-`createSessionManager()` 在主进程维护单个当前会话。`replaceSession(options)` 创建或显式换会话，`resumeSession(options)` 同时返回恢复会话与历史首页。两者共用门控，并发切换或已有在途轮次时返回 `session_busy`。替换前预检配置，包括新建 `outputDir` 所需的父目录权限。`getSession()` 提供当前可用实例，`closeSession()` 显式回收当前实例并允许下次打开。`dispose()` 关闭托管器，等待已受理的创建或续聊以及进程清理。清理失败时允许重复调用。
+`createSessionManager()` 在主进程中以单飞门控维护单个当前会话，适合单窗口或单对话面板宿主：
+
+```ts
+export declare function createSessionManager(): AgentSessionManager
+
+export interface AgentSessionManager {
+  replaceSession(options: SessionOptions): Promise<AgentSession>
+  resumeSession(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession>
+  getSession(): AgentSession | undefined
+  closeSession(): Promise<void>
+  dispose(): Promise<void>
+}
+```
+
+| 方法 | 行为与门控规则 | 失败与边界说明 |
+|---|---|---|
+| replaceSession(options) | 预检配置（含待创建 outputDir 父目录权限）后关闭空闲旧会话并创建新会话 | 并发切换或当前会话有在途 Run 时 reject session_busy；托管器已 dispose 时 reject session_closed |
+| resumeSession(options) | 与 replaceSession 共用门控，按 resume_only 恢复会话并同时返回首页 turns 与 nextCursor | 门控与错误处理同上；存档不存在时 reject session_not_found 且不销毁旧会话 |
+| getSession() | 同步返回当前可用 AgentSession 实例 | 无会话、正在切换/关闭、或当前会话已处于 unavailable / closing / closed 时返回 undefined |
+| closeSession() | 显式回收当前会话并释放槽位，允许后续再次 replaceSession / resumeSession | 若清理失败可重试调用；托管器已 dispose 时 reject session_closed |
+| dispose() | 永久关闭托管器，等待已受理的创建/续聊收敛并回收底层 Runtime 进程树 | 若某次启动与进程回收双失败，托管器会保留该失败句柄，允许再次调用 closeSession() 或 dispose() 重试清理 |
 
 ## 4. 宿主异常崩溃保护机制
 

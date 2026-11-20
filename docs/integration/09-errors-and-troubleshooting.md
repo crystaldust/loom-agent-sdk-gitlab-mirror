@@ -70,18 +70,26 @@ export function extractRunFailure(result: RunResult): string | null {
 
 ## 2. 全部 22 个 `AgentErrorCode` 分组参考
 
+> **可重试错误速览**：`isRetryableErrorCode(code)`（及 `AgentSdkError.retryable`）仅对以下 **4 个错误码**返回 `true`，其余 18 个均返回 `false`：`model_rate_limited`、`model_timeout`、`stream_interrupted`、`stream_repetition_detected`。
+
 ### 2.1 配置与入参校验
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
-| invalid_config | Promise reject 或同步抛出（createAgentSession、resumeAgentSession、托管器、listSkills、历史读写删、send、run、subscribe、respond） | 缺少回调或 subscribe 监听非函数；workspaceRoot 不存在或不可读；outputDir 不可写或为符号链接；domainKnowledgeDir 为空串/空白；skillsDirs 非数组/空数组/超 16 项/含空项或 listSkills 入参非法；instructions 非字符串；permissionMode 非 default/bypassPermissions；sessionId/userId 不合规或 resume_only 缺 sessionId；limit（1-100）/limitTurns（1-50）/historyLimitTurns（1-50）越界或游标跨账户/logId 失效；ModelConfig 缺失或含多余字段；baseUrl 带 /v1/messages、凭证、query 或 fragment；空文本或未配 skillsDirs 却传 skill / 非法 skill 名称或超 16 KiB args 的 send/run；run options.signal 非法；respond 参数不合法；disabled 模式下 ~/.loom 路径异常 | 若已创建则保持 ready | 提示核对路径、配置字段、技能参数、userId 或游标后重试 |
+| invalid_config | Promise reject（createAgentSession、resumeAgentSession、托管器、listSkills、历史读写删、send、run、respond）或同步抛出（subscribe） | 详见下方 4 类参数校验清单（会话与模型配置、历史分页与游标、运行输入与技能触发、订阅与交互回填） | 若已创建则保持 ready | 按错误消息核对路径、配置字段、技能参数、userId 或游标后重试 |
+
+`invalid_config` 常见触发细项：
+- **会话与模型配置**：缺少 `onEvent`；`workspaceRoot` 不存在或不可读；`outputDir` 不可写或为符号链接；`domainKnowledgeDir` 为空串/空白；`skillsDirs` 非数组/空数组/超 16 项/含空项或 `listSkills` 入参非法；`instructions` 非字符串；`permissionMode` 非法；`ModelConfig` 缺字段/含多余字段或 `baseUrl` 带 `/v1/messages`、凭证、query 或 fragment；`disabled` 模式下 `~/.loom` 路径异常。
+- **会话标识与历史分页**：`sessionId` / `userId` 格式不合规或 `resume_only` 缺 `sessionId`；`limit`（1–100）/ `limitTurns`（1–50）/ `historyLimitTurns`（1–50）越界；游标格式非法、跨账户复用或 `logId` 失效。
+- **运行输入与信号**：空文本；未配 `skillsDirs` 却传 `input.skill`、技能名非法或 `args` 超 16 KiB；`run(input, { signal })` 的 `signal` 非合法 `AbortSignal`。
+- **订阅与交互**：`subscribe(listener)` 传入非函数；`respond()` 的 `interactionId`、`kind`、`decision` 或提问 `answers` 非法/重复键。
 
 ### 2.2 Runtime 启动、协议与崩溃
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
-| runtime_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、有存档待删时的 deletePersistedSession、dispose 回收失败）、SessionState.error 与 diagnostic | 未配置 external 或 asarUnpack 导致找不到平台二进制；无 0755 可执行权限；noexec 分区或系统 ELF 验签策略拦截；glibc 过低；启动握手失败；dispose() 回收子进程树失败 | 未创建成功、删除失败，或停留在 closing 态可重试 dispose() | 核对打包配置、权限、挂载与系统兼容策略；回收失败时可重试 dispose() |
-| protocol_mismatch | Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、send、run、respond）或 run.completed / session.state | SDK 与 Runtime 版本不匹配或缺少所需能力声明（如配置 skillsDirs 时缺少 sdk-skills-v1）；Runtime 返回完整换行 JSON 畸形/schema 非法或帧 ID 错配；拒绝合法回填（注：崩溃截断的未换行半截尾片会被丢弃而非报本码） | 握手/帧错误变为 unavailable；仅 respond() 返回 ok=false 拒绝时保持 ready | 避免混用不同版本二进制；变为 unavailable 时调用 dispose() 后重建 |
+| runtime_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、有存档待删时的 deletePersistedSession）、SessionState.error 与 diagnostic（注：dispose 回收失败会在状态与诊断记本码，其 Promise 本身 reject 底层回收 Error） | 未配置 external 或 asarUnpack 导致找不到平台二进制；无 0755 可执行权限；noexec 分区或系统 ELF 验签策略拦截；glibc 过低；启动握手失败；dispose() 回收子进程树失败 | 未创建成功、删除失败，或停留在 closing 态可重试 dispose() | 核对打包配置、权限、挂载与系统兼容策略；回收失败时可重试 dispose() |
+| protocol_mismatch | Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、send、run、respond）或 run.completed / session.state | SDK 与 Runtime 版本不匹配或缺少所需能力声明（如配置 skillsDirs 时缺少 sdk-skills-v1）；Runtime 返回完整换行 JSON 畸形/schema 非法或帧 ID 错配；拒绝合法回填（崩溃截断的未换行尾片会丢弃而非报本码） | 握手/帧错误变为 unavailable；仅 respond() 返回 ok=false 拒绝时保持 ready | 避免混用不同版本二进制；变为 unavailable 时调用 dispose() 后重建 |
 | runtime_crashed | Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、send、run、respond）或 run.completed / session.state | Runtime 子进程意外退出、stdout 提前关闭或本地管道故障 | unavailable | 保存脱敏诊断，调用 dispose() 清理后重建新会话 |
 
 ### 2.3 会话持久化、并发锁与恢复
@@ -89,37 +97,39 @@ export function extractRunFailure(result: RunResult): string | null {
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
 | session_busy | Promise reject（send、run、创建、续聊、托管器切换、删除） | 已有在途轮次或会话切换，或同账户同会话的持久化锁尚未释放 | 既有会话保持原状态 | 等待轮次或切换完成，需主动中断时显式关闭 |
-| session_closed | Promise reject（send、run、respond、托管器）或轮次结果 | 会话或托管器处于 closing / closed 状态，或回收时中断已接纳的轮次 | closing 或 closed（不可再发起新轮次） | 等待关闭完成后按需创建新会话或托管器 |
+| session_closed | Promise reject（send、run、托管器）或轮次结果（注：正常关闭态下调 respond 会 resolve 为 ResponseReceipt，仅极窄传输竞态可能 reject 本码） | 会话或托管器处于 closing / closed 状态，或回收时中断已接纳的轮次 | closing 或 closed（不可再发起新轮次） | 等待关闭完成后按需创建新会话或托管器 |
 | session_not_found | Promise reject（resume_only、resumeAgentSession、getSessionMessages） | 对应账户下找不到指定会话的历史文件 | 打开或读取失败 | 核对 userId，刷新列表改选历史，或创建新会话 |
 | session_recovery_failed | Promise reject（创建、续聊、历史读写删） | 目录链异常、同会话 ID 重复、日志归属或 logId 失配、残留产物、日志或检查点受损 | 读取失败或会话启动失败 | 核对归属及日志，确认无需保留时再清理坏档 |
 | session_persistence_failed | Promise reject（send、run）、session.persistence、RunResult.persistenceError 与 diagnostic | 日志写入或 fsync 失败（磁盘满、只读挂载、权限变更） | 当前会话保持 ready 但 SessionState.persistence.locked 为 true，阻断后续轮次 | 排查磁盘或权限，关闭后再恢复会话 |
 
 ### 2.4 模型网关、上下文限制与流传输
 
-| 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
-|---|---|---|---|---|
-| model_auth_error | run.completed | 远端模型返回 HTTP 401 或鉴权失败 | 保持 ready | 提示核对 apiKey、端点权限与余额 |
-| model_rate_limited | run.completed / model.retry / diagnostic | 模型网关返回 HTTP 429 限流（可重试） | 保持 ready | 展示退避提示（model.retry 会在自动重试时提前发出） |
-| model_timeout | run.completed / Promise reject（createAgentSession、resumeAgentSession、托管器、deletePersistedSession、respond） | 模型首字节或 SSE 空闲超时；或内部初始化/删除/交互回填控制 RPC 超时（可重试；cancel 超时收敛为 confirmed=false，不抛本码） | 通常保持 ready | 核对网络连通性与 requestTimeoutMs；确认上一轮终态后再重发 |
-| model_request_error | run.completed | HTTP 400 或 5xx（如 maxOutputTokens 超出服务端上限、model 名称无效、服务端 overloaded） | 保持 ready | 核对 model 与预算参数后重试 |
-| context_length_exceeded | run.completed | 上下文触发本地 blocking limit 或远端返回 prompt is too long / HTTP 413 | 保持 ready | 提示上下文已达上限，引导精简输入或新建会话（绝不误报为崩溃） |
-| content_filtered | run.completed | 模型或网关内容安全拦截（stop_reason 为 refusal 或 content_filter） | 保持 ready | 提示内容被安全策略拦截，引导修改请求内容 |
-| max_output_tokens_exceeded | run.completed | 单轮输出触及 maxOutputTokens 且自动续写恢复次数耗尽 | 保持 ready | 提示拆分任务或适当调大 maxOutputTokens |
-| stream_repetition_detected | run.completed | 流式输出命中重复死循环守卫且重发预算耗尽（可重试） | 保持 ready | 提示模型输出异常循环，引导重试或调整提示词 |
-| stream_interrupted | run.completed | SSE 连接未收到 message_stop 即被关闭（EOF）、premature close 或 ECONNRESET（可重试；SSE 空闲超时归入 model_timeout） | 保持 ready | 告知用户回复不完整；重试前检查已执行工具副作用 |
+下表所有错误码除 `run.completed` 外，在自动压缩失败场景亦可能出现在 `context.compaction(phase='failed').error` 中；命中可重试错误退避时同步出现在 `model.retry` 与 `diagnostic` 中。
+
+| 错误码 | 可重试 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
+|---|---|---|---|---|---|
+| model_auth_error | 否 | run.completed / model.retry / diagnostic / context.compaction | 远端模型返回 HTTP 401 或鉴权失败 | 保持 ready | 提示核对 apiKey、端点权限与余额 |
+| model_rate_limited | 是 | run.completed / model.retry / diagnostic / context.compaction | 模型网关返回 HTTP 429 限流 | 保持 ready | 展示退避提示（model.retry 会在自动重试时提前发出） |
+| model_timeout | 是 | run.completed / model.retry / diagnostic / context.compaction / 控制 RPC reject（创建、续聊、托管器、删除、respond） | 模型首字节或 SSE 空闲超时；或内部初始化/删除/交互回填控制 RPC 超时（cancel 超时收敛为 confirmed=false，不抛本码） | 通常保持 ready | 核对网络连通性与 requestTimeoutMs；确认上一轮终态后再重发 |
+| model_request_error | 否 | run.completed / model.retry / diagnostic / context.compaction | HTTP 400 或 5xx（如 maxOutputTokens 超出服务端上限、model 名称无效、服务端 overloaded） | 保持 ready | 核对 model 与预算参数后重试 |
+| context_length_exceeded | 否 | run.completed / context.compaction | 上下文触发本地 blocking limit 或远端返回 prompt is too long / HTTP 413 | 保持 ready | 提示上下文已达上限，引导精简输入或新建会话（绝不误报为崩溃） |
+| content_filtered | 否 | run.completed | 模型或网关内容安全拦截（stop_reason 为 refusal 或 content_filter） | 保持 ready | 提示内容被安全策略拦截，引导修改请求内容 |
+| max_output_tokens_exceeded | 否 | run.completed | 单轮输出触及 maxOutputTokens 且自动续写恢复次数耗尽 | 保持 ready | 提示拆分任务或适当调大 maxOutputTokens |
+| stream_repetition_detected | 是 | run.completed | 流式输出命中重复死循环守卫且重发预算耗尽 | 保持 ready | 提示模型输出异常循环，引导重试或调整提示词 |
+| stream_interrupted | 是 | run.completed / model.retry / diagnostic / context.compaction | SSE 连接未收到 message_stop 即被关闭（EOF）、premature close 或 ECONNRESET（SSE 空闲超时归入 model_timeout） | 保持 ready | 告知用户回复不完整；重试前检查已执行工具副作用 |
 
 ### 2.5 工具执行、行业资料、本地技能与结果提交
 
 | 错误码 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|
 | domain_knowledge_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器）或 run.completed | 非空 domainKnowledgeDir 不存在、非目录、不可读或含 Win32 非法链接；运行中目录或入口文档失效/逃逸 | 创建时失败；运行中单轮失败 | 检查行业资料路径、权限及入口 Markdown 是否损坏 |
-| skills_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、listSkills）或 run.completed | skillsDirs 中存在不存在、非目录、不可读、含 Win32 非法链接或与受保护 ~/.loom SDK 目录重叠的路径；运行中目录失效或 realpath 漂移；显式触发的技能不存在、SKILL.md 为符号链接/逃逸或 YAML frontmatter 未闭合 | 创建/枚举失败；运行中单轮失败 | 核对 skillsDirs 物理目录、权限、~/.loom 隔离及目标 SKILL.md 格式后重试 |
-| tool_execution_error | run.completed | 非模型/网络类的任务级工具故障（如缺少同级 rg 二进制导致无法检索） | 保持 ready | 检查 Runtime 同级 rg 完整性与权限 |
+| skills_unavailable | Promise reject（createAgentSession、resumeAgentSession、托管器、listSkills）或 run.completed | skillsDirs 中存在不存在、非目录、不可读、含 Win32 非法链接或指向受保护 ~/.loom SDK 目录内部的路径；运行中目录失效或 realpath 漂移；显式触发的技能不存在、SKILL.md 为符号链接/逃逸或 YAML frontmatter 未闭合 | 创建/枚举失败；运行中单轮失败 | 核对 skillsDirs 物理目录、权限、~/.loom 隔离及目标 SKILL.md 格式后重试 |
+| tool_execution_error | run.completed | 非模型/网络类的任务级工具故障（如缺少同级 rg 二进制导致 Grep / Glob 无法检索） | 保持 ready | 检查 Runtime 同级 rg 完整性与权限 |
 | invalid_result_submission | run.completed | 本轮调用 submit_result 校验失败且直至结束未被有效提交覆写（且未先发生取消或致命错） | 保持 ready | 根据 error.message 核对文件存在性与路径位置后重试 |
 
 ## 3. 错误脱敏与诊断日志规范
 
-SDK 内置 `scrubApiKey()` 与结构化 `details` 脱敏过滤器，自动覆盖错误字符串、`diagnostic.details`（含 Runtime 意外崩溃时附带的最多末尾 `4096` 字符 `stderrTail`）以及内部最多保留最后 `8192` 字符的 `stderr` 缓冲（将明文 `apiKey`、`sk-...`、`Bearer ...`、`x-api-key: ...` 与敏感键名替换为 `[REDACTED]`）。宿主自己落盘日志时禁止序列化整个 `SessionOptions` 或 `ModelConfig`，仅保留 `baseUrl`、`model`、`error.code` 与 `error.message`，并订阅 `model.retry` 与 `diagnostic` 事件辅助定位限流退避和进程崩溃根因。
+SDK 内部自动对错误字符串与结构化 `details` 执行脱敏过滤（不对外导出脱敏工具函数），覆盖全部错误消息、`diagnostic.details`（含 Runtime 意外崩溃时附带的最多末尾 `4096` 字符 `stderrTail`）以及内部最多保留最后 `8192` 字符的 `stderr` 缓冲（将明文 `apiKey`、`sk-...`、`Bearer ...`、`x-api-key` 键值与敏感凭证键名替换为 `[REDACTED]`，并保留 token 计数字段、序列化 `Error` 且阻断循环引用）。宿主自己落盘日志时禁止序列化整个 `SessionOptions` 或 `ModelConfig`，仅保留 `baseUrl`、`model`、`error.code` 与 `error.message`，并订阅 `model.retry` 与 `diagnostic` 事件辅助定位限流退避和进程崩溃根因。
 
 ## 4. 常见故障排查手册
 
@@ -136,7 +146,7 @@ SDK 内置 `scrubApiKey()` 与结构化 `details` 脱敏过滤器，自动覆盖
 ### Q1：打包进 Electron 后报错 `runtime_unavailable`（提示 binary inside app.asar）
 - 核对 bundler 已设置 `external: ['@loom/agent-sdk']`；`electron-builder` 已配置 `"asarUnpack": ["node_modules/@loom/agent-sdk/bin/**"]`；解包目录中对应平台二进制权限为 `0755`。
 
-### Q2：对话正常，但 `Grep` 搜索报 `Runtime ripgrep is missing or not executable`
+### Q2：对话正常，但 `Grep` / `Glob` 检索报 `Runtime ripgrep is missing or not executable`
 - 检查 `rg`（Windows 下 `rg.exe`）是否与 `loom-runtime` 位于同一物理目录且保留 `0755` 权限，避免只拷走了单个 `loom-runtime`。
 
 ### Q3：Linux 目标机报 `EACCES`、`ENOENT` 或无法启动
@@ -171,8 +181,8 @@ SDK 内置 `scrubApiKey()` 与结构化 `details` 脱敏过滤器，自动覆盖
 
 ### Q12：启动或运行报 `domain_knowledge_unavailable` / `skills_unavailable`
 - **Electron 打包路径误入 `app.asar`**：内置的 `domainKnowledgeDir` 与 `skillsDirs` 必须位于真实物理文件系统（原生 `statSync` / `realpathSync` / `O_NOFOLLOW` 无法读取 ASAR 虚拟文件）；打包内置目录时应通过 `electron-builder` 的 `extraResources` 释放到 `process.resourcesPath` 物理路径。
-- **与受保护 `~/.loom` 目录重叠**：`skillsDirs` 不允许指向或包含 `~/.loom/agent-sdk` 与 `~/.loom/projects/agent-sdk`；请将技能目录放在独立应用资源目录或业务目录。
-- **技能未发现或显式触发失败**：先用 `await listSkills({ skillsDirs })` 检查 `skills` 与 `warnings`——常见原因包括目录结构未按 `<dir>/<skill-name>/SKILL.md` 组织、技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、`SKILL.md` 自身是符号链接、缺少非空 `description` 或 YAML frontmatter 起始 `---` 未闭合。
+- **位于受保护 `~/.loom` 目录内部**：`skillsDirs` 不允许指向或位于 `~/.loom/agent-sdk` 与 `~/.loom/projects/agent-sdk` 内部（指向其父目录虽不报配置错，但扫描与读取时会自动跳过受保护子树）；请将技能目录放在独立应用资源目录或业务目录。
+- **技能未发现或显式触发失败**：先用 `await listSkills({ skillsDirs })` 检查 `skills` 与 `warnings`——常见原因包括目录结构未按 `<dir>/<skill-name>/SKILL.md` 组织、技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、`SKILL.md` 自身是符号链接、frontmatter 缺少非空 `description` 且正文无可用说明行，或 YAML frontmatter 起始 `---` 未闭合。
 
 ---
 

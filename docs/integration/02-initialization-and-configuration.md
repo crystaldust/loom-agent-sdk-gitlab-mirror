@@ -22,9 +22,9 @@ sequenceDiagram
 
   Host->>SDK: createAgentSession(options)
   SDK->>FS: 校验 onEvent、ModelConfig、账户/会话/持久化配置与 workspaceRoot / domainKnowledgeDir / skillsDirs / outputDir
-  SDK->>FS: 定位并校验包内 loom-runtime 可执行权限 (同级 rg 在 Grep 执行期检查)
+  SDK->>FS: 定位并校验包内 loom-runtime 可执行权限 (同级 rg 在 Grep / Glob 执行期检查)
   SDK->>FS: 校验 ~/.loom 目录链、持久化打开计划、进程内租约并准备 outputDir
-  SDK->>SDK: 构造隔离环境变量 (buildIsolatedRuntimeEnv，不含 apiKey)
+  SDK->>SDK: 构造隔离环境变量 (剥离敏感键且不含 apiKey)
   SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
   SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
   RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1')
@@ -80,10 +80,10 @@ export interface SessionOptions {
 | sessionId | string | 否 | 须匹配 1 至 64 位小写字母、数字、下划线或连字符，且不能为 con/prn/aux/nul/com1-9/lpt1-9 等保留名（全平台拦截）；create_or_resume 与 disabled 省略时自动生成 UUID；resume_only 时必填 |
 | userId | string | 否 | 可选账户隔离标识；须为合法非空非纯空白 Unicode（拒绝孤立代理项、控制/零宽字符、超过 1024 字节），按精确 UTF-8 字节计算 SHA-256 隔离会话存档/锁/产物，同时共享 runtime 目录；详见专题 11 |
 | persistence | SessionPersistenceMode | 否 | 可选 create_or_resume（默认）、resume_only 或 disabled |
-| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，按目录守卫及 Bash 逐次触发一次性审批）或 bypassPermissions（免审批执行常规文件读写、目录外操作与 Bash；AskUserQuestion、.git 等 safetyCheck 敏感路径仍需审批，domainKnowledgeDir 与 skillsDirs 只读及 ~/.loom 内部存储硬拒绝，POSIX root 且未设 IS_SANDBOX=1 时自动降级为 default 并告警）；详见第 06 章 |
+| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，目录外读写与 Bash 逐次审批）或 bypassPermissions（常规文件读写与 Bash 免审；但提问、safetyCheck 敏感路径、只读目录与 ~/.loom 保护仍生效，POSIX root 无 IS_SANDBOX=1 自动降级）；详见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
 | domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
-| skillsDirs | string[] | 否 | 显式挂载的本地只读技能目录数组（1 至 16 项，先声明优先，解析到同一规范 realpath 的重复项自动去重，不隐式扫描个人配置目录）；格式非法抛出 invalid_config，目录不可读、命中 Windows 非法链接或与受保护 ~/.loom SDK 存储目录重叠时抛出 skills_unavailable；配置后自动开放受控 Skill 工具与 send/run 显式触发，宿主也可通过 listSkills({ skillsDirs }) 免 Runtime 枚举 |
+| skillsDirs | string[] | 否 | 1 至 16 个显式只读技能目录（先声明优先、同 realpath 去重）；格式错抛 invalid_config，目录异常或指向受保护 ~/.loom 抛 skills_unavailable；配置后开放 Skill 工具、input.skill 触发与 listSkills，详见第 08 章 |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要
@@ -116,7 +116,7 @@ export interface ModelConfig {
 }
 ```
 
-### 3.1 字段详解（`ModelConfigSchema` 为 `.strict()`，拒绝未知多余字段）
+### 3.1 字段详解（严格对象校验，拒绝未知多余字段）
 
 | 字段 | 类型 | 必填 | 校验规则与默认值 |
 |---|---|---|---|
@@ -125,10 +125,10 @@ export interface ModelConfig {
 | model | string | 是 | 裁剪后非空字符串；主对话、上下文压缩及所有内部辅助模型槽位统一锁定为该值 |
 | apiKey | string | 是 | 裁剪后非空字符串；仅通过 stdin 管道注入 Runtime 内存，出站请求同时设置 x-api-key 与 Authorization: Bearer |
 | maxContextTokens | number | 是 | 正整数（int > 0）；显式覆写上下文窗口预算与压缩阈值基准 |
-| maxOutputTokens | number | 是 | 正整数（int > 0）；显式覆写单次响应最大输出 token（需小于 maxContextTokens 且不超过网关上限，DeepSeek 常见上限为 8192） |
+| maxOutputTokens | number | 是 | 正整数（int > 0）；SDK 仅校验正整数，配置时应小于 maxContextTokens 且不超过网关单次输出上限（DeepSeek 常见上限为 8192） |
 | requestTimeoutMs | number | 否 | 若传入须为正整数（int > 0）；一旦传值会同时覆盖单次 HTTP 等待、流式首字节 TTFB 与流空闲看门狗为同一值；省略时 HTTP 客户端默认 600000 ms，流式 TTFB 与流空闲看门狗均默认 330000 ms |
 
-> 特别提醒：`requestTimeoutMs` 约束的是**单次请求等待**和**相邻有效 SSE 帧空闲窗口**，不是整轮 Run 的总耗时上限。一轮 Run 可包含多轮工具往返以及最多 2 次错误重试（即最多 3 次模型请求）。另外如果显式传入 `requestTimeoutMs: 180000`，HTTP 等待和流空闲超时都会从默认 600s / 330s 缩至 180s。
+> 特别提醒：`requestTimeoutMs` 约束的是**单次请求等待**和**相邻有效 SSE 帧空闲窗口**，不是整轮 Run 的总耗时上限。一轮 Run 可包含多轮工具往返，其中**每次模型调用**默认允许最多 2 次错误重试（即单次调用最多 3 次尝试；另有流式复读与 `max_output_tokens` 续写等独立恢复）。另外如果显式传入 `requestTimeoutMs: 180000`，HTTP 等待和流空闲超时都会从默认 600s / 330s 缩至 180s。
 
 ### 3.2 直连请求行为保证
 
@@ -159,7 +159,7 @@ SDK 启动 `loom-runtime` 前会基于当前进程环境构造净化的子进程
 | outputDir | 产品专属交付物目录（如 workspaceRoot/output） | 需要隔离代码与生成文件时显式配置 |
 | 宿主设置与密钥 | path.join(app.getPath('userData'), 'settings.json') | 宿主自行加密或 0600 保存 API Key，与 ~/.loom/agent-sdk 互不重叠 |
 | domainKnowledgeDir | 随客户端分发或更新的只读行业 Markdown 目录 | 独立于工作区或放在物理资源目录（Electron 打包用 extraResources，不可打入 app.asar）；建议顶层放置 README.md |
-| skillsDirs | 随客户端分发或业务维护的只读本地技能目录数组 | 按 <dir>/<skill-name>/SKILL.md 组织；同样须为真实物理目录（Electron 打包用 extraResources，不可位于 app.asar 或与 ~/.loom 受保护目录重叠） |
+| skillsDirs | 随客户端分发或业务维护的只读本地技能目录数组 | 按 {dir}/{skill-name}/SKILL.md 组织；同样须为真实物理目录（Electron 打包用 extraResources，不可位于 app.asar 或指向 ~/.loom 受保护目录内部） |
 
 ---
 

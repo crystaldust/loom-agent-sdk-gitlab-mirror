@@ -1,6 +1,6 @@
-# 08. 本机行业资料目录（`domainKnowledgeDir`）集成
+# 08. 本机行业资料与受控本地技能集成
 
-`domainKnowledgeDir` 为 Agent 提供一个本机只读的行业 Markdown 知识库，使模型在规划、编码、分析与核验阶段能基于权威业务事实作答，而无需由宿主预先把整库文档硬塞进提示词。
+本章详解两类正交的本机只读领域上下文能力：`domainKnowledgeDir`（行业 Markdown 知识库目录，供模型按需查阅权威事实）与 `skillsDirs`（受控本地技能目录及免 Runtime 的 `listSkills` 契约，供模型按需加载或宿主显式触发标准工作流）。
 
 ## 1. 定位与设计边界
 
@@ -77,7 +77,7 @@ export interface DomainKnowledgeStatus {
 
 - **`status: 'loaded'`**：至少索引到一个 `.md` 文件，`entryFiles` 包含自动预载的入口文件绝对路径。
 - **`status: 'empty'`**：目录存在且可读，但未发现任何 `.md` 文件。这**不会**导致 Run 失败，Runtime 会向模型注入空目录提示，约束模型不得凭空捏造领域规范。
-- **`status: 'error'`**：如果会话启动后、运行期间该目录被删除、权限变为不可读、`realpath` 发生变更，**或者被选中的入口 `.md` 文档不可读、变为符号链接、逃逸/落入受保护 `~/.loom/` 目录**，Runtime 会在请求模型前直接中止本轮，**绝不静默降级为无资料模式继续**，最终交付 `RunResult.status === 'failed'`（`error.code === 'domain_knowledge_unavailable'`）。（深层子目录不可读则仅跳过该子目录并标 `truncated = true`，不会使整轮失败。）
+- **`status: 'error'`**：如果会话启动后、运行期间该目录被删除、权限变为不可读、`realpath` 发生变更，**或者被选中的入口 `.md` 文档不可读、解析后的真实目标在打开前被替换为符号链接（`O_NOFOLLOW` 拒绝）、逃逸或落入受保护 `~/.loom/` 目录**，Runtime 会在请求模型前直接中止本轮，**绝不静默降级为无资料模式继续**，最终交付 `RunResult.status === 'failed'`（`error.code === 'domain_knowledge_unavailable'`）。（深层子目录不可读则仅跳过该子目录并标 `truncated = true`，不会使整轮失败。）
 
 ### 4.2 预载入口（`entryFiles`）与实际依据（`referenceFiles`）的区别
 
@@ -86,9 +86,9 @@ export interface DomainKnowledgeStatus {
 | 字段 | 来源 | 含义 |
 |---|---|---|
 | context.domain_knowledge.knowledge.entryFiles | 每次 Run 开始前的目录预载器 | 本轮自动注入到提示词导航块的入口文件路径（例如 README.md） |
-| RunResult.referenceFiles | FileReadTool 读取监听器 | 本轮任务执行过程中，Agent 确实调用 Read 工具读取过的 domainKnowledgeDir 内 .md 文件真实绝对路径（按首次读取去重） |
+| SessionState.activeRun.referenceFiles 与 RunResult.referenceFiles | FileReadTool 读取监听器 | 本轮执行过程中，Agent 确实调用 Read 工具读取过的 domainKnowledgeDir 内 .md 文件真实绝对路径（按首次读取去重，activeRun 实时累加，RunResult 终态汇总） |
 
-> 示例：如果用户只是发送「你好」，Agent 未调用 `Read` 查阅任何规范文档，则 `context.domain_knowledge.entryFiles` 仍会有 `['.../README.md']`，但 `RunResult.referenceFiles` 为空数组 `[]`。这样业务界面就能准确区分「仅预载导航」与「实际采纳并阅读了行业规范」。
+> 示例：如果用户只是发送「你好」，Agent 未调用 `Read` 查阅任何规范文档，则 `context.domain_knowledge.knowledge.entryFiles` 仍会有 `['.../README.md']`，但 `activeRun.referenceFiles` 与 `RunResult.referenceFiles` 均为空数组 `[]`。这样业务界面就能准确区分「仅预载导航」与「实际采纳并阅读了行业规范」。
 
 ## 5. 防提示词注入与上下文压缩保留
 
@@ -112,7 +112,77 @@ export function handleDomainKnowledgeEvent(event: AgentEvent): void {
 }
 ```
 
-> 与本地技能（`skillsDirs`）的分工：`domainKnowledgeDir` 承载单目录（递归最多 8 层）的领域事实、术语与业务规范，每轮自动预载入口摘要，实读计入 `RunResult.referenceFiles`；可复用分步工作流、检查清单与操作规程建议放入 `skillsDirs`（1–16 个显式只读目录，按 `<dir>/<skill-name>/SKILL.md` 扁平发现，每轮仅注入 <= 8 KiB 索引，按需加载 <= 32 KiB 正文并可通过 `listSkills({ skillsDirs })` 免 Runtime 枚举，实调计入 `RunResult.invokedSkills`）。二者完全正交且同为严格只读。本地技能完整契约见 [02. 初始化与配置 § 2](02-initialization-and-configuration.md#2-sessionoptions-配置参考)、[04. 输入与结果](04-inputs-outputs-and-results.md)、[05. 事件流 § 5.5](05-events-and-message-formats.md#55-上下文用量与诊断事件) 与 [06. 工具与权限 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用)。
+## 7. 受控本地技能（`skillsDirs`）与 `listSkills` 契约
+
+除了按目录树组织的行业参考文档，SDK 还支持通过 `SessionOptions.skillsDirs` 挂载受控只读本地技能目录，供模型按需调用 `Skill` 工具或由宿主通过 `send()` / `run()` 的 `input.skill` 显式触发。
+
+### 7.1 公开 API 与类型定义
+
+宿主无需启动 `loom-runtime`，即可在打开配置抽屉或渲染技能菜单前调用 `listSkills({ skillsDirs })` 预检目录、列出技能并获取结构化告警：
+
+```ts
+export declare function listSkills(options: {
+  skillsDirs: string[]
+}): Promise<SkillsStatus>
+
+export type SkillWarningCode =
+  | 'duplicate_skill'
+  | 'invalid_skill'
+  | 'unsupported_frontmatter'
+  | 'inline_shell_disabled'
+  | 'truncated'
+
+export interface SkillWarning {
+  code: SkillWarningCode
+  message: string
+  skillName?: string
+  path?: string
+}
+
+export interface SkillSummary {
+  name: string
+  description: string
+  sourceDir: string
+  skillDir: string
+  skillFile: string
+  userInvocable: boolean
+  disableModelInvocation: boolean
+  whenToUse?: string
+  argumentHint?: string
+  version?: string
+}
+
+export interface SkillsStatus {
+  directories: string[]
+  status: 'loaded' | 'empty' | 'error'
+  skills: SkillSummary[]
+  totalSkills: number
+  truncated: boolean
+  warnings: SkillWarning[]
+  errorMessage?: string
+}
+```
+
+### 7.2 目录规范、Frontmatter 规则与扫描限额
+
+- **目录组织与优先级**：按 `{dir}/{skill-name}/SKILL.md` 一级扁平发现，不隐式扫描个人 `~/.loom/skills`；`skillsDirs` 支持 1 至 16 个真实物理目录（先声明优先，解析到同一 `realpath` 的重复目录自动去重，同名技能保留先发现项并发 `duplicate_skill` 告警）。
+- **路径安全**：`skillsDirs` 不得指向或位于受保护 `~/.loom/agent-sdk` 或 `~/.loom/projects/agent-sdk` 内部（违者报 `skills_unavailable`）；`SKILL.md` 禁止为符号链接或 FIFO/目录等非普通文件，打开时使用 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 并校验 `realpath` 未逃逸所属目录。
+- **Frontmatter 字段与约束**：
+  - 支持字段：`name`（缺省取子目录名，须匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`）、`description`（缺失时自动提取正文首个非标题、非代码块行兜底，两者均空则跳过并报 `invalid_skill`）、`when-to-use`、`argument-hint`、`version`、`user-invocable`（默认 `true`）、`disable-model-invocation`（默认 `false`，非法布尔值报 `invalid_skill` 并跳过）。
+  - 越权字段剥离：`allowed-tools`、`hooks`、`model`、`effort`、`context`、`agent`、`shell` 一律忽略并记 `unsupported_frontmatter` 告警；正文出现内联 `!` shell 宏时禁用执行并记 `inline_shell_disabled` 告警。
+- **固定预算与上限**：单目录最多扫描 **500** 项、全目录累计最多 **200** 个技能、扫描单文件前 **16 KiB**、每轮注入模型的索引上限 **8 KiB**、单次加载技能正文上限 **32 KiB**、显式触发 `args` 上限 **16 KiB UTF-8**；字段截断上限：`description` 与 `whenToUse` 为 **250** 字符、`argumentHint` 为 **120** 字符、`version` 为 **64** 字符。
+
+### 7.3 `domainKnowledgeDir` 与 `skillsDirs` 分工对比
+
+| 维度 | domainKnowledgeDir（行业资料） | skillsDirs（受控本地技能） |
+|---|---|---|
+| 典型用途 | 领域事实、术语表、接口规范与项目文档 | 可复用分步工作流、检查清单与操作规程 |
+| 目录结构与数量 | 单目录，递归最多 8 层 .md 文件 | 1 至 16 个目录，按 {dir}/{skill-name}/SKILL.md 扁平发现 |
+| 每轮注入预算 | 目录树与入口摘要 <= 16 KiB（入口正文 <= 8 KiB） | 可调用技能索引 <= 8 KiB，按需加载单份正文 <= 32 KiB |
+| 触发方式 | 每轮自动预载导航，模型经 Read / Grep / Glob 按需查阅 | 模型经 Skill 工具按需调用，或宿主通过 send/run 的 input.skill 显式触发 |
+| 免 Runtime 预检 | 无独立枚举 API（创建会话与每轮校验） | 提供 listSkills({ skillsDirs }) 免 Runtime 枚举与告警检查 |
+| 实调追踪字段 | activeRun.referenceFiles 与 RunResult.referenceFiles | context.skill_invoked、activeRun.invokedSkills 与 RunResult.invokedSkills |
+| 权限与隔离 | 严格只读，不可写，支持 Electron extraResources 物理目录 | 严格只读，不可写，禁提权 frontmatter 与内联 shell，详见 [06 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用) |
 
 ---
 

@@ -160,18 +160,17 @@ export async function submitToolApproval(
 ```mermaid
 stateDiagram-v2
   [*] --> Pending : interaction.requested 发出
-  Pending --> InFlight : 首次调用 respond() (参数校验通过)
-  Pending --> Cancelled : cancel() / 回合结束 / dispose() / 崩溃 / Runtime 撤销
-  InFlight --> InFlight : 并发调用 respond() → 复用在途 Promise (applied 时转为 duplicate)
-  InFlight --> Applied : Runtime 返回 ok=true 且交互仍有效 → 返回 applied + interaction.resolved(responded)
-  InFlight --> Pending : Runtime 返回 ok=false / 超时 / 传输报错 (且未撤销) → reject Promise，保留卡片
-  InFlight --> Cancelled : RPC 往返期间交互被撤销或会话失效 → 返回 expired
-  Applied --> Applied : 后续重复调用 respond() → 返回 duplicate
-  Cancelled --> Cancelled : 后续重复调用 respond() → 返回 expired
+  Pending --> InFlight : 首次 respond() 通过校验
+  Pending --> Cancelled : 取消 / 结束 / 关闭 / 崩溃
+  InFlight --> InFlight : 并发调用复用在途结果
+  InFlight --> Applied : ok=true → 返回 applied
+  InFlight --> Pending : 拒绝或异常 → reject 并保留卡片
+  InFlight --> Cancelled : 往返期间失效 → 返回 expired
+  Applied --> Applied : 重复调用 → 返回 duplicate
+  Cancelled --> Cancelled : 重复调用 → 返回 expired
   note right of Pending
-    对未知 interactionId 调用 respond()
-    不进入此状态机，直接返回 not_found；
-    参数非法时直接 reject invalid_config
+    未知 interactionId 直接返回 not_found；
+    参数非法直接 reject invalid_config
   end note
 ```
 
@@ -179,7 +178,7 @@ stateDiagram-v2
 |---|---|---|
 | applied | 本次回填已被 Runtime 正式接收并解除挂起；SDK 已发出 interaction.resolved | 移除或置灰交互卡片为「已提交」，等待后续运行事件（注意 applied 不等于 Run 已完成） |
 | duplicate | 同一 interactionId 此前已成功回填（含并发双击时第二个 Promise 复用同一在途结果） | 忽略重复点击并确保移除残留卡片 |
-| expired | 该交互已因任务取消（cancel）、回合结束（run_ended）、会话关闭（dispose）、崩溃或 Runtime 主动撤销（如内部超时）而失效 | 立即关闭/移除卡片，向用户提示操作已过期 |
+| expired | 该交互已因任务取消（cancel）、回合结束（run_ended）、会话关闭（dispose）、崩溃或 Runtime 主动撤销而失效 | 立即关闭/移除卡片，向用户提示操作已过期 |
 | not_found | 当前会话中无此 interactionId 的挂起/历史记录 | 调用 session.getState() 重新对齐状态并清理无效卡片 |
 
 ### 异常场景（Promise Reject）与正确恢复策略
@@ -188,13 +187,25 @@ stateDiagram-v2
 
 1. **`invalid_config`**：`interactionId` 为空、`kind` 与当前挂起交互不匹配、审批 `decision` 非 `'allow' | 'deny'`、或提问答案键非法/重复。
 2. **`protocol_mismatch`**：Runtime 对 `permission/respond` 返回 `ok: false`（拒绝回填）。此时 SDK **保留**挂起交互且不移除卡片，宿主应向用户提示报错并核对状态后允许重试。
-3. **`runtime_crashed` / `session_closed` / `model_timeout`**：底层管道断开或控制面 `permission/respond` RPC 超过 10 秒超时（控制面超时复用了 `model_timeout` 错误码，并非模型 HTTP 超时）。UI 应显示明确错误并调用 `session.getState()` 刷新状态，**切勿无条件删除尚未确认的卡片**，也**切勿在并发连击时直接吞掉错误**。
+3. **`runtime_crashed` / `model_timeout`**：底层管道意外断开或控制面 `permission/respond` RPC 超过 10 秒超时（控制面超时复用了 `model_timeout` 错误码，并非模型 HTTP 超时）。UI 应显示明确错误并调用 `session.getState()` 刷新状态，**切勿无条件删除尚未确认的卡片**，也**切勿在并发连击时直接吞掉错误**。
 
-## 5. 交互幂等与 UI 防呆建议
+> 注意：对正在关闭（`dispose()`）或已关闭的会话调用 `respond()` 时，SDK 会先撤销挂起交互再回收通道，因此常规场景会 **resolve 为 `{ status: 'expired' | 'duplicate' | 'not_found' }`**，不会抛出 `session_closed`（仅在极窄的异常关闭竞态下才可能透出传输层 `session_closed`）。
+
+## 5. 交互幂等、并发队列规则与 UI 防呆建议
 
 - 在渲染层点击提交按钮后，立即将该卡片按钮设为禁用加载态，直到 `respond()` resolve 或 reject。
 - 当渲染层监听到 `interaction.resolved` 时，务必按 `event.interactionId` 从视图中移除对应卡片，防止用户在后台取消或任务结束后点击历史残留卡片。
-- **并发交互恢复**：从 `session.getState().activeRun?.pendingInteractions` 恢复全部挂起的审批与提问，数组按请求到达顺序排列。`pendingInteraction` 保留首项兼容字段。快照之后按 `interactionId` 应用实时的 `interaction.requested` 与 `interaction.resolved`。
+- **并发交互 FIFO 状态与事件顺序**：当单轮同时存在多条挂起交互（如先提问 `q1` 再审批 `p2`）时，`activeRun.pendingInteractions` 按到达顺序（FIFO）排列，`pendingInteraction` 指向队首 `pendingInteractions[0]`，`activeRun.status` 严格由队首类型决定：
+
+| 触发动作 | 事件发出顺序 | activeRun.status 与 phase 变化 |
+|---|---|---|
+| 首个交互到达（如提问 q1） | run.state(waiting_input) → run.phase(waiting_interaction) → interaction.requested(q1) | status 变为 waiting_input，phase 变为 waiting_interaction |
+| 队列非空时新交互到达（如审批 p2） | 仅发 interaction.requested(p2)（不重复发 run.state） | 队首仍为 q1，status 保持 waiting_input 不翻转 |
+| 队首交互被解决且剩余队首类型改变（如先答 q1 余 p2） | interaction.resolved(q1) → run.state(waiting_approval) | status 切换为新队首 p2 对应的 waiting_approval，phase 保持 waiting_interaction |
+| 队尾交互先被解决（如先答 p2 余 q1） | 仅发 interaction.resolved(p2) | 队首仍为 q1，status 保持 waiting_input，不发 run.state(running) |
+| 最后一条交互被解决或撤销（队列清空且未进入 cancelling） | interaction.resolved → run.state(running) → run.phase(恢复为 compacting / executing_tools / waiting_model) | status 回到 running，phase 切回对应执行阶段 |
+
+- **快照恢复**：窗口重载后从 `session.getState().activeRun?.pendingInteractions` 恢复全部挂起交互，再按 `sequence` 增量应用 `interaction.requested` 与 `interaction.resolved`。
 
 ---
 

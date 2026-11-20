@@ -14,16 +14,16 @@ flowchart TB
 
   subgraph HostProc["宿主主进程 (Electron Main / Node.js)"]
     HostIPC["宿主 IPC 转发与凭证管理"]
-    SDK["@loom/agent-sdk (SessionManager / SessionOwner / AppServerClient)"]
-    Store["免 Runtime 查询 (sessionStore / skillsStore)"]
-    HostIPC <-->|"Session API + AgentEvent"| SDK
-    HostIPC <-->|"历史读写删 / listSkills"| Store
+    SDK["@loom/agent-sdk (会话控制与托管器)"]
+    Store["免 Runtime 只读查询 (历史分页 / listSkills)"]
+    HostIPC <-->|"Session API + deletePersistedSession + AgentEvent"| SDK
+    HostIPC <-->|"listSessions / getSessionMessages / hasPersistedSession / listSkills"| Store
   end
 
   subgraph ChildProc["独占子进程 (loom-runtime)"]
     RPC["私有 NDJSON 控制面 (stdin/stdout)"]
     Liveness["存活守卫 (POSIX fd 3 / Windows stdin EOF)"]
-    Turn["TurnRunner + 模型请求净化"]
+    Turn["轮次执行内核 + 模型请求净化"]
     Tools["受控 8 基础工具 + 按需 Skill 工具与路径守卫"]
     RG["同级静态 ripgrep (rg)"]
     RPC <--> Turn
@@ -32,11 +32,11 @@ flowchart TB
   end
 
   Renderer <-->|"宿主自有 IPC (Preload 白名单)"| HostIPC
-  SDK <-->|"本地管道 JSON-RPC v1"| RPC
+  SDK <-->|"本地管道 JSON-RPC v1 (含维护态 session/delete)"| RPC
   SDK -.->|"宿主异常退出触发管道 EOF"| Liveness
-  Store -.->|"只读分页查询"| Journal["本地会话日志与 OS 锁 (~/.loom)"]
+  Store -.->|"免 Runtime 只读分页查询"| Journal["本地会话日志与 OS 锁 (~/.loom)"]
   Store -.->|"免 Runtime 本地技能枚举"| Disk
-  Turn <-->|"持锁落盘与跨进程恢复"| Journal
+  Turn <-->|"持锁写入、删除与跨进程恢复"| Journal
   Turn <-->|"Anthropic Messages HTTP / SSE"| Endpoint["兼容模型服务端"]
   Tools <-->|"工作区/产物读写 & 行业资料/技能只读"| Disk["workspaceRoot / outputDir / domainKnowledgeDir / skillsDirs"]
 ```
@@ -85,7 +85,7 @@ flowchart TB
 > 1. 安装包不要求目标机安装 Bun；独立 Node.js 接入要求 `Node.js >= 20.0.0`（Electron 内置匹配的 Node.js）。
 > 2. 包内校验依赖（`zod`）已打包内联，无需业务工程额外安装；打包门禁已校验三平台二进制不含内嵌或独立 source map 及源码泄露；第三方许可位于 `node_modules/@loom/agent-sdk/dist/THIRD_PARTY_NOTICES.txt`。
 > 3. Linux 目标机必须实机核对 CPU 指令集、glibc 版本、挂载分区是否带 `noexec` 属性及系统 ELF 签名拦截策略（如统信 UOS 等安全策略）。
-> 4. `linux-arm64` 仅在源码仓 `npm run build:runtime:host` 时用于本机开发构建（输出至 `dist/runtime/linux-arm64/`），不随交付 tarball 预置。
+> 4. 交付 tarball 暂不预置 `linux-arm64` 二进制；如需支持其他 Linux 架构需由 SDK 提供方另行编译交付。
 
 ## 4. 安装校验与依赖打包
 
@@ -167,7 +167,7 @@ flowchart TD
 
 关于 `rg` 的查找约束：
 
-- Runtime 在运行期严格查找 `process.execPath`（即 `loom-runtime`）同级目录的 `rg`（Windows 下 `rg.exe`）；若缺失或无执行权限，`Grep` 工具会明确失败报错（`Runtime ripgrep is missing or not executable`），不会静默回退到系统 `PATH` 中的 `rg`。
+- Runtime 在运行期严格查找 `process.execPath`（即 `loom-runtime`）同级目录的 `rg`（Windows 下 `rg.exe`）；若缺失或无执行权限，`Grep` 与 `Glob` 工具均会明确失败报错（`Runtime ripgrep is missing or not executable`），不会静默回退到系统 `PATH` 中的 `rg`。
 - 公开 `SessionOptions` 已移除路径覆盖字段，确保打包后始终与同目录 `bin/<platform>-<arch>/` 交付物一致。
 
 ## 6. 接入前环境检查清单
@@ -177,7 +177,7 @@ flowchart TD
 | Node.js 运行时 | 独立 Node.js 接入要求版本 >= 20.0.0；Electron 内置对应主进程 Node.js | 包加载或原生 API 异常 |
 | 主进程打包配置 | webpack / Vite / tsup / esbuild 必须将 @loom/agent-sdk 设为 external | runtime_unavailable（无法定位包根目录） |
 | Electron 归档配置 | electron-builder 必须将 SDK 的 bin 目录加入 asarUnpack（见 4.3 节） | runtime_unavailable（提示二进制仍在 app.asar 内） |
-| 文件权限与挂载策略 | Linux/macOS 下 loom-runtime 与 rg 权限 0755；所在分区未禁用执行（noexec） | runtime_unavailable（EACCES / spawn 失败）或 Grep 报错 |
+| 文件权限与挂载策略 | Linux/macOS 下 loom-runtime 与 rg 权限 0755；所在分区未禁用执行（noexec） | runtime_unavailable（EACCES / spawn 失败）或 Grep / Glob 报错 |
 
 ---
 

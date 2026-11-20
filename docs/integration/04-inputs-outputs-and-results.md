@@ -27,13 +27,16 @@ export interface RunOptions {
 
 | 规则项 | 行为说明 |
 |---|---|
-| 文本非空校验 | input 必须为对象且 input.text 经 trim() 后长度 > 0，否则抛出 AgentSdkError('invalid_config') |
-| 显式技能触发（可选） | input.skill 支持技能名字符串或 { name, args? }（name 须匹配 ^[a-z0-9][a-z0-9._-]{0,63}$，args 上限 16 KiB UTF-8，拒绝未知字段）；仅在会话已配置 skillsDirs 时允许传入（否则抛出 invalid_config）；命中后 Runtime 在当轮直接注入该 SKILL.md 正文（允许触发 disable-model-invocation 为 true 的技能），持久化历史仍保留干净用户原文，目标技能缺失或不可读时以 skills_unavailable 失败 |
-| 多轮上下文 | 同一 AgentSession 内连续调用 send() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
+| 文本非空校验 | input 必须为对象且 input.text 经 trim() 后长度 > 0，否则 reject AgentSdkError('invalid_config') |
+| 显式技能触发（可选） | input.skill 支持技能名字符串或 { name, args? }（name 匹配 ^[a-z0-9][a-z0-9._-]{0,63}$，args 上限 16 KiB UTF-8）；须先配置 skillsDirs（否则 invalid_config），命中后当轮注入 SKILL.md 正文，历史仅留用户原文，目标缺失或异常以 skills_unavailable 失败 |
+| 取消信号（仅 run 可选） | options.signal 须为合法 AbortSignal（否则 invalid_config）；预取消直接返回 status 为 cancelled 的空结果且不发事件；在途触发时按当前 runId 联动 session.cancel() 并在结束后自动解绑监听 |
+| 多轮上下文 | 同一 AgentSession 内连续调用 send() 或 run() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
 | 本机文件输入 | 不提供二进制附件上传 API、attachmentId 或远端文件传输；需要 Agent 读取本地文件时，直接在 text 中给出 workspaceRoot 或已配置目录内的文件路径即可 |
-| 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点追加写入 ~/.loom/projects/agent-sdk/ 下的 JSONL 日志；重开传入同一 sessionId（或显式使用 resume_only）即可同时接续模型推理上下文与读取完整历史正文，无需宿主拼接前序摘要；临时会话可显式传 disabled 关闭文本落盘 |
+| 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点写入 ~/.loom/projects/agent-sdk/；重开传入同一 sessionId（或使用 resume_only）即可接续模型上下文与历史正文，无需宿主拼接摘要；临时会话可传 disabled 关闭主存档 |
 
-> 注意：请勿在 `send({ text })` 中拼接大段行业文档全文。领域文档应放入 `domainKnowledgeDir`，由 Runtime 在每次请求前按预算自动索引、预载入口并通过 `Read` / `Grep` / `Glob` 按需查阅。
+> 注意：
+> - 请勿在 `send({ text })` / `run({ text })` 中拼接大段行业文档全文。领域文档应放入 `domainKnowledgeDir`，由 Runtime 在每次请求前按预算自动索引、预载入口并通过 `Read` / `Grep` / `Glob` 按需查阅。
+> - 显式传入 `input.skill` 时允许触发 `disable-model-invocation: true` 的技能；本地技能的完整目录规范、`listSkills` 枚举与限额见 [08. 行业资料与本地技能 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)。
 
 ## 2. 成果输出双通道与 `RunResult` 契约
 
@@ -75,7 +78,7 @@ export interface RunResult {
 
 | 字段 | 类型 | 语义与生成规则 |
 |---|---|---|
-| runId | string | 对应 send() 返回的唯一 Run 标识（UUID） |
+| runId | string | 对应 send() 返回或 run() 产生的唯一 Run 标识（UUID） |
 | status | 联合字面量 | 本轮唯一终态：completed（正常完成）、failed（业务/模型/协议/提交校验失败）、cancelled（cancel 或 AbortSignal 成功中止）、interrupted（dispose 或 Runtime 崩溃中断） |
 | text | string | 助手最终文本回复；优先取最后一条未被撤回的 message.completed 完整文本，若未完成则回退到剩余 message.delta 累积拼接文本（系统报错不再混入正文） |
 | data | unknown | 可选的结构化业务 JSON；仅当本轮通过了 submit_result 校验且传入 data 时存在 |
@@ -123,7 +126,7 @@ Runtime 在工具执行时执行以下严格校验（`runId` 由宿主侧直接�
 2. **文件存在性、类型与本地路径校验**：对 `files` 中每一项的 `path`：
    - 若为相对路径，基于当前 `workspaceRoot` 解析为绝对路径；
    - 在 Windows 下执行本地路径校验（拒绝 UNC、设备命名空间、`...` 或尾部带点/空格、冒号流、DOS 保留名与 symlink/junction）；
-   - 执行 `lstatSync` 与 `statSync`，确认目标存在、可读且必须是**常规文件**（拒绝目录、设备文件或不存在的文件）。
+   - 执行 `lstatSync` 与 `statSync`，确认目标存在且必须是**常规文件**（拒绝目录、设备文件或不存在的文件）。
 3. **允许根目录双层防逃逸与受保护路径校验**：
    - 计算该路径的字面绝对路径和 `realpathSync` 真实路径；
    - 两者必须同时完全落在 `workspaceRoot`（字面 + realpath）之内，或者同时完全落在已配置的 `outputDir`（字面 + realpath）之内；
@@ -166,7 +169,7 @@ stateDiagram-v2
 | 字段 | 所在位置 | 含义 | 用途区分 |
 |---|---|---|---|
 | entryFiles | context.domain_knowledge.knowledge.entryFiles | 每轮请求前由 Runtime 自动预载的入口文档路径（如 README.md） | 反映「预加载了哪个导航文档」，即使用户只是闲聊也会出现 |
-| referenceFiles | RunResult.referenceFiles | 本轮任务期间 Agent 主动调用 Read 工具实际读取过的 domainKnowledgeDir 内 .md 文件真实绝对路径 | 作为「Agent 确实查阅并采纳了哪些领域规范」的事实依据，避免出现未查阅却声称依据充分的假阳性 |
+| referenceFiles | SessionState.activeRun.referenceFiles（实时累加）与 RunResult.referenceFiles（终态汇总） | 本轮任务期间 Agent 主动调用 Read 工具实际读取过的 domainKnowledgeDir 内 .md 文件真实绝对路径 | 作为「Agent 确实查阅并采纳了哪些领域规范」的事实依据，避免出现未查阅却声称依据充分的假阳性 |
 
 > 注意：`Glob` 检索文件名或 `Grep` 搜索关键字不会写入 `referenceFiles`；只有通过 `Read` 实际打开 `domainKnowledgeDir` 内的 `.md` 文档才会记录进 `referenceFiles`。
 
