@@ -80,7 +80,7 @@ DeepSeek 官方及兼容网关提供 Anthropic Messages 接口（官方根地址
 
 针对 LAC 内核默认请求行为与 DeepSeek 端点的差异，Runtime 必须完成以下协议净化与校验改造：
 
-1. **强制关闭 thinking 模式**：内核默认对非 `claude-3` 的未知模型名开启 `thinking: { type: "adaptive" }`。Runtime 必须固定关闭 thinking 与 interleaved thinking，不在请求体发送 `thinking` 字段。
+1. **强制关闭 thinking 模式**：内核关闭 thinking 与 interleaved thinking。精确使用 DeepSeek 官方 Anthropic 根地址时，生成请求发送 `thinking: { type: 'disabled' }` 以关闭服务端默认的思考模式。其他兼容端点省略 `thinking`，保持原有请求契约。
 2. **剥离非标准请求体扩展与不兼容 Beta 头**：移除内核 `claude.ts` 为 Loom 后端归因注入的顶层非标准字段 `session_id` 及 `CLAUDE_CODE_EXTRA_BODY`；关闭实验性 `anthropic-beta` 请求头与服务端工具类型声明，普通客户端工具仅发送标准 `name`、`description` 和 `input_schema`。`cache_control` 与 `metadata` 在 T02 针对目标部署实测，若目标网关拒绝扩展字段则通过内部开关统一剥离。
 3. **统一模型槽位与显式窗口预算**：主对话、自动/手动上下文压缩（compact）及任何内部辅助逻辑一律使用 `ModelConfig.model`，不回退 `claude-sonnet` / `claude-haiku` 等硬编码名称。显式应用 `maxContextTokens` 与 `maxOutputTokens`（覆盖内核未知模型默认的 200,000 上下文与 32,000 输出上限，防止超过 DeepSeek 常见的 8,192 默认最大输出限制引发 HTTP 400）。`requestTimeoutMs` 同时约束单次 HTTP 请求总超时与 SSE 流空闲看门狗（watchdog）阈值。
 4. **严格以 `message_stop` 判定流式响应完整结束**：修复内核 `claude.ts` 流消费循环未校验 `message_stop` 的缺口。SSE 必须收到 `message_stop` 帧才算完整响应；若已生成部分文本或工具块但连接在 `message_stop` 前提前关闭（EOF），一律按不完整响应抛出流中断错误，且禁止在已产出部分流事件后静默回退非流式（`stream: false`）重复请求。
@@ -173,7 +173,7 @@ export interface SessionOptions {
 进程树回收保障（解决前台命令脱组残留问题）：
 
 - 精简 Runtime 的 `gracefulShutdown` 链路：移除无关的会话结束钩子与遥测上报等待，确保 `runCleanupFunctions()` 第一顺位立即终止在途前台命令进程组；宿主 `dispose()` 的优雅等待窗口（默认 5,000ms）不低于内核子进程清理上限，避免宿主提前 `SIGKILL` Runtime 导致二次脱组的命令子进程失联。
-- Linux 下前台 `Bash` 子进程补充父进程死亡信号保护（或保持在受控进程组内），配合 `stdio[3]` 宿主存活管道：无论调用 `dispose()`、主进程正常退出还是主进程被 `SIGKILL` 强制终止，最终均不残留孤儿进程。
+- Linux 下每条 `Bash` 命令保留独立进程组，用于取消和超时。命令开始执行前，同一进程会话中的守卫核对 Runtime 的 PID 和启动时间。Runtime 存活时负责收养并回收这条命令所属的孤儿进程。Runtime 崩溃或被 `SIGKILL` 时，守卫终止该进程会话，包括命令主体已退出或 Bash 作业控制另建进程组的子进程。此时 PID 1 负责回收退出进程。在容器中可使用 Docker `--init` 为 Runtime 异常退出后的进程提供回收者。宿主死亡仍由 `stdio[3]` 感知，正常关闭仍等待既有清理流程。
 
 ### 5.3 本地行业资料目录
 
@@ -530,7 +530,7 @@ export interface RunResult {
 - [ ] A01：在客户实际 Linux 发行版、CPU 指令集、glibc 与 Electron / Node.js 版本下正常运行；`app.asar` 外同级放置的 Runtime 与静态 `rg` 可直接执行，兼容 `noexec` 用户目录与系统 ELF 校验策略，不依赖开发机 `PATH`、本地 LAC 或额外安装 Node.js / Bun。
 - [ ] A02：基于 LAC `main` 稳定提交提取；发布为单一 SDK 包（同时支持 CJS 与 ESM 导入）并保持单一协议 schema 来源；未迁入 VSCode、Webview、Runner、LoomX 及多语言生成器，Runtime 编译闭包保留原因与硬关闭入口有明确记录。
 - [ ] A03：`ModelConfig` 由主进程经本地 RPC 管道内存注入，不写入子进程环境变量，不依赖 Loom 登录、ACP 或 LBS，不受宿主个人环境变量或 `~/.claude` / `~/.loom` 干扰；API Key 不出现在工具 schema、事件流或诊断文本中。
-- [ ] A04：在目标 DeepSeek 端点实测通过流式回复、单轮多工具配对回填、多轮对话与上下文压缩；请求体不含 `thinking` 与顶层非标 `session_id`，`maxContextTokens` / `maxOutputTokens` 生效；SSE 严格以 `message_stop` 判定完成，生成首个块后半途断流能明确报错且不静默回退重复请求，鉴权 / 限流 / 超时错误码准确，token 用量不重复累加。
+- [ ] A04：在目标 DeepSeek 端点实测通过流式回复、单轮多工具配对回填、多轮对话与上下文压缩。请求按第 3 节关闭 thinking，省略顶层非标 `session_id`，`maxContextTokens` / `maxOutputTokens` 生效。SSE 严格以 `message_stop` 判定完成，生成首个块后半途断流能明确报错且不静默回退重复请求，鉴权 / 限流 / 超时错误码准确，token 用量不重复累加。
 - [ ] A05：`sessionId`、`runId`、`messageId`、`toolUseId` 与 `interactionId` 全程一致；每条已接纳 Run（含资料预载失败或进程崩溃）有且仅有一次 `run.completed` 终态，不合成假成功帧；终态事件载荷与 `getState().lastResult` 一致。
 - [ ] A06：`AskUserQuestion` 提问与命令 / 越界文件审批经宿主界面回填后继续执行；未知、重复或已撤销 `interactionId` 调用 `respond()` 返回明确的 `not_found | duplicate | expired` 回执；等待交互期间拒绝新 `send()`，渲染层重载不自动放行待决请求。
 - [ ] A07：`Bash` 工具 schema 不含 `run_in_background`，超时自动转后台与消息转向后台化均已关闭；`Agent`、`Task*`、`Skill`、`Web*` 等非白名单工具及内置扩展、MCP、旁路 Haiku 分类请求均不可达。

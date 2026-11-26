@@ -6,6 +6,7 @@ import {
   getDirectProviderThreadState,
   isPathInsideRealRoot,
   isProtectedSdkPath,
+  requestDirectProviderArtifactVerification,
   safeRealpath,
   validateDirectProviderWindowsPath,
 } from '../../cli/directProviderState.js'
@@ -90,6 +91,13 @@ export const SubmitResultTool = buildTool({
 
     // 2. Validate artifact files
     const normalizedFiles: Array<{ path: string; name: string; mimeType?: string }> = []
+    const verificationCandidates: Array<{
+      path: string
+      realPath: string
+      name: string
+      mimeType?: string
+      size: number
+    }> = []
     const filesInput = input.files ?? []
 
     for (const fileItem of filesInput) {
@@ -104,6 +112,7 @@ export const SubmitResultTool = buildTool({
         return { data: { ok: false, error: reason, filesCount: 0 } }
       }
 
+      let fileSize = 0
       try {
         lstatSync(absPath)
         const st = statSync(absPath)
@@ -113,6 +122,7 @@ export const SubmitResultTool = buildTool({
           threadState?.emit?.({ type: 'submit_result_failed', reason })
           return { data: { ok: false, error: reason, filesCount: 0 } }
         }
+        fileSize = st.size
       } catch {
         const reason = `submit_result file does not exist or is unreadable: ${absPath}`
         if (threadState) threadState.unresolvedSubmitError = reason
@@ -120,8 +130,8 @@ export const SubmitResultTool = buildTool({
         return { data: { ok: false, error: reason, filesCount: 0 } }
       }
 
+      const realPath = safeRealpath(absPath)
       if (threadState) {
-        const realPath = safeRealpath(absPath)
         const inWorkspace =
           isPathInsideRealRoot(absPath, threadState.workspaceRoot) &&
           isPathInsideRealRoot(realPath, threadState.realWorkspaceRoot)
@@ -146,11 +156,28 @@ export const SubmitResultTool = buildTool({
         }
       }
 
+      const displayName = fileItem.name?.trim() || basename(absPath)
       normalizedFiles.push({
         path: absPath,
-        name: fileItem.name?.trim() || basename(absPath),
+        name: displayName,
         ...(fileItem.mimeType ? { mimeType: fileItem.mimeType } : {}),
       })
+      verificationCandidates.push({
+        path: absPath,
+        realPath,
+        name: displayName,
+        ...(fileItem.mimeType ? { mimeType: fileItem.mimeType } : {}),
+        size: fileSize,
+      })
+    }
+
+    if (threadState?.verifySubmittedFilesEnabled && verificationCandidates.length > 0) {
+      const hostVerified = await requestDirectProviderArtifactVerification(threadState, verificationCandidates)
+      if (!hostVerified.ok) {
+        threadState.unresolvedSubmitError = hostVerified.error
+        threadState.emit?.({ type: 'submit_result_failed', reason: hostVerified.error })
+        return { data: { ok: false, error: hostVerified.error, filesCount: 0 } }
+      }
     }
 
     if (threadState) threadState.unresolvedSubmitError = undefined

@@ -79,8 +79,8 @@ export class DiagnosticTrackingService {
     // Remove our protocol prefixes
     const protocolPrefixes = [
       'file://',
-      '_claude_fs_right:',
-      '_claude_fs_left:',
+      '_loom_fs_right:',
+      '_loom_fs_left:',
     ]
 
     let normalized = fileUri
@@ -217,7 +217,7 @@ export class DiagnosticTrackingService {
     >()
     allDiagnosticFiles
       .filter(file => this.baseline.has(this.normalizeFileUri(file.uri)))
-      .filter(file => file.uri.startsWith('_claude_fs_right:'))
+      .filter(file => file.uri.startsWith('_loom_fs_right:'))
       .forEach(file => {
         diagnosticsForClaudeFsRightUrisWithBaselinesMap.set(
           this.normalizeFileUri(file.uri),

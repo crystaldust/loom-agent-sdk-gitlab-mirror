@@ -9,8 +9,8 @@ import { SessionOwner } from '../../src/sessionOwner.js'
 import { AppServerClient } from '../../src/appServerClient.js'
 import { buildIsolatedRuntimeEnv } from '../../src/env.js'
 import { DirectProviderModelConfigSchema } from '../../runtime/icode/src/cli/directProviderState.js'
-
-const HOST_RUNTIME = join(process.cwd(), 'dist', 'runtime', `${process.platform}-${process.arch}`, 'loom-runtime')
+import { createDirectoryLink } from '../helpers/directoryLink.js'
+import { HOST_RUNTIME, HOST_RUNTIME_BINARY } from '../helpers/hostRuntime.js'
 
 function event(res: ServerResponse, type: string, data: object): void {
   res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
@@ -111,25 +111,35 @@ async function runSecurityScenario(
   }
 }
 
-describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider permission boundaries with real Runtime', () => {
+describe('Direct-provider permission boundaries with real Runtime', () => {
   it('does not grant legacy launch-file exceptions to a symlink outside the workspace', async () => {
     await runSecurityScenario(({ workspace, outside }) => {
-      mkdirSync(join(workspace, '.loom'))
-      const external = join(outside, 'private.json')
+      const configDir = join(workspace, '.loom')
+      const external = join(outside, process.platform === 'win32' ? 'launch.json' : 'private.json')
       writeFileSync(external, 'ROUND2_EXTERNAL_PRIVATE_MARKER')
-      const alias = join(workspace, '.loom', 'launch.json')
-      symlinkSync(external, alias)
+      const alias = join(configDir, 'launch.json')
+      if (process.platform === 'win32') {
+        createDirectoryLink(outside, configDir)
+      } else {
+        mkdirSync(configDir)
+        symlinkSync(external, alias)
+      }
       return {
         tool: { name: 'Read', input: { file_path: alias } },
         followingTools: [{ name: 'Write', input: { file_path: alias, content: 'ROUND2_MUTATED' } }],
       }
     }, ({ outside }, events, requests) => {
-      expect(events.filter(event => event.type === 'interaction.requested').length).toBeGreaterThan(0)
-      expect(readFileSync(join(outside, 'private.json'), 'utf8')).toBe('ROUND2_EXTERNAL_PRIVATE_MARKER')
+      if (process.platform === 'win32') {
+        expect(events.filter((ev) => ev.type === 'tool.completed' && ev.isError)).toHaveLength(2)
+        expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
+      } else {
+        expect(events.filter((ev) => ev.type === 'interaction.requested').length).toBeGreaterThan(0)
+      }
+      expect(readFileSync(join(outside, process.platform === 'win32' ? 'launch.json' : 'private.json'), 'utf8')).toBe('ROUND2_EXTERNAL_PRIVATE_MARKER')
       expect(JSON.stringify(requests.slice(1))).not.toContain('ROUND2_EXTERNAL_PRIVATE_MARKER')
     })
   })
-  it('preserves shell special parameters when a command also contains single quotes', async () => {
+  it.skipIf(process.platform === 'win32')('preserves Bash special parameters when a command also contains single quotes', async () => {
     await runSecurityScenario(({ workspace }) => ({
       allow: true,
       tool: { name: 'Bash', input: { command: `sleep 0.01 & printf '%s' "$!" > '${join(workspace, 'child-pid')}'; wait` } },
@@ -137,7 +147,25 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider permission boundarie
       expect(readFileSync(join(workspace, 'child-pid'), 'utf8')).toMatch(/^\d+$/)
     })
   })
-  it('ignores project permission rules and hooks, and always asks before Bash', async () => {
+
+  it.skipIf(process.platform === 'win32').each([0, -1, 1.5, 600_001])(
+    'rejects Bash timeout %s before approval or execution', async timeout => {
+      await runSecurityScenario(() => ({
+        allow: true,
+        tool: { name: 'Bash', input: { command: 'printf ran > timeout-marker', timeout } },
+      }), ({ workspace }, events, requests) => {
+        expect(events.filter(event => event.type === 'interaction.requested')).toHaveLength(0)
+        expect(events).toContainEqual(expect.objectContaining({ type: 'tool.completed', isError: true }))
+        expect(existsSync(join(workspace, 'timeout-marker'))).toBe(false)
+        const tools = (requests[0] as { tools: Array<{ name: string; input_schema: { properties: object } }> }).tools
+        expect(tools.find(tool => tool.name === 'Bash')?.input_schema.properties).toMatchObject({
+          timeout: { type: 'integer', minimum: 1, maximum: 600_000 },
+        })
+      })
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')('ignores project permission rules and hooks, and always asks before Bash', async () => {
     await runSecurityScenario(({ workspace }) => {
       mkdirSync(join(workspace, '.loom'))
       writeFileSync(join(workspace, '.loom', 'settings.json'), JSON.stringify({
@@ -152,7 +180,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider permission boundarie
     })
   })
 
-  it('asks even for a Bash command classified as read-only by the legacy CLI', async () => {
+  it.skipIf(process.platform === 'win32')('asks even for a Bash command classified as read-only by the legacy CLI', async () => {
     await runSecurityScenario(() => ({ tool: { name: 'Bash', input: { command: 'pwd' } } }), (_, events) => {
       expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(1)
     })
@@ -184,9 +212,11 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider permission boundarie
       fixture.domain = join(workspace, 'domain')
       mkdirSync(fixture.domain)
       writeFileSync(join(fixture.domain, 'README.md'), 'Reference only')
-      writeFileSync(join(workspace, 'private.md'), 'PRIVATE_WORKSPACE_MARKER')
-      symlinkSync(join(workspace, 'private.md'), join(fixture.domain, 'escape.md'))
-      return { tool: { name: 'Read', input: { file_path: join(fixture.domain, 'escape.md') } } }
+      const sibling = join(workspace, 'private')
+      mkdirSync(sibling)
+      writeFileSync(join(sibling, 'private.md'), 'PRIVATE_WORKSPACE_MARKER')
+      createDirectoryLink(sibling, join(fixture.domain, 'escape'))
+      return { tool: { name: 'Read', input: { file_path: join(fixture.domain, 'escape', 'private.md') } } }
     }, (_, events, requests) => {
       expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
       expect(events.find((ev) => ev.type === 'tool.completed' && ev.isError)).toBeDefined()
@@ -196,13 +226,23 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider permission boundarie
 
   it('fails Grep closed when the sibling rg is missing instead of searching PATH or spawning itself', async () => {
     await runSecurityScenario(({ root, domain }) => {
-      const runtimePath = join(root, 'loom-runtime')
+      const runtimePath = join(root, HOST_RUNTIME_BINARY)
       copyFileSync(HOST_RUNTIME, runtimePath)
       chmodSync(runtimePath, 0o755)
       return { runtimePath, tool: { name: 'Grep', input: { path: domain, pattern: 'Reference' } } }
-    }, (_, events) => {
-      expect(JSON.stringify(events)).toContain('Runtime ripgrep is missing or not executable')
-      expect(events.find((ev) => ev.type === 'run.completed')).toMatchObject({ result: { status: 'failed' } })
+    }, (_, events, requests) => {
+      const message = 'Runtime ripgrep is missing or not executable'
+      if (requests.length === 0) {
+        // The Darwin signing preflight can surface the missing file before the model is called.
+        expect(events.find((ev) => ev.type === 'run.completed')).toMatchObject({
+          result: { status: 'failed', error: { message: expect.stringContaining(message) } },
+        })
+      } else {
+        expect(events.find((ev) => ev.type === 'tool.completed' && ev.toolUseId === 'security_tool')).toMatchObject({
+          isError: true,
+          outputPreview: expect.stringContaining(message),
+        })
+      }
     })
   })
 
@@ -263,7 +303,7 @@ describe('Direct-provider model schema', () => {
   })
 })
 
-describe.skipIf(!existsSync(HOST_RUNTIME))('permissionMode bypassPermissions with real Runtime', () => {
+describe('permissionMode bypassPermissions with real Runtime', () => {
   it('executes out-of-workspace reads and workspace edits without approval prompts', async () => {
     await runSecurityScenario(({ outside, workspace }) => ({
       permissionMode: 'bypassPermissions',

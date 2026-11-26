@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './workspaceScope.js'
+import { normalizeBaseUrl } from '../env.js'
 import { MAX_SKILL_ARGS_BYTES, MAX_SKILLS_DIRS, SKILL_NAME_PATTERN } from '../skillsStore.js'
 
 export const APP_SERVER_PROTOCOL_VERSION = 'v1' as const
@@ -10,6 +12,7 @@ export const APP_SERVER_METHODS = {
   turnSend: 'turn/send',
   turnInterrupt: 'turn/interrupt',
   permissionRespond: 'permission/respond',
+  artifactVerifyRespond: 'artifact/verifyRespond',
   sessionDelete: 'session/delete',
 } as const
 
@@ -21,6 +24,13 @@ export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVE
 
 export const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000
 export const DEFAULT_CONTROL_RPC_TIMEOUT_MS = 10_000
+export const DEFAULT_THREAD_START_TIMEOUT_MS = 10_000
+export const DEFAULT_SESSION_RESUME_TIMEOUT_MS = 30_000
+export const DEFAULT_STARTUP_SLOW_THRESHOLD_MS = 5_000
+export const DEFAULT_PERMISSION_RESPOND_TIMEOUT_MS = 5_000
+export const DEFAULT_SESSION_DELETE_TIMEOUT_MS = 30_000
+export const DEFAULT_TURN_ADMISSION_TIMEOUT_MS = 10_000
+export const DEFAULT_TERMINAL_ACK_TIMEOUT_MS = 5_000
 export const DEFAULT_TURN_INTERRUPT_TIMEOUT_MS = 5_000
 export const DEFAULT_CANCEL_SETTLE_TIMEOUT_MS = 15_000
 export const DEFAULT_GRACEFUL_SHUTDOWN_WAIT_MS = 5_000
@@ -38,21 +48,33 @@ const AbsolutePathSchema = z.string().min(1).refine(
   'Expected an absolute local path',
 )
 
+const TimeoutMsSchema = z.number().int().min(1).max(2_147_483_647)
+
+export const SessionRuntimeTimeoutsSchema = z.object({
+  initializeMs: TimeoutMsSchema.optional(),
+  threadStartMs: TimeoutMsSchema.optional(),
+  resumeMs: TimeoutMsSchema.optional(),
+}).strict()
+
 export const ModelConfigSchema = z.object({
   protocol: z.literal('anthropic-messages'),
-  baseUrl: z.string().trim().url().refine(value => {
+  baseUrl: z.string().trim().refine(value => {
     try {
-      const url = new URL(value)
-      return (url.protocol === 'http:' || url.protocol === 'https:') &&
-        !url.username && !url.password && !url.search && !url.hash &&
-        !url.pathname.replace(/\/+$/, '').endsWith('/v1/messages')
+      normalizeBaseUrl(value)
+      return true
     } catch { return false }
   }, 'Expected an http(s) API root without credentials, query, fragment, or /v1/messages'),
   model: z.string().trim().min(1),
   apiKey: z.string().trim().min(1),
   maxContextTokens: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive(),
-  requestTimeoutMs: z.number().int().positive().optional(),
+  requestTimeoutMs: TimeoutMsSchema.optional(),
+  timeouts: z.object({
+    responseHeadersMs: TimeoutMsSchema.optional(),
+    firstContentMs: TimeoutMsSchema.optional(),
+    streamIdleMs: TimeoutMsSchema.optional(),
+    retryBudgetMs: TimeoutMsSchema.optional(),
+  }).strict().optional(),
 }).strict()
 export type WireModelConfig = z.infer<typeof ModelConfigSchema>
 
@@ -85,6 +107,7 @@ export type InitializeResult = z.infer<typeof InitializeResultSchema>
 
 export const ThreadStartParamsSchema = z.object({
   cwd: AbsolutePathSchema,
+  workspaceRoot: AbsolutePathSchema.optional(),
   threadId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),
   model: z.string().trim().min(1).optional(),
@@ -92,14 +115,17 @@ export const ThreadStartParamsSchema = z.object({
   permissionMode: z.enum(['default', 'bypassPermissions']).default('default'),
   instructions: z.string().optional(),
   domainKnowledgeDir: AbsolutePathSchema.optional(),
+  domainKnowledgeMode: z.enum(['hybrid', 'strict']).optional(),
   skillsDirs: z.array(AbsolutePathSchema).min(1).max(MAX_SKILLS_DIRS).optional(),
   outputDir: AbsolutePathSchema.optional(),
+  verifySubmittedFiles: z.boolean().optional(),
   persistenceMode: z.enum(['disabled', 'create_or_resume', 'resume_only']).default('disabled'),
   journalFile: AbsolutePathSchema.optional(),
   lockFile: AbsolutePathSchema.optional(),
   artifactsDir: AbsolutePathSchema.optional(),
   projectKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  workspaceBinding: WorkspaceBindingInputSchema.optional(),
   disablePersistence: z.boolean().default(true),
   allowedTools: z.array(z.enum(SDK_ALL_ALLOWED_TOOLS)).optional(),
 }).strict().superRefine((params, ctx) => {
@@ -116,6 +142,13 @@ export const ThreadStartParamsSchema = z.object({
       message: params.skillsDirs
         ? 'allowedTools must include the 8 base SDK tools plus Skill when skillsDirs is configured'
         : 'allowedTools must contain exactly the 8 base SDK tools when skillsDirs is omitted',
+    })
+  }
+  if (params.domainKnowledgeMode !== undefined && params.domainKnowledgeDir === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['domainKnowledgeMode'],
+      message: 'domainKnowledgeMode requires domainKnowledgeDir to be configured',
     })
   }
   if (params.model !== undefined && params.model !== params.modelConfig.model) {
@@ -201,6 +234,7 @@ export type TurnInterruptParams = z.infer<typeof TurnInterruptParamsSchema>
 export const SessionDeleteParamsSchema = z.object({
   sessionId: z.string().min(1),
   accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  workspaceBinding: WorkspaceHistoryBindingSchema.optional(),
 }).strict()
 export type SessionDeleteParams = z.infer<typeof SessionDeleteParamsSchema>
 
@@ -216,6 +250,14 @@ export const PermissionRespondParamsSchema = z.object({
   updatedInput: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 export type PermissionRespondParams = z.infer<typeof PermissionRespondParamsSchema>
+
+export const ArtifactVerifyRespondParamsSchema = z.object({
+  threadId: z.string().min(1),
+  requestId: z.string().min(1),
+  ok: z.boolean(),
+  error: z.string().optional(),
+}).strict()
+export type ArtifactVerifyRespondParams = z.infer<typeof ArtifactVerifyRespondParamsSchema>
 
 export const OkResultSchema = z.object({
   ok: z.boolean(),
@@ -246,11 +288,19 @@ export const ToolUseEventSchema = z.object({
   parentToolUseId: z.string().optional(),
 })
 
+export const ToolExecutionOutcomeSchema = z.object({
+  exitCode: z.number().int().nullable().optional(),
+  signal: z.string().nullable().optional(),
+  timedOut: z.boolean().optional(),
+  cancelled: z.boolean().optional(),
+}).strict()
+
 export const ToolResultEventSchema = z.object({
   type: z.literal('tool_result'),
   toolUseId: z.string(),
   result: z.string(),
   isError: z.boolean(),
+  execution: ToolExecutionOutcomeSchema.optional(),
 })
 
 export const ToolProgressEventSchema = z.object({
@@ -406,6 +456,21 @@ export const SubmitResultFailedEventSchema = z.object({
   reason: z.string(),
 })
 
+export const ArtifactVerifyCandidateFileSchema = z.object({
+  path: z.string().min(1),
+  realPath: z.string().min(1),
+  name: z.string().min(1),
+  mimeType: z.string().optional(),
+  size: z.number().int().nonnegative(),
+})
+export type ArtifactVerifyCandidateFile = z.infer<typeof ArtifactVerifyCandidateFileSchema>
+
+export const ArtifactVerifyRequestEventSchema = z.object({
+  type: z.literal('artifact_verify_request'),
+  requestId: z.string().min(1),
+  files: z.array(ArtifactVerifyCandidateFileSchema).min(1),
+})
+
 export const TurnAcceptedEventSchema = z.object({
   type: z.literal('turn_accepted'),
   logId: z.string().min(1),
@@ -463,7 +528,7 @@ export const ToolInputProgressEventSchema = z.object({
 
 export const RunRecoveryEventSchema = z.object({
   type: z.literal('run_recovery'),
-  kind: z.enum(['max_output_tokens']),
+  kind: z.enum(['max_output_tokens', 'empty_response']),
   attempt: z.number().int().positive(),
   maxAttempts: z.number().int().positive(),
 })
@@ -489,6 +554,7 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   SkillInvokedEventSchema,
   SubmitResultCandidateEventSchema,
   SubmitResultFailedEventSchema,
+  ArtifactVerifyRequestEventSchema,
   TurnAcceptedEventSchema,
   TurnFinishedEventSchema,
   CompactionStatusEventSchema,

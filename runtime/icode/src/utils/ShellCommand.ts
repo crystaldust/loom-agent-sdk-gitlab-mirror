@@ -2,6 +2,7 @@ import type { ChildProcess } from 'child_process'
 import { stat } from 'fs/promises'
 import type { Readable } from 'stream'
 import treeKill from 'tree-kill'
+import type { ToolExecutionOutcome } from '../../../../src/types.js'
 import { generateTaskId } from '../Task.js'
 import { formatDuration } from './format.js'
 import { logError } from './log.js'
@@ -11,12 +12,15 @@ import {
 } from './task/diskOutput.js'
 import { TaskOutput } from './task/TaskOutput.js'
 import { shouldBackgroundShellChild } from './abortReason.js'
+import { killLinuxShellSession } from './shell/linuxProcessGuard.js'
 
 export type ExecResult = {
   stdout: string
   stderr: string
   code: number
   interrupted: boolean
+  /** Observed process outcome, independent of the legacy shell status code. */
+  execution?: ToolExecutionOutcome
   backgroundTaskId?: string
   backgroundedByUser?: boolean
   /** Set when assistant-mode auto-backgrounded a long-running blocking command. */
@@ -30,6 +34,8 @@ export type ExecResult = {
   /** Error message when the command failed before spawning (e.g., deleted cwd). */
   preSpawnError?: string
 }
+
+type ShellExit = { code: number; execution?: ToolExecutionOutcome }
 
 export type ShellCommand = {
   background: (backgroundTaskId: string) => boolean
@@ -176,12 +182,13 @@ class ShellCommandImpl implements ShellCommand {
   // LOOM PATCH: 后台委托失败时的强杀宽限期（见 #handleTimeout / #abortHandler）
   #autoBackgroundFallbackMs: number
   #ownsProcessGroup: boolean
+  #ownsLinuxShellSession: boolean
   #treeKillFn: TreeKillFn
   #treeKillFailure: Error | null = null
   #killFailure: Error | null = null
   #killPromise: Promise<void> | null = null
   #resultResolver: ((result: ExecResult) => void) | null = null
-  #exitCodeResolver: ((code: number) => void) | null = null
+  #exitResolver: ((exit: ShellExit) => void) | null = null
   #boundAbortHandler: (() => void) | null = null
   readonly taskOutput: TaskOutput
 
@@ -196,7 +203,7 @@ class ShellCommandImpl implements ShellCommand {
       // 复用 #timeoutId 槽位（原一次性超时已消费），退出/后台化路径统一清理。
       self.#timeoutId = setTimeout(() => {
         if (self.#status === 'running') {
-          void self.#doKill(SIGTERM).catch(logError)
+          void self.#doKill(SIGTERM, { timedOut: true }).catch(logError)
         }
       }, self.#autoBackgroundFallbackMs) as NodeJS.Timeout
       // 回调同步抛错不许逃出 timer 回调（未捕获异常直接崩 CLI 进程）；记录后由
@@ -207,7 +214,7 @@ class ShellCommandImpl implements ShellCommand {
         logError(error)
       }
     } else {
-      void self.#doKill(SIGTERM).catch(logError)
+      void self.#doKill(SIGTERM, { timedOut: true }).catch(logError)
     }
   }
 
@@ -226,7 +233,7 @@ class ShellCommandImpl implements ShellCommand {
     }
     this.#timeoutId = setTimeout(() => {
       if (this.#status === 'running') {
-        void this.#doKill().catch(logError)
+        void this.#doKill(SIGKILL, { cancelled: true }).catch(logError)
       }
     }, this.#autoBackgroundFallbackMs) as NodeJS.Timeout
   }
@@ -246,6 +253,7 @@ class ShellCommandImpl implements ShellCommand {
     autoBackgroundFallbackMs = AUTO_BACKGROUND_FALLBACK_MS,
     ownsProcessGroup = false,
     treeKillFn: TreeKillFn = treeKill,
+    ownsLinuxShellSession = false,
   ) {
     this.#childProcess = childProcess
     this.#abortSignal = abortSignal
@@ -254,6 +262,7 @@ class ShellCommandImpl implements ShellCommand {
     this.#maxOutputBytes = maxOutputBytes
     this.#autoBackgroundFallbackMs = autoBackgroundFallbackMs
     this.#ownsProcessGroup = ownsProcessGroup
+    this.#ownsLinuxShellSession = ownsLinuxShellSession
     this.#treeKillFn = treeKillFn
     this.taskOutput = taskOutput
 
@@ -306,7 +315,7 @@ class ShellCommandImpl implements ShellCommand {
       this.#armBackgroundHandoffFallback()
       return
     }
-    void this.kill().catch(logError)
+    void this.#doKill(SIGKILL, { cancelled: true }).catch(logError)
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
@@ -319,18 +328,18 @@ class ShellCommandImpl implements ShellCommand {
         : signal === 'SIGTERM'
           ? 144
           : 1
-    this.#resolveExitCode(exitCode)
+    this.#resolveExit(exitCode, { exitCode: code, ...(signal ? { signal } : {}) })
   }
 
   #errorHandler(): void {
     if (this.#killPromise || this.#killFailure) return
-    this.#resolveExitCode(1)
+    this.#resolveExit(1)
   }
 
-  #resolveExitCode(code: number): void {
-    if (this.#exitCodeResolver) {
-      this.#exitCodeResolver(code)
-      this.#exitCodeResolver = null
+  #resolveExit(code: number, execution?: ToolExecutionOutcome): void {
+    if (this.#exitResolver) {
+      this.#exitResolver({ code, execution })
+      this.#exitResolver = null
     }
   }
 
@@ -399,8 +408,8 @@ class ShellCommandImpl implements ShellCommand {
       this,
     ) as NodeJS.Timeout
 
-    const exitPromise = new Promise<number>(resolve => {
-      this.#exitCodeResolver = resolve
+    const exitPromise = new Promise<ShellExit>(resolve => {
+      this.#exitResolver = resolve
     })
 
     return new Promise<ExecResult>(resolve => {
@@ -409,7 +418,7 @@ class ShellCommandImpl implements ShellCommand {
     })
   }
 
-  async #handleExit(code: number): Promise<void> {
+  async #handleExit({ code, execution }: ShellExit): Promise<void> {
     this.#cleanupListeners()
     if (this.#status === 'running' || this.#status === 'backgrounded') {
       this.#status = 'completed'
@@ -421,6 +430,7 @@ class ShellCommandImpl implements ShellCommand {
       stdout,
       stderr: this.taskOutput.getStderr(),
       interrupted: code === SIGKILL,
+      ...(execution ? { execution } : {}),
       backgroundTaskId: this.#backgroundTaskId,
     }
 
@@ -441,7 +451,7 @@ class ShellCommandImpl implements ShellCommand {
         `Background command killed: output file exceeded ${MAX_TASK_OUTPUT_BYTES_DISPLAY}`,
         result.stderr,
       )
-    } else if (code === SIGTERM) {
+    } else if (execution?.timedOut) {
       result.stderr = prependStderr(
         `Command timed out after ${formatDuration(this.#timeout)}`,
         result.stderr,
@@ -455,15 +465,19 @@ class ShellCommandImpl implements ShellCommand {
     }
   }
 
-  #doKill(code?: number): Promise<void> {
+  #doKill(code = SIGKILL, disposition?: Pick<ToolExecutionOutcome, 'timedOut' | 'cancelled'>): Promise<void> {
     if (this.#killPromise) return this.#killPromise
+    const child = this.#childProcess
     const previousStatus = this.#status
     this.#status = 'killed'
     this.#killPromise = (async () => {
       try {
         if (process.platform !== 'win32' && this.#ownsProcessGroup) {
-          const pid = this.#childProcess.pid
-          if (pid !== undefined) await killOwnedProcessGroup(pid)
+          const pid = child.pid
+          if (pid !== undefined) {
+            if (this.#ownsLinuxShellSession) await killLinuxShellSession(pid, true)
+            else await killOwnedProcessGroup(pid)
+          }
         } else {
           await this.#killTreeAndConfirmRoot()
         }
@@ -479,7 +493,8 @@ class ShellCommandImpl implements ShellCommand {
         throw error
       }
       this.#killFailure = null
-      this.#resolveExitCode(code ?? SIGKILL)
+      const { exitCode, signalCode } = child
+      this.#resolveExit(code, { exitCode, ...(signalCode ? { signal: signalCode } : {}), ...disposition })
     })()
     return this.#killPromise
   }
@@ -568,6 +583,7 @@ export function wrapSpawn(
   autoBackgroundFallbackMs?: number,
   ownsProcessGroup = false,
   treeKillFn: TreeKillFn = treeKill,
+  ownsLinuxShellSession = false,
 ): ShellCommand {
   return new ShellCommandImpl(
     childProcess,
@@ -579,6 +595,7 @@ export function wrapSpawn(
     autoBackgroundFallbackMs,
     ownsProcessGroup,
     treeKillFn,
+    ownsLinuxShellSession,
   )
 }
 

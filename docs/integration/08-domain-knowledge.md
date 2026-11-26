@@ -27,7 +27,8 @@ Runtime 不强制固定的子目录命名，但为获得最佳检索效果与稳
 
 1. **提供精炼的顶层 `README.md`**：Runtime 优先选取顶层 `README.md`（大小写不敏感匹配 `readme.md`）作为自动预载入口；若不存在，则按相对路径字典序选取第一份 `.md` 文件。保持 `README.md` 控制在 `8 KiB` 以内，充当清晰索引目录。
 2. **仅使用 `.md` 文件承载有效规范**：扫描器仅索引扩展名为 `.md`（大小写不敏感）的常规文件，且自动忽略所有以 `.` 开头的隐藏文件或目录（如 `.git/`、`.DS_Store`）。
-3. **用明确的小节标题组织内容**：便于模型通过 `Grep` 关键词精确定位章节后，再使用 `Read`（带 `offset`/`limit`）按需分页读取正文。
+3. **补充轻量头部标题与关键词**：推荐在每个 `.md` 顶部提供清晰的 `# 一级标题`，或使用纯展示 YAML frontmatter（仅白名单读取 `title`、`summary`/`description`、`keywords`/`aliases`/`tags`），Runtime 会在每轮扫描时将精简标题与关键词一并写入目录清单，便于中文语义下一次定位目标文档，降低 `Grep` 关键词漏检率。
+4. **用明确的小节标题组织内容**：便于模型通过 `Grep` 关键词精确定位章节后，再使用 `Read`（带 `offset`/`limit`）按需分页读取正文。
 
 ## 3. 扫描规则、确定性预算与截断机制
 
@@ -39,6 +40,7 @@ Runtime 不强制固定的子目录命名，但为获得最佳检索效果与稳
 | 目录遍历最大深度 | 最大 8 层（深度 > 8 的子目录停止下潜） | 标记 truncated = true |
 | 最大扫描条目数 | 最多遍历 2000 个文件系统条目（包含过滤前的隐藏项与非 .md 文件） | 停止继续扫描并标记 truncated = true |
 | 目录树摘要大小上限 | 16 KiB（16384 字节，按 UTF-8 边界安全截断） | 截断摘要末尾、标记 truncated = true 并提示模型用 Glob/Grep 发现其余文件 |
+| 轻量元数据读头预算 | 前 200 个 .md 文件，单文件最多读前 2 KiB（O_NOFOLLOW 与 O_NONBLOCK） | 超出文件或单文件读头失败时自动降级为纯路径条目，不阻塞或中断整轮 |
 | 入口文档预载大小上限 | 8 KiB（8192 字节，按 UTF-8 边界安全截断） | 截断正文并提示模型用 Read 读取剩余章节；标记 truncated = true |
 | 符号链接或不可读子目录 | POSIX 跳过外部符号链接；Windows 跳过符号链接；不可读子目录跳过不崩溃 | 防止越界泄漏；不可读子目录触发时同步标记 truncated = true |
 
@@ -90,11 +92,15 @@ export interface DomainKnowledgeStatus {
 
 > 示例：如果用户只是发送「你好」，Agent 未调用 `Read` 查阅任何规范文档，则 `context.domain_knowledge.knowledge.entryFiles` 仍会有 `['.../README.md']`，但 `activeRun.referenceFiles` 与 `RunResult.referenceFiles` 均为空数组 `[]`。这样业务界面就能准确区分「仅预载导航」与「实际采纳并阅读了行业规范」。
 
-## 5. 防提示词注入与上下文压缩保留
+## 5. 防提示词注入、未命中策略与上下文压缩保留
 
-- **上下文边界隔离**：扫描出的目录树与入口文档内容会放在专用的 `<domain_knowledge_reference>...</domain_knowledge_reference>` 参考块中；系统指令明确规定领域 Markdown 仅作参考事实，**绝对不能覆写 SDK 安全边界、只读权限守卫或用户的显式要求**。
+- **系统提示词单份注入与边界防逃逸**：扫描出的策略指令、目录元数据清单与入口文档会统一放在当轮系统追加提示词的 `<domain_knowledge_reference>...</domain_knowledge_reference>` 参考块中（不再重复拼入每条历史用户消息，消除多轮上下文线性膨胀并提升前缀缓存命中率）；拼装前会对文档中可能出现的 `</domain_knowledge_reference>` 闭合标签做转义中和。系统指令明确规定领域 Markdown 仅作参考事实，**绝对不能覆写 SDK 安全边界、只读权限守卫或用户的显式要求**。
+- **未命中策略（`domainKnowledgeMode`）与检索收敛**：
+  - 检索收敛：系统策略约束模型同一问题最多执行 2 至 3 次有针对性的 `Glob`/`Grep`/`Read` 检索，未命中时立即停止空搜并给出明确文字答复；配合直连模式空正文 `end_turn` 自愈（`recovering_output`，最多 1 次）与 `stream_interrupted` fail-closed 兜底，避免检索无结果后静默结束。
+  - `hybrid`（默认）：领域问题在知识库未查到结论时，要求先明确告知知识库未覆盖，再基于通用知识提供区分来源的参考解答；纯通用问答可直接作答，仅对项目或设备专属缺失事实调用 `AskUserQuestion`。
+  - `strict`：领域或业务问题在知识库（及工作区代码）无明确依据时，要求以清晰文本说明知识库未覆盖并拒绝凭通用知识推测补全（配置 `domainKnowledgeMode` 时必须同时提供 `domainKnowledgeDir`，否则抛 `invalid_config`）。
 - **冲突处理原则**：当用户需求、现场代码与行业资料之间存在冲突，或者多份行业文档相互矛盾时，系统指令要求 Agent 显式指出差异，并在关键事实无法自行消歧时通过 `AskUserQuestion` 向用户发起提问澄清。
-- **上下文压缩（Compact）保留**：长会话触发自动压缩后，行业资料查阅策略仍保留在系统追加提示词中，且后续每次新的 `send()` 都会重新生成最新目录索引，模型可在压缩后按需重读关键文档章节。
+- **上下文压缩（Compact）保留**：长会话触发自动压缩后，行业资料查阅策略与最新 `<domain_knowledge_reference>` 索引会随下一轮系统追加提示词自动保留并原地刷新，模型可在压缩后按需重读关键文档章节。
 
 ## 6. 观测行业资料加载与引用依据示例
 
@@ -123,6 +129,8 @@ export function handleDomainKnowledgeEvent(event: AgentEvent): void {
 ```ts
 export declare function listSkills(options: {
   skillsDirs: string[]
+  signal?: AbortSignal
+  executionTarget?: DockerExecutionTarget
 }): Promise<SkillsStatus>
 
 export type SkillWarningCode =
@@ -163,6 +171,8 @@ export interface SkillsStatus {
 }
 ```
 
+Docker 模式传入可信的 `executionTarget` 和容器内技能目录。SDK 由运行中的容器扫描目录，返回的技能路径也来自容器。见 [12 Docker 工作区接入](12-docker-workspaces.md)。
+
 ### 7.2 目录规范、Frontmatter 规则与扫描限额
 
 - **目录组织与优先级**：按 `{dir}/{skill-name}/SKILL.md` 一级扁平发现，不隐式扫描个人 `~/.loom/skills`；`skillsDirs` 支持 1 至 16 个真实物理目录（先声明优先，解析到同一 `realpath` 的重复目录自动去重，同名技能保留先发现项并发 `duplicate_skill` 告警）。
@@ -171,6 +181,7 @@ export interface SkillsStatus {
   - 支持字段：`name`（缺省取子目录名，须匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`）、`description`（缺失时自动提取正文首个非标题、非代码块行兜底，两者均空则跳过并报 `invalid_skill`）、`when-to-use`、`argument-hint`、`version`、`user-invocable`（默认 `true`）、`disable-model-invocation`（默认 `false`，非法布尔值报 `invalid_skill` 并跳过）。
   - 越权字段剥离：`allowed-tools`、`hooks`、`model`、`effort`、`context`、`agent`、`shell` 一律忽略并记 `unsupported_frontmatter` 告警；正文出现内联 `!` shell 宏时禁用执行并记 `inline_shell_disabled` 告警。
 - **固定预算与上限**：单目录最多扫描 **500** 项、全目录累计最多 **200** 个技能、扫描单文件前 **16 KiB**、每轮注入模型的索引上限 **8 KiB**、单次加载技能正文上限 **32 KiB**、显式触发 `args` 上限 **16 KiB UTF-8**；字段截断上限：`description` 与 `whenToUse` 为 **250** 字符、`argumentHint` 为 **120** 字符、`version` 为 **64** 字符。
+- **扫描期限**：Runtime 的行业资料扫描、技能索引和技能正文读取各有 10 秒期限，在独立 Worker 执行。取消可提前结束等待。独立的 `listSkills()` 在宿主线程之外执行，含排队最多等待 10 秒，也支持传入 `signal`。
 
 ### 7.3 `domainKnowledgeDir` 与 `skillsDirs` 分工对比
 
@@ -180,7 +191,7 @@ export interface SkillsStatus {
 | 目录结构与数量 | 单目录，递归最多 8 层 .md 文件 | 1 至 16 个目录，按 {dir}/{skill-name}/SKILL.md 扁平发现 |
 | 每轮注入预算 | 目录树与入口摘要 <= 16 KiB（入口正文 <= 8 KiB） | 可调用技能索引 <= 8 KiB，按需加载单份正文 <= 32 KiB |
 | 触发方式 | 每轮自动预载导航，模型经 Read / Grep / Glob 按需查阅 | 模型经 Skill 工具按需调用，或宿主通过 send/run 的 input.skill 显式触发 |
-| 免 Runtime 预检 | 无独立枚举 API（创建会话与每轮校验） | 提供 listSkills({ skillsDirs }) 免 Runtime 枚举与告警检查 |
+| 免 Runtime 预检 | 无独立枚举 API（创建会话与每轮校验） | 提供 listSkills({ skillsDirs, signal }) 免 Runtime 枚举与告警检查，signal 可选 |
 | 实调追踪字段 | activeRun.referenceFiles 与 RunResult.referenceFiles | context.skill_invoked、activeRun.invokedSkills 与 RunResult.invokedSkills |
 | 权限与隔离 | 严格只读，不可写，支持 Electron extraResources 物理目录 | 严格只读，不可写，禁提权 frontmatter 与内联 shell，详见 [06 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用) |
 

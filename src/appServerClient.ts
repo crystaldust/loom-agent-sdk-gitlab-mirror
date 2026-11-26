@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { lstatSync } from 'node:fs'
+import { win32 } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
 import { SDK_VERSION } from './version.js'
+import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 import {
   DETACH_FOR_PROCESS_GROUP,
   GRACEFUL_STDIN_EOF_EXIT_MS,
@@ -15,6 +18,10 @@ import {
   APP_SERVER_PROTOCOL_VERSION,
   DEFAULT_CONTROL_RPC_TIMEOUT_MS,
   DEFAULT_INITIALIZE_TIMEOUT_MS,
+  DEFAULT_PERMISSION_RESPOND_TIMEOUT_MS,
+  DEFAULT_SESSION_DELETE_TIMEOUT_MS,
+  DEFAULT_STARTUP_SLOW_THRESHOLD_MS,
+  DEFAULT_THREAD_START_TIMEOUT_MS,
   DEFAULT_TURN_INTERRUPT_TIMEOUT_MS,
   InitializeResultSchema,
   JsonRpcResponseSchema,
@@ -25,12 +32,15 @@ import {
   SessionDeleteResultSchema,
   ThreadStartResultSchema,
   type InitializeResult,
+  type ArtifactVerifyRespondParams,
   type PermissionRespondParams,
   type ServerEvent,
   type ThreadStartParams,
   type ThreadStartResult,
   type TurnSendParams,
 } from './protocol/v1.js'
+import type { WorkspaceHistoryBinding } from './protocol/workspaceScope.js'
+import type { RuntimeTimeoutPhase, SessionStartupProgress } from './types.js'
 
 const IGNORED_INTERNAL_EVENT_TYPES = new Set([
   'ade_capabilities',
@@ -52,6 +62,10 @@ export interface AppServerClientOptions {
   env: NodeJS.ProcessEnv
   apiKeyForRedaction?: string
   requireSkillsCapability?: boolean
+  initializeTimeoutMs?: number
+  permissionRespondTimeoutMs?: number
+  startupSlowThresholdMs?: number
+  onStartupProgress?: (progress: SessionStartupProgress) => void
   onEvent: (threadId: string, event: ServerEvent) => void
   onExit: (info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }) => void
   onDiagnostic?: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -59,13 +73,53 @@ export interface AppServerClientOptions {
 }
 
 interface PendingRpc {
-  method: string
   resolve: (value: unknown) => void
   reject: (err: Error) => void
-  timer?: ReturnType<typeof setTimeout>
+}
+
+interface RpcDeadline {
+  phase: RuntimeTimeoutPhase
+  budgetMs: number
+}
+
+export function throwIfStartupAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new AgentSdkError('session_closed', 'Runtime startup was aborted')
+}
+
+export function emitStartupProgress(callback: AppServerClientOptions['onStartupProgress'], progress: SessionStartupProgress): void {
+  if (!callback) return
+  try {
+    void Promise.resolve(callback(progress)).catch(() => {})
+  } catch {
+    // A host observer cannot abort or delay cleanup of the Runtime.
+  }
 }
 
 const MAX_STDERR_CHARS = 8192
+const MAX_RPC_ERROR_STDERR_CHARS = 1024
+// CreateProcessW needs room for a trailing separator and NUL under MAX_PATH.
+const MAX_WINDOWS_PROCESS_CWD_CHARS = 258
+
+function resolveRuntimeLaunchDirectory(cwd: string, runtimePath: string): string {
+  if (process.platform !== 'win32' || win32.resolve(cwd).length <= MAX_WINDOWS_PROCESS_CWD_CHARS) return cwd
+
+  // The thread/start RPC supplies the actual workspace. Launch from a local directory
+  // independent of that workspace when Windows cannot use it as the process cwd.
+  for (const candidate of [win32.dirname(runtimePath), process.env.SystemRoot]) {
+    if (!candidate || !/^[A-Za-z]:[\\/]/.test(candidate)) continue
+    const absolute = win32.normalize(candidate)
+    if (absolute.length > MAX_WINDOWS_PROCESS_CWD_CHARS || getWindowsLocalPathIssue(candidate, absolute)) continue
+    try {
+      if (lstatSync(absolute).isDirectory()) return absolute
+    } catch {
+      // The installation directory may be unavailable. Try the Windows system directory.
+    }
+  }
+  throw new AgentSdkError(
+    'runtime_unavailable',
+    `Windows Runtime cannot use the requested working directory (${cwd}) as its process cwd. The Runtime installation directory and Windows SystemRoot did not provide a usable local startup directory of at most ${MAX_WINDOWS_PROCESS_CWD_CHARS} characters.`,
+  )
+}
 
 export class AppServerClient {
   private proc: ChildProcess | null = null
@@ -80,6 +134,8 @@ export class AppServerClient {
   private transportFailing = false
   private stdoutDrained = false
   private stdoutDrainPromise: Promise<void> = Promise.resolve()
+  private stderrDrained = false
+  private stderrDrainPromise: Promise<void> = Promise.resolve()
   private exitPromise: Promise<void> = Promise.resolve()
 
   constructor(private readonly opts: AppServerClientOptions) {}
@@ -100,12 +156,32 @@ export class AppServerClient {
     await this.exitPromise
   }
 
-  async start(): Promise<InitializeResult> {
+  private async trackStartup<T>(phase: SessionStartupProgress['phase'], action: () => Promise<T>): Promise<T> {
+    if (!this.opts.onStartupProgress) return action()
+    const startedAt = performance.now()
+    const report = (status: SessionStartupProgress['status']) => {
+      emitStartupProgress(this.opts.onStartupProgress, { phase, status, elapsedMs: Math.round(performance.now() - startedAt) })
+    }
+    report('started')
+    const slow = setTimeout(() => report('slow'), this.opts.startupSlowThresholdMs ?? DEFAULT_STARTUP_SLOW_THRESHOLD_MS)
+    slow.unref?.()
+    try {
+      const result = await action()
+      report('completed')
+      return result
+    } finally {
+      clearTimeout(slow)
+    }
+  }
+
+  private async spawnRuntime(signal?: AbortSignal): Promise<ChildProcess> {
+    throwIfStartupAborted(signal)
     if (this.proc) {
       throw new AgentSdkError('runtime_unavailable', 'AppServerClient already started')
     }
+    const launchDirectory = resolveRuntimeLaunchDirectory(this.opts.cwd, this.opts.runtimePath)
     const child = spawn(this.opts.runtimePath, [], {
-      cwd: this.opts.cwd,
+      cwd: launchDirectory,
       env: this.opts.env,
       // Closing the protocol input stops and drains active turns on Windows.
       stdio: DETACH_FOR_PROCESS_GROUP ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
@@ -117,7 +193,8 @@ export class AppServerClient {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
         child.removeListener('spawn', onSpawn)
-        reject(new AgentSdkError('runtime_unavailable', `Failed to spawn runtime: ${err.message}`, err))
+        const location = launchDirectory === this.opts.cwd ? '' : ` from Windows startup directory (${launchDirectory})`
+        reject(new AgentSdkError('runtime_unavailable', `Failed to spawn runtime${location}: ${err.message}`, err))
       }
       const onSpawn = () => {
         child.removeListener('error', onError)
@@ -126,14 +203,37 @@ export class AppServerClient {
       child.once('error', onError)
       child.once('spawn', onSpawn)
     })
+    return child
+  }
+
+  async start(signal?: AbortSignal): Promise<InitializeResult> {
+    throwIfStartupAborted(signal)
+    const child = await this.trackStartup('spawn', () => this.spawnRuntime(signal))
+
+    let resolveStderrDrain!: () => void
+    this.stderrDrained = child.stderr ? false : true
+    const markStderrDrained = () => {
+      if (this.stderrDrained) return
+      this.stderrDrained = true
+      resolveStderrDrain()
+    }
+    this.stderrDrainPromise = child.stderr
+      ? new Promise<void>((resolve) => {
+          resolveStderrDrain = resolve
+        })
+      : Promise.resolve()
 
     if (child.stderr) {
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', (chunk: string) => {
-        const clean = scrubApiKey(chunk, this.opts.apiKeyForRedaction)
-        this.stderrTail = (this.stderrTail + clean).slice(-MAX_STDERR_CHARS)
+        this.stderrTail = scrubApiKey(this.stderrTail + chunk, this.opts.apiKeyForRedaction).slice(-MAX_STDERR_CHARS)
       })
-      child.stderr.on('error', (err) => this.failTransport(`Runtime stderr failed: ${err.message}`))
+      child.stderr.on('end', markStderrDrained)
+      child.stderr.on('close', markStderrDrained)
+      child.stderr.on('error', (err) => {
+        markStderrDrained()
+        this.failTransport(`Runtime stderr failed: ${err.message}`)
+      })
     }
 
     let resolveStdoutDrain!: () => void
@@ -195,11 +295,11 @@ export class AppServerClient {
     child.on('exit', (code, signal) => {
       void (async () => {
         try {
-          await this.waitForStdoutDrain(250)
+          await Promise.all([this.waitForStdoutDrain(250), this.waitForStderrDrain(100)])
           this.rejectAllPending(
             new AgentSdkError(
               'runtime_crashed',
-              `Runtime exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+              `Runtime exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.formatStderrDiagnostic()}`,
             ),
           )
           if (!this.exitNotified && !this.disposed) {
@@ -221,37 +321,9 @@ export class AppServerClient {
     })
 
     try {
-      const rawResult = await this.callRpc(
-        APP_SERVER_METHODS.initialize,
-        {
-          protocolVersion: APP_SERVER_PROTOCOL_VERSION,
-          clientInfo: { name: 'loom-agent-sdk', version: SDK_VERSION, host: 'electron' },
-          capabilities: ['thread-api'],
-        },
-        DEFAULT_INITIALIZE_TIMEOUT_MS,
-      )
-      const parsed = InitializeResultSchema.safeParse(rawResult)
-      if (!parsed.success) {
-        throw new AgentSdkError('protocol_mismatch', `Invalid initialize response: ${parsed.error.message}`)
-      }
-      if (parsed.data.protocolVersion !== APP_SERVER_PROTOCOL_VERSION) {
-        throw new AgentSdkError(
-          'protocol_mismatch',
-          `Protocol version mismatch: expected ${APP_SERVER_PROTOCOL_VERSION}, got ${parsed.data.protocolVersion}`,
-        )
-      }
-      if (!parsed.data.capabilities.includes('thread-api')) {
-        throw new AgentSdkError('protocol_mismatch', 'Runtime did not confirm the required thread-api capability')
-      }
-      if (!parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_JOURNAL)) {
-        throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_JOURNAL} capability`)
-      }
-      if (this.opts.requireSkillsCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_SKILLS)) {
-        throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_SKILLS} capability`)
-      }
-      this.serverCapabilities = [...parsed.data.capabilities]
-      this.initialized = true
-      return parsed.data
+      const initialized = await this.trackStartup('initialize', () => this.initialize(signal))
+      throwIfStartupAborted(signal)
+      return initialized
     } catch (err) {
       await this.dispose().catch(() => {})
       if (err instanceof AgentSdkError) throw err
@@ -259,19 +331,66 @@ export class AppServerClient {
     }
   }
 
-  async startThread(params: ThreadStartParams): Promise<ThreadStartResult> {
-    this.ensureReady()
-    const raw = await this.callRpc(APP_SERVER_METHODS.threadStart, params, DEFAULT_CONTROL_RPC_TIMEOUT_MS)
-    const parsed = ThreadStartResultSchema.safeParse(raw)
+  private async initialize(signal?: AbortSignal): Promise<InitializeResult> {
+    const configuredTimeout = this.opts.initializeTimeoutMs
+    const budgetMs = configuredTimeout !== undefined && Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? configuredTimeout : DEFAULT_INITIALIZE_TIMEOUT_MS
+    const rawResult = await this.callRpc(
+      APP_SERVER_METHODS.initialize,
+      {
+        protocolVersion: APP_SERVER_PROTOCOL_VERSION,
+        clientInfo: { name: 'loom-agent-sdk', version: SDK_VERSION, host: 'electron' },
+        capabilities: ['thread-api'],
+      },
+      { phase: 'initialize', budgetMs },
+      signal,
+    )
+    throwIfStartupAborted(signal)
+    const parsed = InitializeResultSchema.safeParse(rawResult)
     if (!parsed.success) {
-      throw new AgentSdkError('protocol_mismatch', `Invalid thread/start response: ${parsed.error.message}`)
+      throw new AgentSdkError('protocol_mismatch', `Invalid initialize response: ${parsed.error.message}`)
     }
+    if (parsed.data.protocolVersion !== APP_SERVER_PROTOCOL_VERSION) {
+      throw new AgentSdkError(
+        'protocol_mismatch',
+        `Protocol version mismatch: expected ${APP_SERVER_PROTOCOL_VERSION}, got ${parsed.data.protocolVersion}`,
+      )
+    }
+    if (!parsed.data.capabilities.includes('thread-api')) {
+      throw new AgentSdkError('protocol_mismatch', 'Runtime did not confirm the required thread-api capability')
+    }
+    if (!parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_JOURNAL)) {
+      throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_JOURNAL} capability`)
+    }
+    if (this.opts.requireSkillsCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_SKILLS)) {
+      throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_SKILLS} capability`)
+    }
+    this.serverCapabilities = [...parsed.data.capabilities]
+    this.initialized = true
     return parsed.data
+  }
+
+  async startThread(
+    params: ThreadStartParams,
+    deadline: RpcDeadline & { phase: 'thread_start' | 'restore' } = { phase: 'thread_start', budgetMs: DEFAULT_THREAD_START_TIMEOUT_MS },
+    signal?: AbortSignal,
+  ): Promise<ThreadStartResult> {
+    this.ensureReady()
+    const started = await this.trackStartup(deadline.phase, async () => {
+      const raw = await this.callRpc(APP_SERVER_METHODS.threadStart, params, deadline, signal)
+      const parsed = ThreadStartResultSchema.safeParse(raw)
+      if (!parsed.success) {
+        throw new AgentSdkError('protocol_mismatch', `Invalid thread/start response: ${parsed.error.message}`)
+      }
+      return parsed.data
+    })
+    throwIfStartupAborted(signal)
+    return started
   }
 
   async stopThread(threadId: string, timeoutMs = DEFAULT_CONTROL_RPC_TIMEOUT_MS): Promise<void> {
     if (!this.proc || hasExited(this.proc)) return
-    const raw = await this.callRpc(APP_SERVER_METHODS.threadStop, { threadId }, timeoutMs)
+    const raw = await this.callRpc(APP_SERVER_METHODS.threadStop, { threadId }, { phase: 'thread_stop', budgetMs: timeoutMs })
     const parsed = OkResultSchema.safeParse(raw)
     if (!parsed.success || !parsed.data.ok) {
       throw new AgentSdkError('runtime_crashed', 'thread/stop failed')
@@ -280,7 +399,7 @@ export class AppServerClient {
 
   async sendTurn(params: TurnSendParams): Promise<void> {
     this.ensureReady()
-    const raw = await this.callRpc(APP_SERVER_METHODS.turnSend, params, undefined)
+    const raw = await this.callRpc(APP_SERVER_METHODS.turnSend, params)
     const parsed = OkResultSchema.safeParse(raw)
     if (!parsed.success || !parsed.data.ok) throw new AgentSdkError('protocol_mismatch', 'Invalid turn/send acknowledgement')
   }
@@ -290,7 +409,7 @@ export class AppServerClient {
     const raw = await this.callRpc(
       APP_SERVER_METHODS.turnInterrupt,
       { threadId, ...(runId ? { runId } : {}) },
-      timeoutMs,
+      { phase: 'turn_interrupt', budgetMs: timeoutMs },
     )
     const parsed = OkResultSchema.safeParse(raw)
     return parsed.success && parsed.data.ok
@@ -299,13 +418,14 @@ export class AppServerClient {
   async deletePersistedSession(
     sessionId: string,
     accountKey?: string,
-    timeoutMs = DEFAULT_CONTROL_RPC_TIMEOUT_MS,
+    timeoutMs = DEFAULT_SESSION_DELETE_TIMEOUT_MS,
+    workspaceBinding?: WorkspaceHistoryBinding,
   ): Promise<boolean> {
     this.ensureReady()
     const raw = await this.callRpc(
       APP_SERVER_METHODS.sessionDelete,
-      accountKey ? { sessionId, accountKey } : { sessionId },
-      timeoutMs,
+      { sessionId, ...(accountKey ? { accountKey } : {}), ...(workspaceBinding ? { workspaceBinding } : {}) },
+      { phase: 'session_delete', budgetMs: timeoutMs },
     )
     const parsed = SessionDeleteResultSchema.safeParse(raw)
     if (!parsed.success) {
@@ -316,9 +436,44 @@ export class AppServerClient {
 
   async respondPermission(params: PermissionRespondParams): Promise<boolean> {
     this.ensureReady()
-    const raw = await this.callRpc(APP_SERVER_METHODS.permissionRespond, params, DEFAULT_CONTROL_RPC_TIMEOUT_MS)
+    const raw = await this.callRpc(APP_SERVER_METHODS.permissionRespond, params, {
+      phase: 'permission_respond', budgetMs: this.opts.permissionRespondTimeoutMs ?? DEFAULT_PERMISSION_RESPOND_TIMEOUT_MS,
+    })
     const parsed = OkResultSchema.safeParse(raw)
     return parsed.success && parsed.data.ok
+  }
+
+  async respondArtifactVerify(params: ArtifactVerifyRespondParams, timeoutMs = 10_000): Promise<boolean> {
+    if (!this.proc || hasExited(this.proc) || this.disposed) return false
+    const raw = await this.callRpc(APP_SERVER_METHODS.artifactVerifyRespond, params, {
+      phase: 'artifact_verify',
+      budgetMs: timeoutMs,
+    })
+    const parsed = OkResultSchema.safeParse(raw)
+    return parsed.success && parsed.data.ok
+  }
+
+  private async waitForStderrDrain(timeoutMs: number): Promise<void> {
+    if (this.stderrDrained) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        this.stderrDrainPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  private formatStderrDiagnostic(): string {
+    const tail = scrubApiKey(this.stderrTail, this.opts.apiKeyForRedaction).trim()
+    if (!tail) return ''
+    const bounded = tail.length > MAX_RPC_ERROR_STDERR_CHARS ? tail.slice(-MAX_RPC_ERROR_STDERR_CHARS) : tail
+    return ` (runtime stderr: ${bounded})`
   }
 
   private async waitForStdoutDrain(timeoutMs: number): Promise<void> {
@@ -386,7 +541,8 @@ export class AppServerClient {
     }
   }
 
-  private callRpc(method: string, params: unknown, timeoutMs: number | undefined): Promise<unknown> {
+  private callRpc(method: string, params: unknown, deadline?: RpcDeadline, signal?: AbortSignal): Promise<unknown> {
+    throwIfStartupAborted(signal)
     const proc = this.proc
     if (!proc || !proc.stdin || hasExited(proc)) {
       return Promise.reject(new AgentSdkError('runtime_crashed', `Cannot call ${method}: runtime not running`))
@@ -396,24 +552,53 @@ export class AppServerClient {
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
 
     return new Promise<unknown>((resolve, reject) => {
-      const entry: PendingRpc = { method, resolve, reject }
-      if (timeoutMs !== undefined && timeoutMs > 0) {
-        entry.timer = setTimeout(() => {
-          this.pending.delete(id)
-          reject(new AgentSdkError('model_timeout', `RPC ${method} timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-        entry.timer.unref?.()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onAbort = () => entry.reject(new AgentSdkError('session_closed', 'Runtime startup was aborted'))
+      const finish = () => {
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        this.pending.delete(id)
+      }
+      const entry: PendingRpc = {
+        resolve: (value) => {
+          finish()
+          resolve(value)
+        },
+        reject: (err) => {
+          finish()
+          reject(err)
+        },
       }
       this.pending.set(id, entry)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (deadline && deadline.budgetMs > 0) {
+        const { phase, budgetMs } = deadline
+        const startedAt = performance.now()
+        timer = setTimeout(() => {
+          entry.reject(new AgentSdkError(
+            'model_timeout',
+            `RPC ${method} timed out after ${budgetMs}ms${this.formatStderrDiagnostic()}`,
+            undefined,
+            { phase, budgetMs, elapsedMs: Math.round(performance.now() - startedAt) },
+          ))
+        }, budgetMs)
+        timer.unref?.()
+      }
 
       proc.stdin!.write(payload, 'utf8', (err) => {
         if (err) {
-          const pending = this.pending.get(id)
-          if (pending) {
-            this.pending.delete(id)
-            if (pending.timer) clearTimeout(pending.timer)
-            reject(new AgentSdkError('runtime_crashed', `Failed to write RPC ${method}: ${err.message}`, err))
-          }
+          void this.waitForStderrDrain(100).finally(() => {
+            const pending = this.pending.get(id)
+            if (pending) {
+              pending.reject(
+                new AgentSdkError(
+                  'runtime_crashed',
+                  `Failed to write RPC ${method}: ${err.message}${this.formatStderrDiagnostic()}`,
+                  err,
+                ),
+              )
+            }
+          })
         }
       })
     })
@@ -451,8 +636,6 @@ export class AppServerClient {
       }
       const pending = this.pending.get(numId)
       if (!pending) return
-      this.pending.delete(numId)
-      if (pending.timer) clearTimeout(pending.timer)
       if (resp.data.error) {
         pending.reject(
           new AgentSdkError(
@@ -496,10 +679,8 @@ export class AppServerClient {
     this.transportFailing = true
     const clean = scrubApiKey(message, this.opts.apiKeyForRedaction)
     void (async () => {
-      if (!this.stdoutDrained) {
-        await this.waitForStdoutDrain(250)
-      }
-      this.rejectAllPending(new AgentSdkError('runtime_crashed', clean))
+      await Promise.all([this.waitForStdoutDrain(250), this.waitForStderrDrain(100)])
+      this.rejectAllPending(new AgentSdkError('runtime_crashed', `${clean}${this.formatStderrDiagnostic()}`))
       if (!this.exitNotified && !this.disposed) {
         this.exitNotified = true
         this.opts.onExit({ code: this.proc?.exitCode ?? null, signal: this.proc?.signalCode ?? null, stderrTail: this.stderrTail })
@@ -509,9 +690,7 @@ export class AppServerClient {
   }
 
   private rejectAllPending(err: Error): void {
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id)
-      if (entry.timer) clearTimeout(entry.timer)
+    for (const entry of this.pending.values()) {
       entry.reject(err)
     }
   }

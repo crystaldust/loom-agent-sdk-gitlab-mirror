@@ -45,7 +45,7 @@ export const CONSOLE_OAUTH_SCOPES = [
 export const LOOM_AI_OAUTH_SCOPES = [
   LOOM_AI_PROFILE_SCOPE,
   LOOM_AI_INFERENCE_SCOPE,
-  'user:sessions:claude_code',
+  'user:sessions:loom',
   'user:mcp_servers',
   'user:file_upload',
 ] as const
@@ -72,7 +72,7 @@ type OauthConfig = {
   API_KEY_URL: string
   ROLES_URL: string
   CONSOLE_SUCCESS_URL: string
-  CLAUDEAI_SUCCESS_URL: string
+  LOOM_AI_SUCCESS_URL: string
   MANUAL_REDIRECT_URL: string
   CLIENT_ID: string
   OAUTH_FILE_SUFFIX: string
@@ -92,7 +92,7 @@ const PROD_OAUTH_CONFIG = {
   API_KEY_URL: '',
   ROLES_URL: '',
   CONSOLE_SUCCESS_URL: '',
-  CLAUDEAI_SUCCESS_URL: '',
+  LOOM_AI_SUCCESS_URL: '',
   MANUAL_REDIRECT_URL: '',
   CLIENT_ID: '',
   OAUTH_FILE_SUFFIX: '',
@@ -104,15 +104,19 @@ const PROD_OAUTH_CONFIG = {
  * Client ID Metadata Document URL for MCP OAuth (CIMD / SEP-991).
  */
 export const MCP_CLIENT_METADATA_URL =
-  'https://loom.aicoda.tech/oauth/claude-code-client-metadata'
+  'https://loom.aicoda.tech/oauth/loom-client-metadata'
 
 // LOOM PATCH: Staging OAuth configuration removed from SDK builds.
 const STAGING_OAUTH_CONFIG: OauthConfig | undefined = undefined
 
 // Three local dev servers: :8000 api-proxy (`api dev start -g ccr`),
-// :4000 claude-ai frontend, :3000 Console frontend. Env vars let
-// scripts/claude-localhost override if your layout differs.
+// :4000 apps frontend, :3000 Console frontend.
+// LOOM PATCH: Gate local OAuth dev config behind USER_TYPE === 'ant' so external
+// SDK builds dead-code-eliminate legacy /api/oauth/claude_cli/* and app=claude-code paths.
 function getLocalOauthConfig(): OauthConfig {
+  if (process.env.USER_TYPE !== 'ant') {
+    return PROD_OAUTH_CONFIG
+  }
   const api =
     process.env.LOOM_LOCAL_OAUTH_API_BASE?.replace(/\/$/, '') ??
     'http://localhost:8000'
@@ -131,7 +135,7 @@ function getLocalOauthConfig(): OauthConfig {
     API_KEY_URL: `${api}/api/oauth/claude_cli/create_api_key`,
     ROLES_URL: `${api}/api/oauth/claude_cli/roles`,
     CONSOLE_SUCCESS_URL: `${consoleBase}/buy_credits?returnUrl=/oauth/code/success%3Fapp%3Dclaude-code`,
-    CLAUDEAI_SUCCESS_URL: `${consoleBase}/oauth/code/success?app=claude-code`,
+    LOOM_AI_SUCCESS_URL: `${consoleBase}/oauth/code/success?app=claude-code`,
     MANUAL_REDIRECT_URL: `${consoleBase}/oauth/code/callback`,
     CLIENT_ID: '22422756-60c9-4084-8eb7-27705fd5cf9a',
     OAUTH_FILE_SUFFIX: '-local-oauth',
@@ -169,7 +173,7 @@ export function getOauthConfig(): OauthConfig {
   const oauthBaseUrl = process.env.LOOM_CUSTOM_OAUTH_URL
   if (oauthBaseUrl) {
     const base = oauthBaseUrl.replace(/\/$/, '')
-    if (!ALLOWED_OAUTH_BASE_URLS.includes(base)) {
+    if (process.env.USER_TYPE !== 'ant' || !ALLOWED_OAUTH_BASE_URLS.includes(base)) {
       throw new Error(
         'LOOM_CUSTOM_OAUTH_URL is not an approved endpoint.',
       )
@@ -184,7 +188,7 @@ export function getOauthConfig(): OauthConfig {
       API_KEY_URL: `${base}/api/oauth/claude_cli/create_api_key`,
       ROLES_URL: `${base}/api/oauth/claude_cli/roles`,
       CONSOLE_SUCCESS_URL: `${base}/oauth/code/success?app=claude-code`,
-      CLAUDEAI_SUCCESS_URL: `${base}/oauth/code/success?app=claude-code`,
+      LOOM_AI_SUCCESS_URL: `${base}/oauth/code/success?app=claude-code`,
       MANUAL_REDIRECT_URL: `${base}/oauth/code/callback`,
       OAUTH_FILE_SUFFIX: '-custom-oauth',
     }

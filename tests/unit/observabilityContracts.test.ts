@@ -137,6 +137,7 @@ rl.on('line', line => {
       event({ type: 'tool_use', toolUseId: 'tu-1', name: 'Write', input: { file_path: 'a.txt', content: 'ok' } });
       event({ type: 'tool_result', toolUseId: 'tu-1', result: 'written', isError: false });
       event({ type: 'run_recovery', kind: 'max_output_tokens', attempt: 1, maxAttempts: 3 });
+      event({ type: 'run_recovery', kind: 'empty_response', attempt: 1, maxAttempts: 1 });
       event({ type: 'assistant_text', messageId: 'm-final', text: 'clean final answer' });
       event({ type: 'api_usage', usage: { inputTokens: 1200, outputTokens: 300, cacheReadInputTokens: 400, cacheCreationInputTokens: 50 } });
       event({ type: 'token_usage', data: { current: 13500, threshold: 52000, phase: 'turn_end' } });
@@ -464,6 +465,7 @@ describe('session lifecycle observability contracts', () => {
     )
     expect(phases.some((p) => p.phase === 'preparing_tool' && p.detail?.inputBytes === 8192)).toBe(true)
     expect(phases.some((p) => p.phase === 'recovering_output' && p.detail?.attempt === 1 && p.detail?.maxAttempts === 3)).toBe(true)
+    expect(phases.some((p) => p.phase === 'recovering_output' && p.detail?.attempt === 1 && p.detail?.maxAttempts === 1)).toBe(true)
 
     // model.retry event + activeRun.retry snapshot + backward-compatible diagnostic
     expect(events.some((e) => e.type === 'model.retry' && e.errorCode === 'model_rate_limited' && e.retryDelayMs === 500)).toBe(true)

@@ -1,0 +1,20 @@
+{
+  "workspaceRoot": "/ros2_ws",
+  "outputDir": "/ros2_ws/delivery",
+  "executionTarget": {
+    "kind": "docker",
+    "containerId": "tb3-demo",
+    "hostStateDir": "./state",
+    "mounts": [
+      {
+        "hostPath": "./workspace",
+        "containerPath": "/ros2_ws"
+      }
+    ],
+    "workingDirectory": "/ros2_ws/src/tb3_qywx",
+    "setupScript": "/opt/ros/jazzy/setup.bash",
+    "env": {
+      "ROS_LOG_DIR": "/ros2_ws/log/ros"
+    }
+  }
+}

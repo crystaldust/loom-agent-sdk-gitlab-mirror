@@ -89,13 +89,11 @@ import {
   getDirectProviderThreadState,
   isDirectProviderMode,
   isPathInsideRealRoot,
-  isProtectedSdkPath,
   safeRealpath,
 } from './directProviderState.js'
 import {
   buildSkillsSystemPrompt,
-  loadSkillBodySafe,
-  scanSkillsDirectories,
+  type SkillCatalogScanResult,
 } from '../../../../src/skillsStore.js'
 import {
   openOrCreateSessionJournal,
@@ -106,11 +104,13 @@ import {
 import type { SessionLockHandle } from './sessionLock.js'
 import { flushPendingUserInputOffloads, resetPendingUserInputOffloads } from '../utils/userInputOffload.js'
 import {
-  buildDomainKnowledgeInstruction,
-  scanAndPrepareDomainKnowledge,
+  buildDomainKnowledgeSystemPrompt,
+  type DomainKnowledgeScanResult,
 } from './domainKnowledge.js'
+import { scanSdkResource } from './sdkResourceScan.js'
 import { registerFileReadListener } from '../tools/FileReadTool/FileReadTool.js'
 import { SdkSkillTool } from '../tools/SdkSkillTool/SdkSkillTool.js'
+import { combineAppServerAppendSystemPrompt } from '../services/api/directProviderRequest.js'
 
 const DIRECT_PROVIDER_ALLOWED_TOOLS = new Set([
   'Read',
@@ -997,9 +997,21 @@ export function createProductionTurnRunner(
 
     // 每条新用户任务首次模型请求前扫描并加载行业资料目录（不依赖启动缓存）
     let domainKnowledgeAppendPrompt: string | undefined
-    let domainKnowledgeContextPrefix: string | undefined
+    const scanOptions = { signal: abortController.signal, protectedState: dpState, threadId }
     if (dpState?.domainKnowledgeDir) {
-      const scan = scanAndPrepareDomainKnowledge(dpState.domainKnowledgeDir, dpState.realDomainKnowledgeDir, dpState)
+      const directory = dpState.domainKnowledgeDir
+      const scan = await scanSdkResource('domain_knowledge', {
+        directory,
+        expectedRealRoot: dpState.realDomainKnowledgeDir,
+      }, scanOptions).catch((error): DomainKnowledgeScanResult => ({
+        directory,
+        status: 'error',
+        entryFiles: [],
+        totalMarkdownFiles: 0,
+        truncated: false,
+        errorMessage: `domain_knowledge_unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      }))
+      if (scanOptions.signal.aborted) return
       emit(threadId, {
         type: 'domain_knowledge_status',
         directory: scan.directory,
@@ -1019,19 +1031,33 @@ export function createProductionTurnRunner(
         } as unknown as TurnEvent)
         return
       }
-      domainKnowledgeAppendPrompt = buildDomainKnowledgeInstruction(scan.directory)
-      domainKnowledgeContextPrefix = scan.contextBlock
+      domainKnowledgeAppendPrompt = buildDomainKnowledgeSystemPrompt(
+        scan,
+        dpState.domainKnowledgeMode ?? 'hybrid',
+      )
     }
 
     // 每轮首次模型请求前重扫受控本地 skillsDirs（无全局缓存，fail-closed）
     let skillsAppendPrompt: string | undefined
     let explicitSkillContextPrefix: string | undefined
     if (dpState?.skillsDirs && dpState.skillsDirs.length > 0) {
-      const skillScan = scanSkillsDirectories({
-        directories: dpState.skillsDirs,
+      const directories = dpState.skillsDirs
+      const skillScan = await scanSdkResource('skills_catalog', {
+        directories,
         expectedRealRoots: dpState.realSkillsDirs,
-        isProtectedPath: (candidate) => isProtectedSdkPath(candidate, dpState),
-      })
+      }, scanOptions).catch((error): SkillCatalogScanResult => ({
+        status: {
+          directories,
+          status: 'error',
+          skills: [],
+          totalSkills: 0,
+          truncated: false,
+          warnings: [],
+          errorMessage: `skills_unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        },
+        entriesByName: new Map(),
+      }))
+      if (scanOptions.signal.aborted) return
       emit(threadId, {
         type: 'skills_status',
         directories: skillScan.status.directories,
@@ -1067,10 +1093,8 @@ export function createProductionTurnRunner(
           return
         }
         try {
-          const loaded = loadSkillBodySafe(entry, {
-            args: skillArgs,
-            isProtectedPath: (candidate) => isProtectedSdkPath(candidate, dpState),
-          })
+          const loaded = await scanSdkResource('skill_body', { entry, args: skillArgs }, scanOptions)
+          if (scanOptions.signal.aborted) return
           emit(threadId, {
             type: 'skill_invoked',
             name: entry.name,
@@ -1084,6 +1108,7 @@ export function createProductionTurnRunner(
             '</invoked_skill>',
           ].join('\n')
         } catch (err) {
+          if (scanOptions.signal.aborted) return
           emit(threadId, {
             type: 'error',
             code: 'skills_unavailable',
@@ -1103,7 +1128,7 @@ export function createProductionTurnRunner(
       return
     }
 
-    const effectiveText = [domainKnowledgeContextPrefix, explicitSkillContextPrefix, text]
+    const effectiveText = [explicitSkillContextPrefix, text]
       .filter((part): part is string => Boolean(part))
       .join('\n\n')
 
@@ -1155,9 +1180,14 @@ export function createProductionTurnRunner(
       includePartialMessages: true,
       userSpecifiedModel: typeof threadModel === 'string' ? threadModel : undefined,
       ...(() => {
-        const combinedAppendPrompt = [session.appendSystemPrompt, domainKnowledgeAppendPrompt, skillsAppendPrompt, session.forkResourcePrompt]
-          .filter(Boolean)
-          .join('\n\n')
+        // LOOM PATCH: Put host instructions after English SDK policies and append a static tail language policy in direct-provider mode.
+        const combinedAppendPrompt = combineAppServerAppendSystemPrompt({
+          sessionAppendSystemPrompt: session.appendSystemPrompt,
+          domainKnowledgeAppendPrompt,
+          skillsAppendPrompt,
+          forkResourcePrompt: session.forkResourcePrompt,
+          directProvider: isDirectProviderMode(),
+        })
         return combinedAppendPrompt ? { appendSystemPrompt: combinedAppendPrompt } : {}
       })(),
       ...(session.identitySystemPrompt !== undefined ? { identitySystemPrompt: session.identitySystemPrompt } : {}),
@@ -1750,7 +1780,7 @@ export function createProductionTurnRunner(
         try {
           usageModel = getMainLoopModel()
         } catch {
-          usageModel = process.env.LOOM_API_MODEL || 'claude-sonnet-4-6'
+          usageModel = process.env.LOOM_API_MODEL || 'unknown'
         }
       }
       return buildDaemonTokenUsageFrame(session.mutableMessages, usageModel, threadId)

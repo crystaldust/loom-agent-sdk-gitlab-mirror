@@ -32,7 +32,7 @@ export function getUserAgent(): string {
   // so the read picks up the same setWorkload() value as getAttributionHeader.
   const workload = getWorkload()
   const workloadSuffix = workload ? `, workload/${workload}` : ''
-  return `claude-cli/${MACRO.VERSION} (${process.env.USER_TYPE}, ${process.env.LOOM_ENTRYPOINT ?? 'cli'}${agentSdkVersion}${clientApp}${workloadSuffix})`
+  return `loom-runtime/${MACRO.VERSION} (${process.env.USER_TYPE}, ${process.env.LOOM_ENTRYPOINT ?? 'cli'}${agentSdkVersion}${clientApp}${workloadSuffix})`
 }
 
 export function getMCPUserAgent(): string {
@@ -47,7 +47,7 @@ export function getMCPUserAgent(): string {
     parts.push(`client-app/${process.env.LOOM_AGENT_SDK_CLIENT_APP}`)
   }
   const suffix = parts.length > 0 ? ` (${parts.join(', ')})` : ''
-  return `claude-code/${MACRO.VERSION}${suffix}`
+  return `loom-runtime/${MACRO.VERSION}${suffix}`
 }
 
 // LOOM PATCH: Use Loom product branding instead of upstream support URL for WebFetch UA.

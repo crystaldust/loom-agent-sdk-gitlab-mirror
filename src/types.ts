@@ -39,6 +39,15 @@ export interface SessionPersistenceState {
 
 export type SessionPermissionMode = 'default' | 'bypassPermissions'
 
+export type DomainKnowledgeMode = 'hybrid' | 'strict'
+
+export interface ModelTimeouts {
+  responseHeadersMs?: number
+  firstContentMs?: number
+  streamIdleMs?: number
+  retryBudgetMs?: number
+}
+
 export interface ModelConfig {
   protocol: 'anthropic-messages'
   baseUrl: string
@@ -47,6 +56,94 @@ export interface ModelConfig {
   maxContextTokens: number
   maxOutputTokens: number
   requestTimeoutMs?: number
+  timeouts?: ModelTimeouts
+}
+
+export interface SessionRuntimeTimeouts {
+  initializeMs?: number
+  threadStartMs?: number
+  resumeMs?: number
+}
+
+export interface SessionStartupProgress {
+  phase: 'spawn' | 'initialize' | 'thread_start' | 'restore' | 'ready'
+  status: 'started' | 'slow' | 'completed'
+  elapsedMs: number
+}
+
+export type RuntimeTimeoutPhase = Exclude<SessionStartupProgress['phase'], 'ready'>
+  | 'turn_admission' | 'turn_ack' | 'permission_respond' | 'artifact_verify' | 'session_delete'
+  | 'thread_stop' | 'turn_interrupt'
+
+export type ContainerNetworkMode = 'host-proxy' | 'direct'
+
+export interface ContainerDirectoryMount {
+  hostPath: string
+  containerPath: string
+  readOnly?: boolean
+}
+
+export interface HostExecutionTarget {
+  kind: 'host'
+}
+
+export interface DockerExecutionTarget {
+  kind: 'docker'
+  workspaceId?: string
+  allowWorkspaceRebind?: boolean
+  containerId: string
+  mounts: ContainerDirectoryMount[]
+  workingDirectory?: string
+  bundleMountPath?: string
+  hostStateDir?: string
+  stateHomeDir?: string
+  setupScript?: string
+  networkMode?: ContainerNetworkMode
+  assumeSandbox?: boolean
+  user?: string
+  env?: Record<string, string>
+  dockerBinary?: string
+}
+
+export type ExecutionTarget = HostExecutionTarget | DockerExecutionTarget
+
+export interface DockerWorkspaceCheckOptions {
+  executionTarget: DockerExecutionTarget
+  workspaceRoot?: string
+  outputDir?: string
+  signal?: AbortSignal
+}
+
+export interface DockerWorkspaceCheckResult {
+  containerId: string
+  sdkVersion: string
+}
+
+export interface ContainerMountSpec {
+  source: string
+  target: string
+  readOnly: boolean
+  purpose: 'sdk-bundle' | 'sdk-state'
+}
+
+export interface ContainerMountPlanOptions {
+  targetArch?: 'x64' | 'arm64'
+  bundleMountPath?: string
+  hostStateDir?: string
+  stateHomeDir?: string
+}
+
+export interface ToolExecutionOutcome {
+  exitCode?: number | null
+  signal?: string | null
+  timedOut?: boolean
+  cancelled?: boolean
+}
+
+export interface RuntimeTimeoutDetails {
+  phase: RuntimeTimeoutPhase
+  elapsedMs: number
+  budgetMs: number
 }
 
 export interface SessionOptions {
@@ -55,11 +152,16 @@ export interface SessionOptions {
   model: ModelConfig
   instructions?: string
   domainKnowledgeDir?: string
+  domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode
   permissionMode?: SessionPermissionMode
+  executionTarget?: ExecutionTarget
+  runtimeTimeouts?: SessionRuntimeTimeouts
+  signal?: AbortSignal
+  onStartupProgress?: (progress: SessionStartupProgress) => void
   onEvent: (event: AgentEvent) => void
 }
 
@@ -293,6 +395,7 @@ export interface ArtifactFileRef {
   path: string
   name: string
   mimeType?: string
+  containerPath?: string
 }
 
 export interface RunResult {
@@ -381,6 +484,7 @@ export type AgentEvent =
       toolName: string
       isError: boolean
       outputPreview: string
+      execution?: ToolExecutionOutcome
     })
   | (EventBase & {
       type: 'interaction.requested'

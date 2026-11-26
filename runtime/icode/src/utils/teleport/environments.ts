@@ -7,7 +7,7 @@ import { toError } from '../errors.js'
 import { logError } from '../log.js'
 import { getOAuthHeaders } from './api.js'
 
-export type EnvironmentKind = 'anthropic_cloud' | 'byoc' | 'bridge'
+export type EnvironmentKind = 'loom_cloud' | 'byoc' | 'bridge'
 export type EnvironmentState = 'active'
 
 export type EnvironmentResource = {
@@ -91,10 +91,10 @@ export async function createDefaultCloudEnvironment(
     url,
     {
       name,
-      kind: 'anthropic_cloud',
+      kind: 'loom_cloud',
       description: '',
       config: {
-        environment_type: 'anthropic',
+        environment_type: 'loom',
         cwd: '/home/user',
         init_script: null,
         environment: {},

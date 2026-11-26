@@ -2,6 +2,7 @@ import { writeSync } from 'node:fs'
 import { ensureBootstrapMacro } from './bootstrapMacro.js'
 import { isDirectProviderMode } from './cli/directProviderState.js'
 import { isAppServerDaemon } from './utils/envUtils.js'
+import { LINUX_SHELL_GUARD_ARG, runLinuxShellProcessGuard } from './utils/shell/linuxProcessGuard.js'
 
 process.env.COREPACK_ENABLE_AUTO_PIN = '0'
 // Prevent Windows from resolving executables out of the current working directory.
@@ -24,6 +25,11 @@ function rejectDirectStart(): never {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
+
+  if (process.platform === 'linux' && args.length === 4 && args[0] === LINUX_SHELL_GUARD_ARG) {
+    await runLinuxShellProcessGuard(args[1]!, args[2]!, args[3]!)
+    return
+  }
 
   if (args.length !== 0 || !isAppServerDaemon() || !isDirectProviderMode()) {
     rejectDirectStart()

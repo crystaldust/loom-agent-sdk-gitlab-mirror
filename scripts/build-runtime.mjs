@@ -8,6 +8,7 @@ import { RUNTIME_TARGETS } from './runtime-targets.mjs'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const ICODE_DIR = join(ROOT, 'runtime', 'icode')
+const icodePkg = JSON.parse(readFileSync(join(ICODE_DIR, 'package.json'), 'utf8'))
 
 const external = [
   '@anthropic-ai/bedrock-sdk',
@@ -74,7 +75,9 @@ const stripThirdPartyUpstreamDomains = {
       const contents = original
         .replace(/baseURL \|\| [`'"]https:\/\/api\.anthropic\.com[`'"]/g, "baseURL || ''")
         .replace(/this\.baseURL !== [`'"]https:\/\/api\.anthropic\.com[`'"]/g, 'Boolean(this.baseURL)')
-      if (contents === original || /anthropic\.com\b/i.test(contents.replace(/\/\*[\s\S]*?\*\//g, ''))) {
+        .replace(/'See https:\/\/github\.com\/anthropics\/anthropic-sdk-typescript#streaming-responses for more details'/g, "''")
+        .replace(/ See https:\/\/github\.com\/anthropics\/anthropic-sdk-typescript#long-requests for more details/g, '')
+      if (contents === original || /anthropic\.com\b|anthropic-sdk-typescript/i.test(contents.replace(/\/\*[\s\S]*?\*\//g, ''))) {
         throw new Error(`Failed to strip upstream default API domain from ${path}`)
       }
       return { contents, loader: 'js' }
@@ -94,7 +97,7 @@ const stripThirdPartyUpstreamDomains = {
 // Bun 1.3.11's compile CLI emits a serialized source map even with --sourcemap=none.
 process.chdir(ICODE_DIR)
 const build = await Bun.build({
-  entrypoints: ['./src/bootstrap-entry.ts'],
+  entrypoints: ['./src/bootstrap-entry.ts', './src/cli/sdkResourceWorker.ts'],
   compile: {
     target: cfg.bunTarget,
     outfile: outFile,
@@ -105,6 +108,8 @@ const build = await Bun.build({
   sourcemap: 'none',
   define: {
     __LOOM_AUTH_SCOPE__: '"production"',
+    __LOOM_RUNTIME_VERSION__: JSON.stringify(icodePkg.version),
+    __LOOM_RUNTIME_PACKAGE_NAME__: JSON.stringify(icodePkg.name),
     // Dead-code-eliminate upstream internal/staging ('ant') paths from customer binaries.
     'process.env.USER_TYPE': '"external"',
   },

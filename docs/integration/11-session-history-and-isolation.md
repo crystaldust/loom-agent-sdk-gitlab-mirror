@@ -2,6 +2,8 @@
 
 本章是接入会话持久化、侧边栏历史列表、聊天记录分页预览、跨进程续聊以及可选 `userId` 多账户隔离的完整指南。
 
+本章的接口示例使用宿主模式。Docker 模式沿用分页与账户语义，并按工作区绑定过滤历史。容器状态目录、`executionTarget`、`workspaceRoot` 和锁内删除见 [12 历史、续聊与删除](12-docker-workspaces.md#4-历史续聊与删除)。
+
 包根共导出 4 个免模型会话管理接口及对应历史类型（其中 3 个只读查询接口**无需启动 `loom-runtime`**，也无需填写模型配置或 `apiKey`）：
 
 ```ts
@@ -224,17 +226,18 @@ export async function removeConversationSafely(
 | 主存档日志 | ~/.loom/projects/agent-sdk/{projectKey}/{sessionId}.jsonl | ~/.loom/projects/agent-sdk/users/{accountKey}/{projectKey}/{sessionId}.jsonl |
 | 会话排他锁 | ~/.loom/agent-sdk/locks/{sessionId}.lock | ~/.loom/agent-sdk/users/{accountKey}/locks/{sessionId}.lock |
 | 外置大产物 | ~/.loom/agent-sdk/artifacts/{sessionId}/ | ~/.loom/agent-sdk/users/{accountKey}/artifacts/{sessionId}/ |
-| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-{sessionId}.artifacts/（同进程并发同 sessionId 时后续实例为 tmp/thread-{sessionId}-{instanceId}.artifacts/） | ~/.loom/agent-sdk/users/{accountKey}/tmp/thread-{sessionId}.artifacts/（并发规则同左） |
+| 临时产物（disabled 模式） | ~/.loom/agent-sdk/tmp/thread-{sessionId}-{instanceId}.artifacts/ | ~/.loom/agent-sdk/users/{accountKey}/tmp/thread-{sessionId}-{instanceId}.artifacts/ |
 | Runtime 通用配置 | ~/.loom/agent-sdk/runtime/（全账户共享） | ~/.loom/agent-sdk/runtime/（全账户共享） |
 
 ### 4.2 跨进程一致性与安全防线
 
-- **工作区绑定与跨工作区续跑**：`<projectKey>` 由首次创建该会话时的 `workspaceRoot` 规范绝对路径哈希生成。后续切换工作区目录再用同一 `(sessionId, userId)` 续跑时，日志仍保存在首次建档的 `<projectKey>` 下，`listSessions()` 展示首次建档时的 `workspaceRoot`。
+- **宿主模式的工作区记录**：`<projectKey>` 由首次创建会话时的 `workspaceRoot` 规范绝对路径哈希生成。宿主模式切换工作区再用同一 `(sessionId, userId)` 续跑时，日志和列表中的工作区仍对应首次建档目录。Docker 模式另有工程身份绑定。
 - **运行时配置不落盘与正文纯净**：会话日志仅持久化对话与模型检查点，**不会**保存 `domainKnowledgeDir`、`skillsDirs`、`instructions` 或 `permissionMode`；续聊（`resumeAgentSession` / `resume_only`）时须由宿主按需重新传入。同时，行业资料预载块与显式 `skill` 注入的正文不会写入 `PersistedMessage.text`（历史查询始终返回干净用户原文），`PersistedTurn` 也不存储单轮的 `referenceFiles` 与 `invokedSkills`（仅在当轮 `RunResult` 与活跃快照提供）。
 - **Turn 级事务与原生上下文对齐**：单轮进入前克隆上下文与文件读取缓存副本；取消、模型报错或未修正的 `submit_result` 校验失败时仅记录对应终态而不推进模型检查点，防止半成品污染下一轮推理；上下文压缩仅推进检查点，**压缩前的历史对话原文永远留在 JSONL 中供 `getSessionMessages()` 完整查阅**。
 - **跨进程 OS 排他锁与崩溃清理**：持有持久化会话期间，Runtime 对 `.lock` 文件持有非阻塞排他锁（Linux/macOS 使用 `flock` 且设置 `FD_CLOEXEC` 防止工具子进程继承；Windows 使用 `LockFileEx`）。宿主崩溃后操作系统自动释放锁；只读查询会安全忽略末尾未完整换行的残片，由下次恢复打开时的 Runtime 负责截断尾部半行并补齐未封口 Turn 的 `interrupted` 终态。
+- **临时产物按实例隔离**：每次打开非持久化会话都会创建独占临时目录，关闭时只清理该实例自己的目录。宿主强制退出可能留下该实例的目录，后续实例会使用新目录。
 - **`workspaceRoot` 设为系统主目录时的保护**：全套工具严格阻断访问 `~/.loom/projects/agent-sdk/` 与 `~/.loom/agent-sdk/` 下任何账户日志与状态目录；仅放行当前会话自己的 `tool-results/` 与 `user-inputs/` 只读 `Read`。
 
 ---
 
-上一章：[10. Electron IPC 接线与目标环境验收](10-electron-ipc-and-deployment.md)
+上一章：[10. Electron IPC 接线与目标环境验收](10-electron-ipc-and-deployment.md) | 下一章：[12. Docker 工作区接入](12-docker-workspaces.md)

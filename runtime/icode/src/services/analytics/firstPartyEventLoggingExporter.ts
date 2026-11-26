@@ -46,7 +46,7 @@ function getStorageDir(): string {
 
 // API envelope - event_data is the JSON output from proto toJSON()
 type FirstPartyEventLoggingEvent = {
-  event_type: 'ClaudeCodeInternalEvent' | 'GrowthbookExperimentEvent'
+  event_type: 'LoomInternalEvent' | 'GrowthbookExperimentEvent'
   event_data: unknown
 }
 
@@ -289,7 +289,7 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       // Filter for event logs only (by scope name)
       const eventLogs = logs.filter(
         log =>
-          log.instrumentationScope?.name === 'com.anthropic.claude_code.events',
+          log.instrumentationScope?.name === 'tech.aicoda.loom.events',
       )
 
       if (eventLogs.length === 0) {
@@ -603,7 +603,7 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       if (!coreMetadata) {
         // Emit partial event if core metadata is missing
         events.push({
-          event_type: 'ClaudeCodeInternalEvent',
+          event_type: 'LoomInternalEvent',
           event_data: ClaudeCodeInternalEvent.toJSON({
             event_id: attributes.event_id as string | undefined,
             event_name: eventName,
@@ -640,7 +640,7 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       const additionalMetadata = stripProtoFields(rest)
 
       events.push({
-        event_type: 'ClaudeCodeInternalEvent',
+        event_type: 'LoomInternalEvent',
         event_data: ClaudeCodeInternalEvent.toJSON({
           event_id: attributes.event_id as string | undefined,
           event_name: eventName,

@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { AppServerClient } from './appServerClient.js'
+import { basename, dirname, join, resolve } from 'node:path'
+import { AppServerClient, emitStartupProgress, throwIfStartupAborted } from './appServerClient.js'
 import { buildIsolatedRuntimeEnv, buildMaintenanceRuntimeEnv, normalizeBaseUrl } from './env.js'
 import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubDetailsRecord } from './errors.js'
 import {
   deriveSdkStoragePathsFromAccountKey,
   ensureSdkDirectoryChain,
-  formatEphemeralArtifactsLeaf,
   getSessionEphemeralArtifactsPath,
   inspectHomeDirReadOnly,
   inspectRelativeChainReadOnly,
@@ -21,10 +20,16 @@ import {
 import { enumerateSdkProjectDirs } from './journalFiles.js'
 import {
   DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
+  DEFAULT_SESSION_RESUME_TIMEOUT_MS,
+  DEFAULT_TERMINAL_ACK_TIMEOUT_MS,
+  DEFAULT_THREAD_START_TIMEOUT_MS,
+  DEFAULT_TURN_ADMISSION_TIMEOUT_MS,
+  DEFAULT_TURN_INTERRUPT_TIMEOUT_MS,
   ModelConfigSchema,
   SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
+  SessionRuntimeTimeoutsSchema,
   type ServerEvent,
 } from './protocol/v1.js'
 import { resolveRuntimePath, validateExecutableFile } from './runtimeResolver.js'
@@ -46,6 +51,7 @@ import type {
   ArtifactFileRef,
   CompactionSummary,
   ContextWarningLevel,
+  DomainKnowledgeMode,
   DomainKnowledgeStatus,
   InteractionResponse,
   InvokedSkillRef,
@@ -126,14 +132,41 @@ interface ActiveRunState {
   resolveResult?: (result: RunResult) => void
   outcome?: { status: RunResult['status']; error?: { code: AgentErrorCode; message: string } }
   turnFinished?: TurnFinishedSnapshot
+  deadline?: ReturnType<typeof setTimeout>
   cancelPromise?: Promise<{ confirmed: boolean }>
 }
 
 const TOOL_PREVIEW_LENGTH = 1000
 const activePersistedSessions = new Set<string>()
 const activeDeleteSessions = new Set<string>()
-const activeEphemeralDirs = new Map<string, number>()
 const pendingPersistedCleanups = new Map<string, SessionOwner>()
+const pendingDeleteCleanups = new Map<string, AppServerClient>()
+
+function allocateEphemeralArtifactsDir(paths: SdkStoragePaths, sessionId: string): string {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const instanceId = randomUUID().replace(/-/g, '').slice(0, 12)
+    const dir = getSessionEphemeralArtifactsPath(paths, sessionId, instanceId)
+    try {
+      // A fresh, non-recursive mkdir claims the leaf across processes.
+      mkdirSync(dir, { mode: 0o700 })
+      return dir
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+  throw new Error('Could not allocate a unique temporary artifacts directory')
+}
+
+function removeEphemeralArtifactsDir(paths: SdkStoragePaths, dir: string): void {
+  try {
+    const inspected = inspectRelativeChainReadOnly(
+      paths.realHomeDir, [...paths.tmpDirSegments, basename(dir)], 'dir', 'invalid_config',
+    )
+    if (inspected.exists) rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  } catch {
+    // Temporary cleanup must leave a missing or changed directory chain alone.
+  }
+}
 
 function validateSessionPersistenceMode(raw: unknown): SessionPersistenceMode {
   if (raw === undefined) return 'create_or_resume'
@@ -147,8 +180,32 @@ function validateSessionPermissionMode(raw: unknown): SessionPermissionMode {
   throw new AgentSdkError('invalid_config', 'permissionMode must be "default" or "bypassPermissions"')
 }
 
+function validateDomainKnowledgeMode(raw: unknown, hasDomainKnowledgeDir: boolean): DomainKnowledgeMode | undefined {
+  if (raw === undefined) return undefined
+  if (raw !== 'hybrid' && raw !== 'strict') {
+    throw new AgentSdkError('invalid_config', 'domainKnowledgeMode must be "hybrid" or "strict"')
+  }
+  if (!hasDomainKnowledgeDir) {
+    throw new AgentSdkError('invalid_config', 'domainKnowledgeMode requires domainKnowledgeDir')
+  }
+  return raw
+}
+
 function makeLeaseKey(realHomeDir: string, accountKey: string | undefined, sessionId: string): string {
   return `${normalizePathKey(realHomeDir)}\0${accountKey ?? ''}\0${sessionId}`
+}
+
+function deleteCleanupError(err: unknown): AgentSdkError {
+  return new AgentSdkError('runtime_unavailable', `Runtime cleanup after session/delete failed: ${scrubApiKey(errorMessage(err))}`)
+}
+
+async function finishPendingDeleteCleanup(leaseKey: string, client: AppServerClient): Promise<void> {
+  try {
+    await client.dispose()
+  } catch (err) {
+    throw deleteCleanupError(err)
+  }
+  if (pendingDeleteCleanups.get(leaseKey) === client) pendingDeleteCleanups.delete(leaseKey)
 }
 
 async function finishPendingCleanup(owner: SessionOwner): Promise<void> {
@@ -175,6 +232,8 @@ export async function deletePersistedSessionState(
   const leaseKey = makeLeaseKey(sdkPaths.realHomeDir, sdkPaths.accountKey, sessionId)
   const pendingCleanup = pendingPersistedCleanups.get(leaseKey)
   if (pendingCleanup) await finishPendingCleanup(pendingCleanup)
+  const pendingDelete = pendingDeleteCleanups.get(leaseKey)
+  if (pendingDelete) await finishPendingDeleteCleanup(leaseKey, pendingDelete)
   if (activePersistedSessions.has(leaseKey) || activeDeleteSessions.has(leaseKey)) {
     throw new AgentSdkError('session_busy', `Persisted session "${sessionId}" is currently active and cannot be deleted`)
   }
@@ -241,12 +300,24 @@ export async function deletePersistedSessionState(
       onEvent: () => {},
       onExit: () => {},
     })
+    let deleted: boolean | undefined
     try {
       await client.start()
-      return await client.deletePersistedSession(sessionId, sdkPaths.accountKey)
+      deleted = await client.deletePersistedSession(
+        sessionId,
+        sdkPaths.accountKey,
+        internalDeps?.sessionDeleteTimeoutMs,
+        internalDeps?.historyWorkspaceBinding,
+      )
     } finally {
-      await client.dispose().catch(() => {})
+      try {
+        await client.dispose()
+      } catch (err) {
+        pendingDeleteCleanups.set(leaseKey, client)
+        if (deleted !== undefined) throw deleteCleanupError(err)
+      }
     }
+    return deleted
   } finally {
     activeDeleteSessions.delete(leaseKey)
   }
@@ -261,7 +332,7 @@ function validateDirectoryReadable(dirPath: string, errorCode: AgentErrorCode, l
     if (!st.isDirectory()) {
       throw new AgentSdkError(errorCode, `${label} is not a directory: ${abs}`)
     }
-    accessSync(abs, constants.R_OK)
+    accessSync(abs, process.platform === 'win32' ? constants.R_OK : constants.R_OK | constants.X_OK)
     return realpathCanonical(abs)
   } catch (err) {
     if (err instanceof AgentSdkError) throw err
@@ -313,6 +384,15 @@ export function validateSessionOptions(options: SessionOptions, homeDir?: string
   if (!options || typeof options.onEvent !== 'function') {
     throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
   }
+  if (options.onStartupProgress !== undefined && typeof options.onStartupProgress !== 'function') {
+    throw new AgentSdkError('invalid_config', 'SessionOptions.onStartupProgress must be a function')
+  }
+  validateSignal(options.signal, 'SessionOptions.signal')
+  throwIfStartupAborted(options.signal)
+  const parsedRuntimeTimeouts = SessionRuntimeTimeoutsSchema.optional().safeParse(options.runtimeTimeouts)
+  if (!parsedRuntimeTimeouts.success) {
+    throw new AgentSdkError('invalid_config', `Invalid SessionOptions.runtimeTimeouts: ${parsedRuntimeTimeouts.error.message}`)
+  }
   const persistenceMode = validateSessionPersistenceMode(options.persistence)
   const permissionMode = validateSessionPermissionMode(options.permissionMode)
   if (options.sessionId === undefined && persistenceMode === 'resume_only') {
@@ -347,10 +427,24 @@ export function validateSessionOptions(options: SessionOptions, homeDir?: string
   const domainKnowledgeDir = options.domainKnowledgeDir
     ? validateDirectoryReadable(options.domainKnowledgeDir, 'domain_knowledge_unavailable', 'domainKnowledgeDir')
     : undefined
+  const domainKnowledgeMode = validateDomainKnowledgeMode(options.domainKnowledgeMode, Boolean(domainKnowledgeDir))
   const skillsDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   return {
-    persistenceMode, permissionMode, sessionId, accountKey,
-    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir, skillsDirs,
+    persistenceMode, permissionMode, sessionId, accountKey, runtimeTimeouts: parsedRuntimeTimeouts.data,
+    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir, domainKnowledgeMode, skillsDirs,
+  }
+}
+
+function validateSignal(signal: AbortSignal | undefined, label: string): void {
+  if (
+    signal !== undefined &&
+    (typeof signal !== 'object' ||
+      signal === null ||
+      typeof signal.aborted !== 'boolean' ||
+      typeof signal.addEventListener !== 'function' ||
+      typeof signal.removeEventListener !== 'function')
+  ) {
+    throw new AgentSdkError('invalid_config', `${label} must be an AbortSignal`)
   }
 }
 
@@ -365,16 +459,16 @@ export function normalizeResumeOptions(options: ResumeAgentSessionOptions) {
 }
 
 export class SessionStartupCleanupError extends AgentSdkError {
-  readonly #session: SessionOwner
+  readonly #session: AgentSession
 
-  constructor(session: SessionOwner, startupError: unknown, cleanupError: unknown, apiKey: string) {
+  constructor(session: AgentSession, startupError: unknown, cleanupError: unknown, apiKey: string) {
     super('runtime_unavailable', scrubApiKey(
       `Session startup failed: ${errorMessage(startupError)}; Runtime cleanup failed: ${errorMessage(cleanupError)}`, apiKey,
-    ))
+    ), undefined, startupError instanceof AgentSdkError ? startupError.timeout : undefined)
     this.#session = session
   }
 
-  get session(): SessionOwner {
+  get session(): AgentSession {
     return this.#session
   }
 }
@@ -436,6 +530,7 @@ export class SessionOwner implements AgentSession {
   private respondingInteractions = new Map<string, Promise<ResponseReceipt>>()
   private listeners = new Map<symbol, (event: AgentEvent) => void>()
   private pendingEmitQueue: EventPayload[] = []
+  private eventsStaged = false
   private isDrainingEmitQueue = false
   private readyEmitted = false
   private readyTimer?: ReturnType<typeof setTimeout>
@@ -458,8 +553,6 @@ export class SessionOwner implements AgentSession {
   private persistenceFailureMessage?: string
   private leaseKey?: string
   private leaseReleased = false
-  private ephemeralArtifactsDir?: string
-  private ephemeralDirKey?: string
   private ephemeralDirReleased = false
   private disposePromise: Promise<void> | null = null
   private client!: AppServerClient
@@ -474,8 +567,8 @@ export class SessionOwner implements AgentSession {
     permissionMode: SessionPermissionMode,
     sdkPaths: SdkStoragePaths,
     leaseKey?: string,
-    ephemeralArtifactsDir?: string,
-    private readonly cancelSettleTimeoutMs = DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
+    private readonly ephemeralArtifactsDir?: string,
+    private readonly internalDeps?: InternalSdkDeps,
   ) {
     this.sessionId = sessionId
     this.threadId = this.sessionId
@@ -488,11 +581,6 @@ export class SessionOwner implements AgentSession {
       locked: false,
     }
     this.leaseKey = leaseKey
-    this.ephemeralArtifactsDir = ephemeralArtifactsDir
-    if (ephemeralArtifactsDir) {
-      this.ephemeralDirKey = normalizePathKey(ephemeralArtifactsDir)
-      activeEphemeralDirs.set(this.ephemeralDirKey, (activeEphemeralDirs.get(this.ephemeralDirKey) ?? 0) + 1)
-    }
   }
 
   static async create(
@@ -504,30 +592,53 @@ export class SessionOwner implements AgentSession {
 
   static async resume(
     options: ResumeAgentSessionOptions,
-    internalDeps?: InternalSdkDeps,
-  ): Promise<ResumedAgentSession> {
+    internalDeps?: InternalSdkDeps & { stageEvents?: boolean },
+  ): Promise<ResumedAgentSession & { session: SessionOwner }> {
     const { sessionOptions, limitTurns } = normalizeResumeOptions(options)
-    return this.start(sessionOptions, internalDeps, (owner) => {
-      if (!owner.logId) {
-        throw new AgentSdkError('protocol_mismatch', 'Runtime did not identify the restored journal')
-      }
-      const page = readAccountSessionMessages(owner.sdkPaths, owner.sessionId, limitTurns, {
-        expectedLogId: owner.logId,
-        apiKeyForRedaction: owner.options.model.apiKey,
+    return this.start(sessionOptions, internalDeps, (owner) => ({
+      session: owner,
+      ...owner.readResumeHistoryPage(limitTurns),
+    }), internalDeps?.stageEvents)
+  }
+
+  ownsPersistedSession(sessionId: string, accountKey: string | undefined): boolean {
+    if (!this.leaseKey || this.leaseReleased || this.sessionId !== sessionId || this.sdkPaths.accountKey !== accountKey) return false
+    const realHomeDir = inspectHomeDirReadOnly(undefined, true, 'session_recovery_failed')
+    return realHomeDir !== null && this.leaseKey === makeLeaseKey(realHomeDir, accountKey, sessionId)
+  }
+
+  readResumeHistoryPage(limitTurns: number) {
+    if (!this.logId) {
+      throw new AgentSdkError('protocol_mismatch', 'Runtime did not identify the restored journal')
+    }
+    const apiKey = this.options.model.apiKey
+    try {
+      return readAccountSessionMessages(this.sdkPaths, this.sessionId, limitTurns, {
+        expectedLogId: this.logId,
+        apiKeyForRedaction: apiKey,
       })
-      return { session: owner, ...page }
-    })
+    } catch (err) {
+      const code = err instanceof AgentSdkError ? err.code : 'session_recovery_failed'
+      throw new AgentSdkError(code, scrubApiKey(errorMessage(err), apiKey))
+    }
+  }
+
+  publishStagedEvents(): void {
+    this.eventsStaged = false
+    this.scheduleReadyEvent()
   }
 
   private static async start<Result>(
     options: SessionOptions,
     internalDeps: InternalSdkDeps | undefined,
     finishStartup: (owner: SessionOwner) => Result,
+    stageEvents = false,
   ): Promise<Result> {
     const {
-      persistenceMode, permissionMode, sessionId: requestedId, accountKey,
-      model: normalizedModel, workspaceRoot, domainKnowledgeDir, skillsDirs,
+      persistenceMode, permissionMode, sessionId: requestedId, accountKey, runtimeTimeouts,
+      model: normalizedModel, workspaceRoot, domainKnowledgeDir, domainKnowledgeMode, skillsDirs,
     } = validateSessionOptions(options, internalDeps?.homeDir)
+    const { signal, onStartupProgress } = options
     const sessionId = requestedId ?? randomUUID()
     const runtimePath = resolveRuntimePath(internalDeps?.runtimePath)
     const ripgrepPath = internalDeps?.ripgrepPath
@@ -546,6 +657,9 @@ export class SessionOwner implements AgentSession {
       : undefined
     const pendingCleanup = leaseKey ? pendingPersistedCleanups.get(leaseKey) : undefined
     if (pendingCleanup) await finishPendingCleanup(pendingCleanup)
+    const pendingDelete = leaseKey ? pendingDeleteCleanups.get(leaseKey) : undefined
+    if (leaseKey && pendingDelete) await finishPendingDeleteCleanup(leaseKey, pendingDelete)
+    throwIfStartupAborted(signal)
     if (leaseKey && (activePersistedSessions.has(leaseKey) || activeDeleteSessions.has(leaseKey))) {
       throw new AgentSdkError('session_busy', `Another active session or delete already holds persisted session "${sessionId}"`)
     }
@@ -556,6 +670,7 @@ export class SessionOwner implements AgentSession {
           journalFile: string
           lockFile: string
           artifactsDir: string
+          existing: boolean
         }
       | undefined
 
@@ -566,6 +681,7 @@ export class SessionOwner implements AgentSession {
         journalFile: plan.journalFile,
         lockFile: plan.lockFile,
         artifactsDir: plan.artifactsDir,
+        existing: plan.existing,
       }
     }
 
@@ -589,18 +705,7 @@ export class SessionOwner implements AgentSession {
     let ephemeralArtifactsDir: string | undefined
     if (persistenceMode === 'disabled') {
       try {
-        const defaultLeaf = formatEphemeralArtifactsLeaf(sessionId)
-        const defaultEphemeralPath = getSessionEphemeralArtifactsPath(sdkPaths, sessionId)
-        const needsInstanceSuffix = activeEphemeralDirs.has(normalizePathKey(defaultEphemeralPath))
-        const ephemeralInstanceId = needsInstanceSuffix ? randomUUID().replace(/-/g, '').slice(0, 12) : undefined
-        const ephemeralLeaf = ephemeralInstanceId ? formatEphemeralArtifactsLeaf(sessionId, ephemeralInstanceId) : defaultLeaf
-        inspectRelativeChainReadOnly(
-          sdkPaths.realHomeDir,
-          [...sdkPaths.tmpDirSegments, ephemeralLeaf],
-          'dir',
-          'invalid_config',
-        )
-        ephemeralArtifactsDir = getSessionEphemeralArtifactsPath(sdkPaths, sessionId, ephemeralInstanceId)
+        ephemeralArtifactsDir = allocateEphemeralArtifactsDir(sdkPaths, sessionId)
       } catch (err) {
         if (leaseKey) activePersistedSessions.delete(leaseKey)
         if (err instanceof AgentSdkError) throw err
@@ -616,6 +721,7 @@ export class SessionOwner implements AgentSession {
           workspaceRoot,
           outputDir,
           domainKnowledgeDir,
+          ...(domainKnowledgeMode ? { domainKnowledgeMode } : {}),
           ...(skillsDirs ? { skillsDirs } : {}),
           sessionId,
           persistence: persistenceMode,
@@ -628,10 +734,12 @@ export class SessionOwner implements AgentSession {
         sdkPaths,
         leaseKey,
         ephemeralArtifactsDir,
-        internalDeps?.cancelSettleTimeoutMs,
+        internalDeps,
       )
+      owner.eventsStaged = stageEvents
     } catch (err) {
       if (leaseKey) activePersistedSessions.delete(leaseKey)
+      if (ephemeralArtifactsDir) removeEphemeralArtifactsDir(sdkPaths, ephemeralArtifactsDir)
       if (err instanceof AgentSdkError) throw err
       throw new AgentSdkError('invalid_config', `Failed to initialize session state: ${errorMessage(err)}`, err)
     }
@@ -639,19 +747,27 @@ export class SessionOwner implements AgentSession {
     let client: AppServerClient | undefined
     let result: Result
     try {
+      const effectiveWorkingDirectory = internalDeps?.workingDirectory
+        ? validateDirectoryReadable(internalDeps.workingDirectory, 'invalid_config', 'workingDirectory')
+        : workspaceRoot
       const env = buildIsolatedRuntimeEnv({
         runtimeConfigDir: sdkPaths.runtimeConfigDir,
         sdkHomeDir: sdkPaths.realHomeDir,
         accountKey: sdkPaths.accountKey,
         ripgrepPath,
         model: normalizedModel,
+        baseEnv: internalDeps?.baseEnv,
       })
 
       client = new AppServerClient({
         runtimePath,
-        cwd: workspaceRoot,
+        cwd: effectiveWorkingDirectory,
         env,
         apiKeyForRedaction: normalizedModel.apiKey,
+        initializeTimeoutMs: runtimeTimeouts?.initializeMs,
+        permissionRespondTimeoutMs: internalDeps?.permissionRespondTimeoutMs,
+        startupSlowThresholdMs: internalDeps?.startupSlowThresholdMs,
+        onStartupProgress,
         requireSkillsCapability: Boolean(skillsDirs && skillsDirs.length > 0),
         onEvent: (threadId, event) => owner.handleServerEvent(threadId, event),
         onExit: (info) => owner.handleRuntimeExit(info),
@@ -660,9 +776,13 @@ export class SessionOwner implements AgentSession {
       })
       owner.client = client
 
-      await client.start()
+      await client.start(signal)
+      const threadDeadline = persistedPlan?.existing
+        ? { phase: 'restore' as const, budgetMs: runtimeTimeouts?.resumeMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS }
+        : { phase: 'thread_start' as const, budgetMs: runtimeTimeouts?.threadStartMs ?? DEFAULT_THREAD_START_TIMEOUT_MS }
       const started = await client.startThread({
-        cwd: workspaceRoot,
+        cwd: effectiveWorkingDirectory,
+        ...(effectiveWorkingDirectory !== workspaceRoot ? { workspaceRoot } : {}),
         threadId: owner.threadId,
         sessionId: owner.sessionId,
         model: normalizedModel.model,
@@ -670,8 +790,10 @@ export class SessionOwner implements AgentSession {
         permissionMode,
         instructions: owner.options.instructions,
         domainKnowledgeDir,
+        ...(domainKnowledgeMode ? { domainKnowledgeMode } : {}),
         ...(skillsDirs ? { skillsDirs } : {}),
         outputDir,
+        ...(internalDeps?.verifySubmittedFiles ? { verifySubmittedFiles: true } : {}),
         persistenceMode,
         ...(sdkPaths.accountKey ? { accountKey: sdkPaths.accountKey } : {}),
         ...(persistedPlan
@@ -680,13 +802,14 @@ export class SessionOwner implements AgentSession {
               journalFile: persistedPlan.journalFile,
               lockFile: persistedPlan.lockFile,
               artifactsDir: persistedPlan.artifactsDir,
+              ...(internalDeps?.workspaceBinding ? { workspaceBinding: internalDeps.workspaceBinding } : {}),
             }
           : {
               artifactsDir: ephemeralArtifactsDir,
             }),
         disablePersistence: persistenceMode === 'disabled',
         allowedTools: skillsDirs ? [...SDK_ALL_ALLOWED_TOOLS] : [...SDK_ALLOWED_TOOLS],
-      })
+      }, threadDeadline, signal)
       if (started.threadId !== owner.threadId || owner.lifecycle !== 'ready') {
         throw new AgentSdkError('protocol_mismatch', 'Runtime returned an unexpected thread identity or exited during startup')
       }
@@ -706,6 +829,9 @@ export class SessionOwner implements AgentSession {
       const effectivePermissionMode = started.permissionMode ?? permissionMode
       owner.permissionMode = effectivePermissionMode
       result = finishStartup(owner)
+      throwIfStartupAborted(signal)
+      emitStartupProgress(onStartupProgress, { phase: 'ready', status: 'completed', elapsedMs: 0 })
+      throwIfStartupAborted(signal)
       owner.startupSettled = true
     } catch (err) {
       owner.clearReadyTimer()
@@ -730,11 +856,7 @@ export class SessionOwner implements AgentSession {
     owner.downgradeWarning = owner.permissionMode !== permissionMode
       ? `Runtime downgraded permissionMode from "${permissionMode}" to "${owner.permissionMode}"`
       : undefined
-    owner.readyTimer = setTimeout(() => {
-      owner.readyTimer = undefined
-      owner.flushPendingReadyEvent()
-    }, 0)
-    owner.readyTimer.unref?.()
+    if (!owner.eventsStaged) owner.scheduleReadyEvent()
 
     return result
   }
@@ -762,16 +884,7 @@ export class SessionOwner implements AgentSession {
       throw new AgentSdkError('invalid_config', 'run options must be an object')
     }
     const signal = options?.signal
-    if (
-      signal !== undefined &&
-      (typeof signal !== 'object' ||
-        signal === null ||
-        typeof signal.aborted !== 'boolean' ||
-        typeof signal.addEventListener !== 'function' ||
-        typeof signal.removeEventListener !== 'function')
-    ) {
-      throw new AgentSdkError('invalid_config', 'run options.signal must be an AbortSignal')
-    }
+    validateSignal(signal, 'run options.signal')
 
     this.validateRunPreconditions(input)
     this.flushPendingReadyEvent()
@@ -910,6 +1023,10 @@ export class SessionOwner implements AgentSession {
       resolveResult,
     }
     this.activeRun = run
+    if (requiresAdmission) {
+      this.armRunDeadline(run, 'turn_admission', this.internalDeps?.turnAdmissionTimeoutMs ?? DEFAULT_TURN_ADMISSION_TIMEOUT_MS)
+    }
+    void run.settledPromise.then(() => clearTimeout(run.deadline))
 
     if (!requiresAdmission) {
       this.markRunAdmitted(run)
@@ -931,7 +1048,8 @@ export class SessionOwner implements AgentSession {
           : {}),
       })
       .then(() => {
-        if (this.activeRun !== run) return
+        // Runtime teardown owns the result once it starts reconciling this turn.
+        if (this.activeRun !== run || this.runtimeExitSettlingPromise) return
         if (!run.admitted) {
           this.activeRun = null
           run.settleResolve()
@@ -954,7 +1072,7 @@ export class SessionOwner implements AgentSession {
           ? { status: 'cancelled' } : outcome)
       })
       .catch(async (err) => {
-        if (this.activeRun !== run) return
+        if (this.activeRun !== run || this.runtimeExitSettlingPromise) return
         const rawCode = err instanceof AgentSdkError ? err.code : mapRuntimeErrorCode(undefined, errorMessage(err))
         if (rawCode === 'protocol_mismatch') {
           if (!run.admitted) {
@@ -967,15 +1085,13 @@ export class SessionOwner implements AgentSession {
         }
         if (
           (rawCode === 'runtime_crashed' || rawCode === 'session_closed') &&
-          (this.runtimeExitSettlingPromise !== null || this.client.hasTransportTerminated)
+          this.client.hasTransportTerminated
         ) {
           await this.client.waitForSettledExit()
-          if (this.runtimeExitSettlingPromise) {
-            await this.runtimeExitSettlingPromise
-          }
-          if (this.activeRun !== run) return
+          if (this.activeRun !== run || this.runtimeExitSettlingPromise) return
           if (requiresAdmission) {
-            await this.reconcilePersistedRunAfterTransportLoss(run, scrubApiKey(errorMessage(err), this.options.model.apiKey))
+            await this.reconcilePersistedRunAfterTransportLoss(run,
+              new AgentSdkError('runtime_crashed', scrubApiKey(errorMessage(err), this.options.model.apiKey)))
             return
           }
         }
@@ -1010,6 +1126,20 @@ export class SessionOwner implements AgentSession {
       })
 
     return { runId, admission: admissionPromise }
+  }
+
+  private armRunDeadline(run: ActiveRunState, phase: 'turn_admission' | 'turn_ack', budgetMs: number): void {
+    if (run.deadline !== undefined) return
+    const startedAt = performance.now()
+    run.deadline = setTimeout(() => {
+      if (this.activeRun !== run || this.lifecycle !== 'ready') return
+      const waitingFor = phase === 'turn_admission' ? 'admission confirmation' : 'terminal acknowledgement'
+      this.handleControlTimeout(new AgentSdkError(
+        'model_timeout', `Runtime turn/send ${waitingFor} timed out after ${budgetMs}ms`, undefined,
+        { phase, budgetMs, elapsedMs: Math.round(performance.now() - startedAt) },
+      ))
+    }, budgetMs)
+    run.deadline.unref?.()
   }
 
   getState(): SessionState {
@@ -1066,6 +1196,9 @@ export class SessionOwner implements AgentSession {
     if (!pending) {
       return { interactionId: id, status: 'not_found' }
     }
+    if (this.lifecycle !== 'ready') {
+      return { interactionId: id, status: 'expired' }
+    }
     if (pending.interaction.kind !== input.kind) {
       throw new AgentSdkError(
         'invalid_config',
@@ -1097,6 +1230,8 @@ export class SessionOwner implements AgentSession {
 
   private async deliverResponse(input: InteractionResponse, pending: InternalPendingInteraction, questionAnswers?: Record<string, string>): Promise<ResponseReceipt> {
     const id = input.interactionId
+    const isCurrentInteraction = () => this.lifecycle === 'ready' &&
+      this.pendingInteractions.get(id) === pending && this.activeRun?.runId === pending.interaction.runId
 
     const decision = input.kind === 'question' ? 'allow' : input.decision
     const updatedInput =
@@ -1113,11 +1248,12 @@ export class SessionOwner implements AgentSession {
       })
       if (!accepted) throw new AgentSdkError('protocol_mismatch', `Runtime did not accept permission response ${id}`)
     } catch (err) {
-      if (this.cancelledInteractions.has(id)) return { interactionId: id, status: 'expired' }
+      if (!isCurrentInteraction()) return { interactionId: id, status: 'expired' }
+      if (err instanceof AgentSdkError && err.timeout?.phase === 'permission_respond') this.handleControlTimeout(err)
       throw err
     }
 
-    if (this.pendingInteractions.get(id) !== pending || this.activeRun?.runId !== pending.interaction.runId || this.lifecycle !== 'ready') {
+    if (!isCurrentInteraction()) {
       return { interactionId: id, status: 'expired' }
     }
     this.pendingInteractions.delete(id)
@@ -1145,27 +1281,32 @@ export class SessionOwner implements AgentSession {
 
   async cancel(): Promise<{ confirmed: boolean }> {
     const run = this.activeRun
-    if (!run || this.lifecycle !== 'ready') {
-      if (this.lifecycle === 'ready') this.flushPendingReadyEvent()
-      return { confirmed: true }
-    }
-    this.flushPendingReadyEvent()
+    if (this.lifecycle === 'ready') this.flushPendingReadyEvent()
+    if (!run || this.activeRun !== run) return { confirmed: true }
     if (run.cancelPromise) return run.cancelPromise
+    const budgetMs = this.internalDeps?.cancelSettleTimeoutMs ?? DEFAULT_CANCEL_SETTLE_TIMEOUT_MS
+    if (this.lifecycle !== 'ready') {
+      run.cancelPromise = waitWithTimeout(run.settledPromise, budgetMs).then(confirmed => ({ confirmed }))
+      return run.cancelPromise
+    }
     const admittedWhenCancelled = run.admitted
+    const deadline = performance.now() + budgetMs
     run.status = 'cancelling'
     run.cancelRequested = true
-    run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled))
+    run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled, deadline))
     if (admittedWhenCancelled) {
       this.expireInteractions(run.runId, 'run_cancelled')
     }
     return run.cancelPromise
   }
 
-  private async cancelRun(run: ActiveRunState, admittedWhenCancelled: boolean): Promise<{ confirmed: boolean }> {
-    const deadline = Date.now() + this.cancelSettleTimeoutMs
+  private async cancelRun(run: ActiveRunState, admittedWhenCancelled: boolean, deadline: number): Promise<{ confirmed: boolean }> {
+    const remaining = () => Math.max(0, deadline - performance.now())
     if (this.activeRun !== run) return { confirmed: true }
     if (!run.admitted) {
-      await Promise.race([run.admittedDonePromise ?? Promise.resolve(), run.settledPromise])
+      if (!await waitWithTimeout(Promise.race([run.admittedDonePromise ?? Promise.resolve(), run.settledPromise]), remaining())) {
+        return { confirmed: false }
+      }
       if (this.activeRun !== run || !run.admitted) {
         return { confirmed: true }
       }
@@ -1179,12 +1320,12 @@ export class SessionOwner implements AgentSession {
         status: 'cancelling',
       })
     }
-    await Promise.race([
-      this.client.interruptTurn(this.threadId, run.runId, Math.min(5000, this.cancelSettleTimeoutMs)).catch(() => false),
-      run.settledPromise,
-    ])
+    const interruptBudget = Math.min(this.internalDeps?.turnInterruptTimeoutMs ?? DEFAULT_TURN_INTERRUPT_TIMEOUT_MS, remaining())
+    if (interruptBudget > 0 && this.lifecycle === 'ready' && this.activeRun === run) {
+      void this.client.interruptTurn(this.threadId, run.runId, interruptBudget).catch(() => false)
+    }
     if (this.activeRun !== run) return { confirmed: true }
-    return { confirmed: await waitWithTimeout(run.settledPromise, Math.max(0, deadline - Date.now())) }
+    return { confirmed: await waitWithTimeout(run.settledPromise, remaining()) }
   }
 
   dispose(): Promise<void> {
@@ -1272,7 +1413,16 @@ export class SessionOwner implements AgentSession {
         state: 'closed',
       })
     }
+    if (this.eventsStaged) this.pendingEmitQueue.length = 0
     this.listeners.clear()
+  }
+
+  private scheduleReadyEvent(): void {
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = undefined
+      this.flushPendingReadyEvent()
+    }, 0)
+    this.readyTimer.unref?.()
   }
 
   private clearReadyTimer(): void {
@@ -1284,7 +1434,7 @@ export class SessionOwner implements AgentSession {
 
   private flushPendingReadyEvent(): void {
     this.clearReadyTimer()
-    if (this.readyEmitted || this.lifecycle !== 'ready' || !this.startupSettled) return
+    if (this.eventsStaged || this.readyEmitted || this.lifecycle !== 'ready' || !this.startupSettled) return
     this.readyEmitted = true
     this.emit({
       type: 'session.state',
@@ -1502,6 +1652,8 @@ export class SessionOwner implements AgentSession {
 
   private markRunAdmitted(run: ActiveRunState): void {
     if (run.admitted) return
+    clearTimeout(run.deadline)
+    run.deadline = undefined
     const cancelledBeforeAdmission = run.cancelRequested
     run.admitted = true
     run.phase = 'waiting_model'
@@ -1581,7 +1733,7 @@ export class SessionOwner implements AgentSession {
       }
 
       case 'turn_finished': {
-        if (!run || event.runId !== run.runId) break
+        if (!run || event.runId !== run.runId || run.turnFinished) break
         run.turnFinished = {
           runId: event.runId,
           status: event.status,
@@ -1591,6 +1743,7 @@ export class SessionOwner implements AgentSession {
           persistenceError: event.persistenceError,
         }
         if (run.admitted) {
+          this.armRunDeadline(run, 'turn_ack', this.internalDeps?.terminalAckTimeoutMs ?? DEFAULT_TERMINAL_ACK_TIMEOUT_MS)
           this.setRunPhase(run, 'committing')
         }
         if (event.persistenceFailed) {
@@ -1729,6 +1882,7 @@ export class SessionOwner implements AgentSession {
           toolName: info?.toolName ?? 'unknown',
           isError: event.isError,
           outputPreview: event.result.slice(0, TOOL_PREVIEW_LENGTH),
+          ...(event.execution ? { execution: event.execution } : {}),
         })
         if (
           this.lifecycle === 'ready' &&
@@ -1924,6 +2078,31 @@ export class SessionOwner implements AgentSession {
       case 'submit_result_failed': {
         if (!run) break
         run.unresolvedSubmitError = event.reason
+        break
+      }
+
+      case 'artifact_verify_request': {
+        if (!run || !this.client) break
+        const verifier = this.internalDeps?.verifySubmittedFiles
+        void (async () => {
+          let outcome: { ok: true } | { ok: false; error: string }
+          if (!verifier) {
+            outcome = { ok: true }
+          } else {
+            try {
+              outcome = await verifier(event.files)
+            } catch (err) {
+              outcome = { ok: false, error: errorMessage(err) }
+            }
+          }
+          if (!this.client || this.lifecycle !== 'ready') return
+          await this.client.respondArtifactVerify({
+            threadId: this.threadId,
+            requestId: event.requestId,
+            ok: outcome.ok,
+            ...(!outcome.ok ? { error: outcome.error } : {}),
+          }).catch(() => {})
+        })()
         break
       }
 
@@ -2173,6 +2352,9 @@ export class SessionOwner implements AgentSession {
 
       case 'result': {
         if (!run) break
+        if (this.persistenceState.mode === 'disabled') {
+          this.armRunDeadline(run, 'turn_ack', this.internalDeps?.terminalAckTimeoutMs ?? DEFAULT_TERMINAL_ACK_TIMEOUT_MS)
+        }
         if (run.outcome) break
         if (run.unresolvedSubmitError) {
           run.outcome = {
@@ -2213,26 +2395,36 @@ export class SessionOwner implements AgentSession {
   }
 
   private handleRuntimeExit(info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }): void {
-    if (this.lifecycle === 'closed' || this.lifecycle === 'closing' || this.runtimeExitSettlingPromise) return
-    this.clearReadyTimer()
-    this.lifecycle = 'unavailable'
     const errMsg = scrubApiKey(
       `Runtime process exited unexpectedly (code=${String(info.code)}, signal=${String(info.signal)})`,
       this.options.model.apiKey,
     )
     const stderrTail = scrubApiKey(info.stderrTail ?? '', this.options.model.apiKey).slice(-4096).trim()
-    this.lifecycleError = {
-      code: 'runtime_crashed',
-      message: errMsg,
-    }
-    this.runtimeExitSettlingPromise = this.settleRuntimeExit(errMsg, info.code, info.signal, stderrTail)
+    this.invalidateRuntime(new AgentSdkError('runtime_crashed', errMsg), {
+      exitCode: info.code, signal: info.signal, stderrTail,
+    })
+  }
+
+  private handleControlTimeout(error: AgentSdkError): void {
+    if (!this.invalidateRuntime(error)) return
+    this.emitDiagnostic('error', error.message, error.code, { ...error.timeout })
+  }
+
+  private invalidateRuntime(
+    error: AgentSdkError,
+    exit?: { exitCode: number | null; signal: NodeJS.Signals | null; stderrTail: string },
+  ): boolean {
+    if (this.lifecycle !== 'ready' || this.runtimeExitSettlingPromise) return false
+    this.clearReadyTimer()
+    this.lifecycle = 'unavailable'
+    this.lifecycleError = { code: error.code, message: error.message }
+    this.runtimeExitSettlingPromise = this.settleRuntimeExit(error, exit)
+    return true
   }
 
   private async settleRuntimeExit(
-    errMsg: string,
-    exitCode: number | null,
-    signal: NodeJS.Signals | null,
-    stderrTail: string,
+    error: AgentSdkError,
+    exit?: { exitCode: number | null; signal: NodeJS.Signals | null; stderrTail: string },
   ): Promise<void> {
     let reclaimed = false
     try {
@@ -2244,28 +2436,25 @@ export class SessionOwner implements AgentSession {
 
     const run = this.activeRun
     if (run) {
-      this.expireInteractions(run.runId, 'runtime_crashed')
+      this.expireInteractions(run.runId, error.code)
       if (this.persistenceState.mode !== 'disabled') {
-        await this.reconcilePersistedRunAfterTransportLoss(run, errMsg)
+        await this.reconcilePersistedRunAfterTransportLoss(run, error)
+      } else if (error.timeout?.phase === 'turn_ack' && (run.turnFinished || run.outcome)) {
+        const outcome = run.turnFinished ? this.outcomeFromTurnFinished(run.turnFinished, error.message) : run.outcome!
+        this.finalizeActiveRun(!run.turnFinished && run.status === 'cancelling' && outcome.status === 'completed'
+          ? { status: 'cancelled' } : outcome)
       } else {
         this.finalizeActiveRun({
           status: 'interrupted',
-          error: {
-            code: 'runtime_crashed',
-            message: errMsg,
-          },
+          error: { code: error.code, message: error.message },
         })
       }
     }
 
     if (reclaimed) this.releaseResources()
 
-    if (this.startupSettled && stderrTail && (this.lifecycle === 'unavailable' || this.lifecycle === 'closing')) {
-      this.emitDiagnostic('error', errMsg, 'runtime_crashed', {
-        exitCode,
-        signal,
-        stderrTail,
-      })
+    if (this.startupSettled && exit?.stderrTail && (this.lifecycle === 'unavailable' || this.lifecycle === 'closing')) {
+      this.emitDiagnostic('error', error.message, error.code, exit)
     }
     if (this.lifecycle === 'unavailable' && this.startupSettled) {
       this.emit({
@@ -2273,20 +2462,17 @@ export class SessionOwner implements AgentSession {
         sessionId: this.sessionId,
         timestamp: Date.now(),
         state: 'unavailable',
-        error: this.lifecycleError ?? {
-          code: 'runtime_crashed',
-          message: errMsg,
-        },
+        error: this.lifecycleError ?? { code: error.code, message: error.message },
       })
     }
   }
 
-  private async reconcilePersistedRunAfterTransportLoss(run: ActiveRunState, errMsg: string): Promise<void> {
+  private async reconcilePersistedRunAfterTransportLoss(run: ActiveRunState, error: AgentSdkError): Promise<void> {
     if (this.activeRun !== run) return
 
     if (run.turnFinished) {
       this.markRunAdmitted(run)
-      this.finalizeActiveRun(this.outcomeFromTurnFinished(run.turnFinished, errMsg))
+      this.finalizeActiveRun(this.outcomeFromTurnFinished(run.turnFinished, error.message))
       return
     }
 
@@ -2298,7 +2484,7 @@ export class SessionOwner implements AgentSession {
       this.activeRun = null
       run.admittedDoneResolve?.()
       run.settleResolve()
-      run.rejectAdmission?.(new AgentSdkError('runtime_crashed', errMsg))
+      run.rejectAdmission?.(error)
       return
     }
 
@@ -2308,12 +2494,12 @@ export class SessionOwner implements AgentSession {
       this.finalizeActiveRun({ status })
       return
     }
-    const detail = inspected.errorMessage ?? errMsg
+    const detail = inspected.errorMessage ?? error.message
     this.finalizeActiveRun({
       status,
       error: {
         code: status === 'interrupted' && !inspected.errorCode
-          ? 'runtime_crashed'
+          ? error.code
           : mapRuntimeErrorCode(inspected.errorCode, detail),
         message: scrubApiKey(detail, this.options.model.apiKey),
       },
@@ -2430,22 +2616,9 @@ export class SessionOwner implements AgentSession {
   }
 
   private cleanupEphemeralArtifacts(): void {
-    if (!this.ephemeralArtifactsDir || !this.ephemeralDirKey || this.ephemeralDirReleased) return
+    if (!this.ephemeralArtifactsDir || this.ephemeralDirReleased) return
     this.ephemeralDirReleased = true
-    const nextCount = (activeEphemeralDirs.get(this.ephemeralDirKey) ?? 1) - 1
-    if (nextCount > 0) {
-      activeEphemeralDirs.set(this.ephemeralDirKey, nextCount)
-      return
-    }
-    activeEphemeralDirs.delete(this.ephemeralDirKey)
-    try {
-      const lst = lstatSync(this.ephemeralArtifactsDir)
-      if (!lst.isSymbolicLink()) {
-        rmSync(this.ephemeralArtifactsDir, { recursive: true, force: true })
-      }
-    } catch {
-      /* ignore missing or already-removed ephemeral artifacts */
-    }
+    removeEphemeralArtifactsDir(this.sdkPaths, this.ephemeralArtifactsDir)
   }
 
   private emitDiagnostic(
@@ -2473,7 +2646,7 @@ export class SessionOwner implements AgentSession {
 
   private emit(event: EventPayload): void {
     this.pendingEmitQueue.push(event)
-    if (this.isDrainingEmitQueue) return
+    if (this.eventsStaged || this.isDrainingEmitQueue) return
     this.isDrainingEmitQueue = true
     try {
       while (this.pendingEmitQueue.length > 0) {

@@ -12,6 +12,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { isWorkspaceBindingInScope, prepareWorkspaceBinding, verifyOrPersistWorkspaceBinding } from '../../../../src/container/workspaceBinding.js'
 import { AgentSdkError } from '../../../../src/errors.js'
 import {
   computeProjectKey,
@@ -54,6 +55,7 @@ import {
   TurnFinishedRecordSchema,
   TurnStartedRecordSchema,
 } from '../../../../src/journalSchema.js'
+import type { WorkspaceBindingInput, WorkspaceHistoryBinding } from '../../../../src/protocol/workspaceScope.js'
 import type { Message } from '../types/message.js'
 import { randomUUID } from '../utils/crypto.js'
 import { acquireSessionLock, applyPosixCloexecIfSupported, type SessionLockHandle } from './sessionLock.js'
@@ -114,6 +116,7 @@ export interface OpenJournalOptions {
   lockFile: string
   artifactsDir: string
   persistenceMode: 'create_or_resume' | 'resume_only'
+  workspaceBinding?: WorkspaceBindingInput
 }
 
 export interface OpenedSessionJournal {
@@ -760,6 +763,10 @@ export async function openOrCreateSessionJournal(options: OpenJournalOptions): P
         'session_recovery_failed',
       )
 
+      if (options.workspaceBinding) {
+        verifyOrPersistWorkspaceBinding({ sdkPaths, sessionId, existingJournal: false, binding: options.workspaceBinding })
+      }
+
       const { fd, size } = openJournalRw(options.journalFile)
       writer = new SessionJournalWriter({
         fd,
@@ -809,17 +816,9 @@ export async function openOrCreateSessionJournal(options: OpenJournalOptions): P
         makeError: makeJournalRecoveryError,
       })
 
-      if (validSize < size) {
-        ftruncateSync(fd, validSize)
-        fsyncSync(fd)
-      }
-
-      // Inspect existing artifacts directory safely (or create if missing during recovery)
-      const artifactsDir = ensureSdkDirectoryChain(
-        sdkPaths.realHomeDir,
-        [...sdkPaths.artifactsRootSegments, sessionId],
-        'session_recovery_failed',
-      )
+      const persistWorkspaceBinding = options.workspaceBinding && prepareWorkspaceBinding({
+        sdkPaths, sessionId, existingJournal: true, binding: options.workspaceBinding,
+      })
 
       // Stream and index all complete lines in [0, validSize).
       let cursorOffset = 0
@@ -951,29 +950,6 @@ export async function openOrCreateSessionJournal(options: OpenJournalOptions): P
         throw new SessionRecoveryError(`Missing session.created header in ${match.journalPath}`)
       }
 
-      // Backfill `interrupted` for any open turn.started lacking turn.finished.
-      let backfilledAny = false
-      for (const openRunId of turnStartedOrder) {
-        if (finishedRunIds.has(openRunId)) continue
-        const rec: TurnFinishedRecord = {
-          type: 'turn.finished',
-          runId: openRunId,
-          status: 'interrupted',
-          errorCode: 'runtime_crashed',
-          errorMessage: 'Runtime terminated before turn completion',
-          seq: ++lastSeq,
-          ts: Date.now(),
-        }
-        const buf = Buffer.from(serializeJournalRecord(rec), 'utf8')
-        writeAllSync(fd, buf, validSize)
-        validSize += buf.length
-        finishedRunIds.add(openRunId)
-        backfilledAny = true
-      }
-      if (backfilledAny) {
-        fsyncSync(fd)
-      }
-
       // Reconstruct model context from the latest completed turn's checkpoint chain.
       let restoredMessages: Message[] = []
       let restoredMaxTurns: number | undefined
@@ -1074,6 +1050,36 @@ export async function openOrCreateSessionJournal(options: OpenJournalOptions): P
         }
       }
 
+      // Repair the validated journal and commit the binding while still holding its lock.
+      const artifactsDir = ensureSdkDirectoryChain(
+        sdkPaths.realHomeDir,
+        [...sdkPaths.artifactsRootSegments, sessionId],
+        'session_recovery_failed',
+      )
+      const hasPartialTail = validSize < size
+      if (hasPartialTail) ftruncateSync(fd, validSize)
+
+      let backfilledAny = false
+      for (const openRunId of turnStartedOrder) {
+        if (finishedRunIds.has(openRunId)) continue
+        const rec: TurnFinishedRecord = {
+          type: 'turn.finished',
+          runId: openRunId,
+          status: 'interrupted',
+          errorCode: 'runtime_crashed',
+          errorMessage: 'Runtime terminated before turn completion',
+          seq: ++lastSeq,
+          ts: Date.now(),
+        }
+        const buf = Buffer.from(serializeJournalRecord(rec), 'utf8')
+        writeAllSync(fd, buf, validSize)
+        validSize += buf.length
+        finishedRunIds.add(openRunId)
+        backfilledAny = true
+      }
+      if (hasPartialTail || backfilledAny) fsyncSync(fd)
+      persistWorkspaceBinding?.()
+
       writer = new SessionJournalWriter({
         fd,
         fileSize: validSize,
@@ -1118,6 +1124,7 @@ export async function deletePersistedSessionUnderLock(options: {
   sdkHomeDir?: string
   accountKey?: string
   sessionId: string
+  workspaceBinding?: WorkspaceHistoryBinding
 }): Promise<{ deleted: boolean }> {
   let sessionId: string
   try {
@@ -1172,6 +1179,9 @@ export async function deletePersistedSessionUnderLock(options: {
 
   try {
     const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeJournalRecoveryError })
+    if (options.workspaceBinding && !isWorkspaceBindingInScope(sdkPaths, sessionId, options.workspaceBinding)) {
+      return { deleted: false }
+    }
     const existedJournal = match !== null
     const artifactsReCheck = inspectRelativeChainReadOnly(
       sdkPaths.realHomeDir,

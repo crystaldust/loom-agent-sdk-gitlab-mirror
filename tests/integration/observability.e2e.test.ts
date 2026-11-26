@@ -6,14 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { type AgentEvent, type AgentSession } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 import { readSessionMessages } from '../../src/sessionStore.js'
-
-const HOST_RUNTIME = join(
-  process.cwd(),
-  'dist',
-  'runtime',
-  `${process.platform}-${process.arch}`,
-  'loom-runtime',
-)
+import { HOST_RUNTIME } from '../helpers/hostRuntime.js'
 
 const createdDirs: string[] = []
 const openServers: Array<() => Promise<void>> = []

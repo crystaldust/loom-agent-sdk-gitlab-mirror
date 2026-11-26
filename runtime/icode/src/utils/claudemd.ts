@@ -419,7 +419,7 @@ function handleMemoryFileReadError(error: unknown, filePath: string): void {
   // Log permission errors (EACCES) as they're actionable
   if (code === 'EACCES') {
     // Don't log the full file path to avoid PII/security issues
-    logEvent('tengu_claude_md_permission_error', {
+    logEvent('tengu_memory_md_permission_error', {
       is_access_error: 1,
       has_home_dir: filePath.includes(getClaudeConfigHomeDir()) ? 1 : 0,
     })
@@ -841,7 +841,7 @@ export async function processMdRules({
     return result
   } catch (error) {
     if (error instanceof Error && error.message.includes('EACCES')) {
-      logEvent('tengu_claude_rules_md_permission_error', {
+      logEvent('tengu_memory_rules_md_permission_error', {
         is_access_error: 1,
         has_home_dir: rulesDir.includes(getClaudeConfigHomeDir()) ? 1 : 0,
       })
@@ -963,7 +963,7 @@ export const getMemoryFiles = memoize(
         )
 
         // Try reading .claude/CLAUDE.md (Project)
-        const dotClaudePath = join(dir, '.loom', 'CLAUDE.md')
+        const dotClaudePath = join(dir, '.loom', LEGACY_MEMORY_FILE)
         result.push(
           ...(await processMemoryFile(
             dotClaudePath,
@@ -1001,11 +1001,11 @@ export const getMemoryFiles = memoize(
       }
     }
 
-    // Process CLAUDE.md from additional directories (--add-dir) if env var is enabled
-    // This is controlled by LOOM_ADDITIONAL_DIRECTORIES_CLAUDE_MD and defaults to off
+    // Process project memory from additional directories (--add-dir) if env var is enabled
+    // This is controlled by LOOM_ADDITIONAL_DIRECTORIES_MEMORY_MD and defaults to off
     // Note: we don't check isSettingSourceEnabled('projectSettings') here because --add-dir
     // is an explicit user action and the SDK defaults settingSources to [] when not specified
-    if (isEnvTruthy(process.env.LOOM_ADDITIONAL_DIRECTORIES_CLAUDE_MD)) {
+    if (isEnvTruthy(process.env.LOOM_ADDITIONAL_DIRECTORIES_MEMORY_MD)) {
       const additionalDirs = getAdditionalDirectoriesForClaudeMd()
       for (const dir of additionalDirs) {
         // Try reading LOOM.md (legacy CLAUDE.md) from the additional directory
@@ -1021,7 +1021,7 @@ export const getMemoryFiles = memoize(
         )
 
         // Try reading .claude/CLAUDE.md from the additional directory
-        const dotClaudePath = join(dir, '.loom', 'CLAUDE.md')
+        const dotClaudePath = join(dir, '.loom', LEGACY_MEMORY_FILE)
         result.push(
           ...(await processMemoryFile(
             dotClaudePath,
@@ -1093,7 +1093,7 @@ export const getMemoryFiles = memoize(
 
     if (!hasLoggedInitialLoad) {
       hasLoggedInitialLoad = true
-      logEvent('tengu_claudemd__initial_load', {
+      logEvent('tengu_memory_md_initial_load', {
         file_count: result.length,
         total_content_length: totalContentLength,
         user_count: typeCounts['User'] ?? 0,
@@ -1337,7 +1337,7 @@ export async function getMemoryFilesForNestedDirectory(
         false,
       )),
     )
-    const dotClaudePath = join(dir, '.loom', 'CLAUDE.md')
+    const dotClaudePath = join(dir, '.loom', LEGACY_MEMORY_FILE)
     result.push(
       ...(await processMemoryFile(
         dotClaudePath,

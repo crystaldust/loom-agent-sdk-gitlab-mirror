@@ -10,9 +10,11 @@ import {
   getSessionId,
   setCwdState,
 } from '../bootstrap/state.js'
+import { isDirectProviderMode } from '../cli/directProviderState.js'
 import { generateTaskId } from '../Task.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { pwd } from './cwd.js'
+import { normalizeFilesystemPath } from './envUtils.js'
 import { LOOM_PRODUCT_NAME } from '../constants/product.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
@@ -36,6 +38,13 @@ import { getPlatform } from './platform.js'
 import { SandboxManager } from './sandbox/sandbox-adapter.js'
 import { invalidateSessionEnvCache } from './sessionEnvironment.js'
 import { createBashShellProvider } from './shell/bashProvider.js'
+import {
+  initializeLinuxShellReaper,
+  isLinuxShellSessionAlive,
+  killLinuxShellSession,
+  LINUX_GUARDED_SHELL,
+  linuxProcessStartTime,
+} from './shell/linuxProcessGuard.js'
 import { createPowerShellProvider } from './shell/powershellProvider.js'
 import { getShellCapabilitySnapshot } from './shell/shellCapabilities.js'
 import type { ShellProvider, ShellType } from './shell/shellProvider.js'
@@ -50,7 +59,11 @@ const PROCESS_GROUP_EXIT_POLL_MS = 1_000
 export function registerShellCommandForShutdown(
   shellCommand: ShellCommand,
   ownedProcessGroupPid?: number,
+  ownsLinuxShellSession = false,
 ): void {
+  const isAlive = ownsLinuxShellSession
+    ? (session: number) => isLinuxShellSessionAlive(session, true)
+    : isOwnedProcessGroupAlive
   let processGroupExitPoll: NodeJS.Timeout | undefined
   const unregisterOwner = (): void => {
     if (processGroupExitPoll !== undefined) {
@@ -60,7 +73,9 @@ export function registerShellCommandForShutdown(
     unregisterCleanup()
   }
   const unregisterCleanup = registerCleanup(async () => {
-    if (ownedProcessGroupPid !== undefined) {
+    if (ownsLinuxShellSession && ownedProcessGroupPid !== undefined) {
+      await killLinuxShellSession(ownedProcessGroupPid, true)
+    } else if (ownedProcessGroupPid !== undefined) {
       await killOwnedProcessGroup(ownedProcessGroupPid)
     } else {
       await shellCommand.kill()
@@ -71,7 +86,7 @@ export function registerShellCommandForShutdown(
     () => {
       if (
         ownedProcessGroupPid === undefined ||
-        !isOwnedProcessGroupAlive(ownedProcessGroupPid)
+        !isAlive(ownedProcessGroupPid)
       ) {
         unregisterOwner()
         return
@@ -80,7 +95,7 @@ export function registerShellCommandForShutdown(
       // leader 正常退出不等于后代也已退出。只观察进程组何时自然清空，不能在
       // 正常命令完成路径主动杀组；真正的强制清理只发生在 shutdown callback。
       processGroupExitPoll = setInterval(() => {
-        if (!isOwnedProcessGroupAlive(ownedProcessGroupPid)) {
+        if (!isAlive(ownedProcessGroupPid)) {
           unregisterOwner()
         }
       }, PROCESS_GROUP_EXIT_POLL_MS)
@@ -160,6 +175,14 @@ export async function exec(
   const commandTimeout = timeout || DEFAULT_TIMEOUT
 
   const provider = await resolveProvider[shellType]()
+  const guardBash = process.platform === 'linux' && shellType === 'bash' && isDirectProviderMode()
+  if (guardBash) {
+    try {
+      await initializeLinuxShellReaper()
+    } catch (error) {
+      return createFailedCommand(errorMessage(error))
+    }
+  }
 
   const id = Math.floor(Math.random() * 0x10000)
     .toString(16)
@@ -278,7 +301,13 @@ export async function exec(
   }
 
   try {
-    const childProcess = spawn(spawnBinary, shellArgs, {
+    const args = guardBash
+      ? [
+          '-c', LINUX_GUARDED_SHELL, 'loom-shell', process.execPath, String(process.pid),
+          linuxProcessStartTime(process.pid) ?? '', spawnBinary, ...shellArgs,
+        ]
+      : shellArgs
+    const childProcess = spawn(guardBash ? '/bin/sh' : spawnBinary, args, {
       env: {
         ...subprocessEnv(),
         SHELL: shellType === 'bash' ? binShell : undefined,
@@ -310,12 +339,15 @@ export async function exec(
       undefined,
       undefined,
       provider.detached,
+      undefined,
+      guardBash,
     )
     registerShellCommandForShutdown(
       shellCommand,
       process.platform !== 'win32' && provider.detached
         ? childProcess.pid
         : undefined,
+      guardBash,
     )
 
     // Close our copy of the fd — the child has its own dup.
@@ -370,14 +402,15 @@ export async function exec(
         try {
           let newCwd = readFileSync(nativeCwdFilePath, {
             encoding: 'utf8',
-          }).trim()
+          })
+          // pwd appends a line ending. In SDK mode retain whitespace in the actual path.
+          newCwd = isDirectProviderMode()
+            ? newCwd.replace(process.platform === 'win32' ? /\r?\n$/ : /\n$/, '')
+            : newCwd.trim()
           if (getPlatform() === 'windows') {
             newCwd = posixPathToWindowsPath(newCwd)
           }
-          // cwd is NFC-normalized (setCwdState); newCwd from `pwd -P` may be
-          // NFD on macOS APFS. Normalize before comparing so Unicode paths
-          // don't false-positive as "changed" on every command.
-          if (newCwd.normalize('NFC') !== cwd) {
+          if (normalizeFilesystemPath(newCwd) !== cwd) {
             setCwd(newCwd, cwd)
             invalidateSessionEnvCache()
             void onCwdChangedForHooks(cwd, newCwd)

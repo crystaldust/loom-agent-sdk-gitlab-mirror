@@ -5,17 +5,31 @@
   "description": "Minimal Electron desktop chat app integrating @loom/agent-sdk",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('index.html','dist/index.html');fs.copyFileSync('renderer.js','dist/renderer.js')\"",
-    "start": "npm run build && electron dist/main.js",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "npm run build:ts && esbuild diagram-renderer.tsx --bundle --minify --platform=browser --outfile=dist/diagram-renderer.js && node -e \"const fs=require('fs');fs.copyFileSync('index.html','dist/index.html');fs.copyFileSync('renderer.js','dist/renderer.js')\"",
+    "start": "npm run build && node start-electron.cjs",
+    "start:docker": "npm run start -- --docker",
+    "docker:init": "node docker-tools.cjs init",
+    "docker:check": "npm run build:ts && node docker-tools.cjs check",
     "start:mock": "npm run start -- --mock",
-    "start:smoke": "npm run start -- --smoke"
+    "start:smoke": "npm run start -- --smoke",
+    "start:smoke:diagram": "npm run start -- --smoke-diagram"
   },
   "dependencies": {
-    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.0.tgz"
+    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.9.tgz",
+    "@xyflow/react": "^13.0.0",
+    "elkjs": "^0.12.1",
+    "html-to-image": "1.11.11",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "electron": "^35.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.7.0"
   }
 }

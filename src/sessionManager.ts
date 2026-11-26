@@ -1,4 +1,7 @@
-import { AgentSdkError } from './errors.js'
+import { throwIfStartupAborted } from './appServerClient.js'
+import { ContainerSessionProxy, validateContainerSessionInputs } from './container/containerSessionProxy.js'
+import { AgentSdkError, errorMessage, scrubApiKey } from './errors.js'
+import { validateOptionalExecutionTarget } from './executionTarget.js'
 import {
   normalizeResumeOptions,
   SessionOwner,
@@ -9,19 +12,52 @@ import type { AgentSession, AgentSessionManager, ResumeAgentSessionOptions, Resu
 
 export class SessionManager implements AgentSessionManager {
   private current?: AgentSession
+  private staged?: AgentSession
   private operation?: Promise<unknown>
   private closed = false
   private disposal?: Promise<void>
 
   replaceSession(options: SessionOptions): Promise<AgentSession> {
-    return this.replace(() => validateSessionOptions(options), () => SessionOwner.create(options))
+    return this.perform(async () => {
+      this.ensureOpen()
+      if (validateOptionalExecutionTarget(options?.executionTarget)) {
+        validateContainerSessionInputs(options)
+        return this.replaceCurrent(() => ContainerSessionProxy.create(options), options.signal)
+      }
+      validateSessionOptions(options)
+      return this.replaceCurrent(() => SessionOwner.create(options), options.signal)
+    })
   }
 
   resumeSession(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession> {
-    return this.replace(
-      () => validateSessionOptions(normalizeResumeOptions(options).sessionOptions),
-      () => SessionOwner.resume(options),
-    )
+    return this.perform(async () => {
+      this.ensureOpen()
+      const dockerTarget = validateOptionalExecutionTarget(options?.executionTarget)
+      const { sessionOptions, limitTurns } = normalizeResumeOptions(options)
+      if (dockerTarget) {
+        const { accountKey, normalizedModel } = validateContainerSessionInputs({ ...sessionOptions, executionTarget: dockerTarget })
+        const requested = { ...options, model: normalizedModel, executionTarget: dockerTarget }
+        this.ensureIdle()
+        const current = this.current
+        if (!current) return this.replaceCurrent(() => ContainerSessionProxy.resume(requested), requested.signal)
+        if (current instanceof ContainerSessionProxy && await current.ownsResumeTarget(requested, accountKey)) {
+          current.readResumeHistoryPage(limitTurns)
+          return this.replaceCurrent(() => ContainerSessionProxy.resume(requested), requested.signal)
+        }
+        return this.resumeContainerBeforeClosingCurrent(requested)
+      }
+      const { accountKey, model } = validateSessionOptions(sessionOptions)
+      const requested = { ...options, model }
+      this.ensureIdle()
+      const current = this.current
+      if (!current) return this.replaceCurrent(() => SessionOwner.resume(requested), requested.signal)
+      if (current instanceof SessionOwner && current.ownsPersistedSession(requested.sessionId, accountKey)) {
+        // Reopening the current journal requires the existing lease to be released.
+        current.readResumeHistoryPage(limitTurns)
+        return this.replaceCurrent(() => SessionOwner.resume(requested), requested.signal)
+      }
+      return this.resumeBeforeClosingCurrent(requested)
+    })
   }
 
   getSession(): AgentSession | undefined {
@@ -30,7 +66,7 @@ export class SessionManager implements AgentSessionManager {
   }
 
   closeSession(): Promise<void> {
-    return this.perform(() => this.closeCurrent())
+    return this.perform(() => this.closeOwnedSessions())
   }
 
   dispose(): Promise<void> {
@@ -47,7 +83,7 @@ export class SessionManager implements AgentSessionManager {
   private async finishShutdown(operation: Promise<unknown> | undefined): Promise<void> {
     // A failed operation can still own a Runtime. Its reference is retained until close succeeds.
     await operation?.catch(() => undefined)
-    await this.closeCurrent()
+    await this.closeOwnedSessions()
   }
 
   private async closeCurrent(): Promise<void> {
@@ -56,8 +92,27 @@ export class SessionManager implements AgentSessionManager {
     this.current = undefined
   }
 
+  private async closeStaged(): Promise<void> {
+    if (!this.staged) return
+    await this.staged.dispose()
+    this.staged = undefined
+  }
+
+  private async closeOwnedSessions(): Promise<void> {
+    const results = await Promise.allSettled([this.closeCurrent(), this.closeStaged()])
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
+  }
+
   private ensureOpen(): void {
     if (this.closed) throw new AgentSdkError('session_closed', 'Session manager is closed')
+  }
+
+  private ensureIdle(): void {
+    if ((this.current instanceof ContainerSessionProxy && this.current.hasPendingRun()) || this.current?.getState().activeRun) {
+      throw new AgentSdkError('session_busy', 'The current session has an active run. Close it explicitly to interrupt.')
+    }
   }
 
   private perform<Result>(operation: () => Promise<Result>): Promise<Result> {
@@ -70,28 +125,112 @@ export class SessionManager implements AgentSessionManager {
     return pending
   }
 
-  private replace<Result extends AgentSession | ResumedAgentSession>(
-    validate: () => void,
+  private async replaceCurrent<Result extends AgentSession | ResumedAgentSession>(
     open: () => Promise<Result>,
+    signal?: AbortSignal,
   ): Promise<Result> {
-    return this.perform(async () => {
+    this.ensureIdle()
+    await this.closeStaged()
+    this.ensureOpen()
+    throwIfStartupAborted(signal)
+    this.ensureIdle()
+    await this.closeCurrent()
+    this.ensureOpen()
+    throwIfStartupAborted(signal)
+    let result: Result
+    try {
+      result = await open()
+    } catch (err) {
+      if (err instanceof SessionStartupCleanupError) this.current = err.session
+      throw err
+    }
+    this.current = 'session' in result ? result.session : result
+    this.ensureOpen()
+    return result
+  }
+
+  private async resumeBeforeClosingCurrent(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession> {
+    await this.closeStaged()
+    this.ensureOpen()
+    throwIfStartupAborted(options.signal)
+    this.ensureIdle()
+    let result: Awaited<ReturnType<typeof SessionOwner.resume>>
+    try {
+      result = await SessionOwner.resume(options, { stageEvents: true })
+      this.staged = result.session
+    } catch (err) {
+      if (err instanceof SessionStartupCleanupError) this.staged = err.session
+      throw err
+    }
+    try {
       this.ensureOpen()
-      validate()
-      if (this.current?.getState().activeRun) {
-        throw new AgentSdkError('session_busy', 'The current session has an active run. Close it explicitly to interrupt.')
+      throwIfStartupAborted(options.signal)
+      this.ensureIdle()
+      if (result.session.getState().lifecycle !== 'ready') {
+        throw new AgentSdkError('runtime_crashed', 'Restored Runtime exited before session switch')
       }
       await this.closeCurrent()
       this.ensureOpen()
-      let result: Result
-      try {
-        result = await open()
-      } catch (err) {
-        if (err instanceof SessionStartupCleanupError) this.current = err.session
-        throw err
+      throwIfStartupAborted(options.signal)
+      if (result.session.getState().lifecycle !== 'ready') {
+        throw new AgentSdkError('runtime_crashed', 'Restored Runtime exited during session switch')
       }
-      this.current = 'session' in result ? result.session : result
+    } catch (err) {
+      try {
+        await this.closeStaged()
+      } catch (cleanupError) {
+        const message = scrubApiKey(`Session switch failed: ${errorMessage(err)}; staged Runtime cleanup failed: ${errorMessage(cleanupError)}`, options.model.apiKey)
+        throw new AgentSdkError('runtime_unavailable', message, cleanupError)
+      }
+      throw err
+    }
+    this.current = result.session
+    this.staged = undefined
+    result.session.publishStagedEvents()
+    return result
+  }
+
+  private async resumeContainerBeforeClosingCurrent(options: ResumeAgentSessionOptions): Promise<ResumedAgentSession> {
+    await this.closeStaged()
+    this.ensureOpen()
+    throwIfStartupAborted(options.signal)
+    this.ensureIdle()
+    let result: Awaited<ReturnType<typeof ContainerSessionProxy.resume>>
+    try {
+      result = await ContainerSessionProxy.resume(options, { stageEvents: true })
+      this.staged = result.session
+    } catch (err) {
+      if (err instanceof SessionStartupCleanupError) this.staged = err.session
+      throw err
+    }
+    try {
       this.ensureOpen()
-      return result
-    })
+      throwIfStartupAborted(options.signal)
+      this.ensureIdle()
+      if (result.session.getState().lifecycle !== 'ready') {
+        throw new AgentSdkError('runtime_crashed', 'Restored container session exited before session switch')
+      }
+      await this.closeCurrent()
+      this.ensureOpen()
+      throwIfStartupAborted(options.signal)
+      if (result.session.getState().lifecycle !== 'ready') {
+        throw new AgentSdkError('runtime_crashed', 'Restored container session exited during session switch')
+      }
+    } catch (err) {
+      try {
+        await this.closeStaged()
+      } catch (cleanupError) {
+        const message = scrubApiKey(
+          `Session switch failed: ${errorMessage(err)}; staged container cleanup failed: ${errorMessage(cleanupError)}`,
+          options.model.apiKey,
+        )
+        throw new AgentSdkError('runtime_unavailable', message, cleanupError)
+      }
+      throw err
+    }
+    this.current = result.session
+    this.staged = undefined
+    result.session.publishStagedEvents()
+    return result
   }
 }

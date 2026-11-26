@@ -12,6 +12,7 @@ import { logForDebugging } from 'src/utils/debug.js'
 import { logError } from 'src/utils/log.js'
 import { createSystemAPIErrorMessage } from 'src/utils/messages.js'
 import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
+import { isDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   clearApiKeyHelperCache,
   clearAwsCredentialsCache,
@@ -46,6 +47,7 @@ import {
 } from '../rateLimitMocking.js'
 import { REPEATED_529_ERROR_MESSAGE } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
+import type { DirectProviderRequestTiming } from './directProviderTiming.js'
 
 const abortError = () => new APIUserAbortError()
 
@@ -131,6 +133,7 @@ interface RetryOptions {
   thinkingConfig: ThinkingConfig
   fastMode?: boolean
   signal?: AbortSignal
+  requestTiming?: DirectProviderRequestTiming
   querySource?: QuerySource
   /**
    * Pre-seed the consecutive 529 counter. Used when this retry loop is a
@@ -187,6 +190,10 @@ export async function* withRetry<T>(
   let lastError: unknown
   let persistentAttempt = 0
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    if (attempt > 1 && options.requestTiming) {
+      if (!options.requestTiming.canRetry()) throw new CannotRetryError(lastError, retryContext)
+      options.requestTiming.watchRetry(lastError)
+    }
     if (options.signal?.aborted) {
       throw new APIUserAbortError()
     }
@@ -252,11 +259,17 @@ export async function* withRetry<T>(
 
       return await operation(client, attempt, retryContext)
     } catch (error) {
+      if (options.requestTiming?.signal.aborted) throw new APIUserAbortError()
       lastError = error
       logForDebugging(
         `API error (attempt ${attempt}/${maxRetries + 1}): ${error instanceof APIError ? `${error.status} ${error.message}` : errorMessage(error)}`,
         { level: 'error' },
       )
+
+      if (isDirectProviderMode() && error instanceof APIError && (error.status === 401 || error.status === 413)) {
+        // Retrying the same request cannot refresh the host key or shrink the payload.
+        throw new CannotRetryError(error, retryContext)
+      }
 
       // Fast mode fallback: on 429/529, either wait and retry (short delays)
       // or fall back to standard speed (long delays) to avoid cache thrashing.
@@ -283,6 +296,9 @@ export async function* withRetry<T>(
 
         const retryAfterMs = getRetryAfterMs(error)
         if (retryAfterMs !== null && retryAfterMs < SHORT_RETRY_THRESHOLD_MS) {
+          if (options.requestTiming && !options.requestTiming.canRetry(retryAfterMs)) {
+            throw new CannotRetryError(error, retryContext)
+          }
           // Short retry-after: wait and retry with fast mode still active
           // to preserve prompt cache (same model name on retry).
           await sleep(retryAfterMs, options.signal, { abortError })
@@ -459,7 +475,13 @@ export async function* withRetry<T>(
           PERSISTENT_RESET_CAP_MS,
         )
       } else {
-        delayMs = getRetryDelay(attempt, retryAfter)
+        delayMs = options.requestTiming?.hasRetryBudget
+          ? getDirectProviderRetryDelay(attempt, retryAfter)
+          : getRetryDelay(attempt, retryAfter)
+      }
+
+      if (options.requestTiming && !options.requestTiming.canRetry(delayMs)) {
+        throw new CannotRetryError(error, retryContext)
       }
 
       // In persistent mode the for-loop `attempt` is clamped at maxRetries+1;
@@ -545,6 +567,18 @@ export function getRetryDelay(
   )
   const jitter = Math.random() * 0.25 * baseDelay
   return baseDelay + jitter
+}
+
+function getDirectProviderRetryDelay(attempt: number, retryAfter: string | null): number {
+  const value = retryAfter?.trim()
+  if (value) {
+    if (/^\d+$/.test(value)) return Number(value) * 1000
+    if (/^[a-z]{3}, /i.test(value)) {
+      const date = Date.parse(value)
+      if (Number.isFinite(date)) return Math.max(0, date - Date.now())
+    }
+  }
+  return getRetryDelay(attempt)
 }
 
 export function parseMaxTokensContextOverflowError(error: APIError):

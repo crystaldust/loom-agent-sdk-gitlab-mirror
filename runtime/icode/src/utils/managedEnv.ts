@@ -130,7 +130,7 @@ export function applySafeConfigEnvironmentVariables(): void {
   // Capture CCD spawn-env keys before any settings.env is applied (once).
   if (ccdSpawnEnvKeys === undefined) {
     ccdSpawnEnvKeys =
-      process.env.LOOM_ENTRYPOINT === 'claude-desktop'
+      process.env.LOOM_ENTRYPOINT === 'loom-desktop'
         ? new Set(Object.keys(process.env))
         : null
   }

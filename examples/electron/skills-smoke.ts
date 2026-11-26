@@ -109,7 +109,8 @@ export async function checkSkillsDemo(window: BrowserWindow): Promise<void> {
     (async () => {
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
-        if (document.getElementById('skillSelect')?.options.length === 3
+        if (Array.from(document.getElementById('skillSelect')?.options ?? [])
+          .some(option => option.value === 'demo-outline')
           && !document.getElementById('sendBtn')?.disabled
           && document.getElementById('messages')?.textContent.includes('demo-outline（模型调用）')) break;
         await new Promise(resolve => setTimeout(resolve, 25));

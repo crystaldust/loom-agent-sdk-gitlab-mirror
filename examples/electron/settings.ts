@@ -10,12 +10,17 @@ export interface SavedSettings {
   workspaceRoot?: string
   domainKnowledgeDir?: string
   skillsDirs?: string[]
+  maxContextTokens?: number
 }
 
 const fields = ['baseUrl', 'model', 'apiKey', 'encryptedApiKey', 'workspaceRoot', 'domainKnowledgeDir'] as const
 
 export function isSkillDirectoryList(value: unknown): value is string[] {
   return Array.isArray(value) && Array.from(value).every(dir => typeof dir === 'string' && dir.trim().length > 0)
+}
+
+export function isContextTokenLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
 export function loadSettings(path: string): SavedSettings {
@@ -29,6 +34,7 @@ export function loadSettings(path: string): SavedSettings {
       if (typeof item === 'string') settings[field] = item
     }
     if (isSkillDirectoryList(raw.skillsDirs)) settings.skillsDirs = raw.skillsDirs
+    if (isContextTokenLimit(raw.maxContextTokens)) settings.maxContextTokens = raw.maxContextTokens
     return settings
   } catch {
     return {}
@@ -36,12 +42,16 @@ export function loadSettings(path: string): SavedSettings {
 }
 
 export function saveSettingsFile(path: string, settings: SavedSettings): void {
+  writePrivateJsonFile(path, settings)
+}
+
+export function writePrivateJsonFile(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true })
   const temporary = `${path}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
   try {
     try {
-      writeFileSync(fd, JSON.stringify(settings, null, 2) + '\n')
+      writeFileSync(fd, JSON.stringify(value, null, 2) + '\n')
       fsyncSync(fd)
     } finally {
       closeSync(fd)

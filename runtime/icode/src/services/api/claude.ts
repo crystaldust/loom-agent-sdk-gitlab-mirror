@@ -20,7 +20,8 @@ import type {
 import type { TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { Stream } from '@anthropic-ai/sdk/streaming.mjs'
 import { randomUUID } from 'crypto'
-import { isDirectProviderMode } from '../../cli/directProviderState.js'
+import { currentThreadId } from '../../bootstrap/threadContext.js'
+import { getActiveDirectProviderModelConfig, isDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
@@ -118,6 +119,7 @@ const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
 import { feature } from 'bun:bundle'
 import type { ClientOptions } from '@anthropic-ai/sdk'
 import {
+  APIConnectionError,
   APIConnectionTimeoutError,
   APIError,
   APIUserAbortError,
@@ -250,6 +252,11 @@ import { applyMultimodalImagePolicy } from '../multimodal/outboundGuard.js'
 import { isMediaBlock as isMediaBlockShared } from '../../utils/mediaBlocks.js'
 import { CLIENT_REQUEST_ID_HEADER, getAnthropicClient } from './client.js'
 import {
+  DirectProviderRequestTiming,
+  DirectProviderTimeoutError,
+  isDirectProviderContentEvent,
+} from './directProviderTiming.js'
+import {
   type IdleDeadline,
   REMOTE_STREAM_TIMEOUT_MS,
   SERVER_ALIGNED_TIMEOUT_MS,
@@ -281,6 +288,7 @@ import {
 import {
   API_ERROR_MESSAGE_PREFIX,
   CUSTOM_OFF_SWITCH_MESSAGE,
+  DirectProviderStreamInterruptedError,
   getAssistantMessageFromError,
 } from './errors.js'
 import {
@@ -1144,6 +1152,27 @@ export function needsToolBasedCacheMarkerForTools(
   )
 }
 
+async function* readDirectProviderStream(
+  stream: AsyncIterable<BetaRawMessageStreamEvent>,
+  isIncomplete: () => boolean,
+): AsyncGenerator<BetaRawMessageStreamEvent> {
+  try {
+    yield* stream
+  } catch (err) {
+    // A transport or decoder failure while reading a started stream cannot replay emitted content.
+    if (
+      isIncomplete() &&
+      !(err instanceof APIUserAbortError) &&
+      !(err instanceof APIConnectionTimeoutError) &&
+      (!(err instanceof APIError) || err instanceof APIConnectionError)
+    ) {
+      throw new DirectProviderStreamInterruptedError(undefined, err)
+    }
+    throw err
+  }
+  if (isIncomplete()) throw new DirectProviderStreamInterruptedError()
+}
+
 async function* queryModel(
   messages: Message[],
   systemPrompt: SystemPrompt,
@@ -1176,6 +1205,7 @@ async function* queryModel(
    * 仅由自身递归传入，与其余三本预算互不相扣；耗尽后直接报告错误，不额外压缩或重置预算。
    */
   repetitionRetriesRemaining?: number,
+  existingRequestTiming?: DirectProviderRequestTiming,
 ): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
@@ -1187,6 +1217,16 @@ async function* queryModel(
   const emptyRetriesLeft = emptyRetriesRemaining ?? getStreamEmptyMaxRetries()
   const repetitionRetriesLeft =
     repetitionRetriesRemaining ?? getStreamRepetitionMaxRetries()
+  const directProvider = isDirectProviderMode()
+  const modelTimeouts = directProvider ? getActiveDirectProviderModelConfig(currentThreadId())?.timeouts : undefined
+  const requestTiming = existingRequestTiming ?? (
+    modelTimeouts?.firstContentMs !== undefined || modelTimeouts?.retryBudgetMs !== undefined
+      ? new DirectProviderRequestTiming(signal, modelTimeouts.firstContentMs, modelTimeouts.retryBudgetMs)
+      : undefined
+  )
+  const requestSignal = requestTiming?.signal ?? signal
+  const useContentIdle = modelTimeouts?.streamIdleMs !== undefined
+  const useContentTiming = useContentIdle || modelTimeouts?.firstContentMs !== undefined
   // Check cheap conditions first — the off-switch await blocks on GrowthBook
   // init (~10ms). For non-Opus models (haiku, sonnet) this skips the await
   // entirely. Subscribers don't hit this path at all.
@@ -2017,22 +2057,30 @@ async function* queryModel(
         // Use raw stream instead of BetaMessageStream to avoid O(n²) partial JSON parsing
         // BetaMessageStream calls partialParse() on every input_json_delta, which we don't need
         // since we handle tool input accumulation ourselves
+        const responseHeadersMs = modelTimeouts?.responseHeadersMs
+        requestTiming?.begin()
         // biome-ignore lint/plugin: main conversation loop handles attribution separately
         const result = await anthropic.beta.messages
           .create(
             { ...params, stream: true },
             {
-              signal,
+              signal: requestSignal,
               // Per-attempt TTFB cap (default 330s, remote 120s) — semantics
               // in streamGuards.ts; past headers the stream idle watchdog
               // below takes over.
-              timeout: getStreamingTtfbTimeoutMs(),
+              timeout: responseHeadersMs ?? getStreamingTtfbTimeoutMs(),
               ...(clientRequestId && {
                 headers: { [CLIENT_REQUEST_ID_HEADER]: clientRequestId },
               }),
             },
           )
           .withResponse()
+          .catch(error => {
+            if (responseHeadersMs !== undefined && error instanceof APIConnectionTimeoutError) {
+              throw new DirectProviderTimeoutError('response headers', responseHeadersMs)
+            }
+            throw error
+          })
         queryCheckpoint('query_response_headers_received')
         streamRequestId = result.request_id
         streamResponse = result.response
@@ -2043,7 +2091,8 @@ async function* queryModel(
         fallbackModel: options.fallbackModel,
         thinkingConfig,
         ...(isFastModeEnabled() ? { fastMode: isFastMode } : false),
-        signal,
+        signal: requestSignal,
+        requestTiming,
         querySource: options.querySource,
       },
     )
@@ -2079,12 +2128,13 @@ async function* queryModel(
     // remote 120s carve-out）。默认 330s = 服务端容忍度 300s + 余量：旧 90s 会
     // 掐死服务端认为健康的慢 prefill / 慢生成（实测 TTFT 173s）。
     const streamWatchdogEnabled = isStreamWatchdogEnabled()
-    const STREAM_IDLE_TIMEOUT_MS = getStreamIdleTimeoutMs()
+    const STREAM_IDLE_TIMEOUT_MS = modelTimeouts?.streamIdleMs ?? getStreamIdleTimeoutMs()
     const STREAM_IDLE_WARNING_MS = STREAM_IDLE_TIMEOUT_MS / 2
     // LOOM PATCH（2026-07-28）诊断分型（不影响行为）：看门狗触发时按「是否已收
     // 到首个生成信号」区分 first_content（模型还没出字，慢 prefill / 黑洞）与
     // mid_stream（出字后断流）。
     let hasGenerationSignal = false
+    let emittedStreamContent = false
     let streamIdleAborted = false
     // performance.now() snapshot when watchdog fires, for measuring abort propagation delay
     let streamWatchdogFiredAt: number | null = null
@@ -2211,7 +2261,7 @@ async function* queryModel(
     }
     function resetStreamIdleTimer(): void {
       clearStreamIdleTimers()
-      if (!streamWatchdogEnabled) {
+      if (!streamWatchdogEnabled || requestTiming?.waitingForFirstContent) {
         return
       }
       streamIdleWarningTimer = setTimeout(onIdleWarn, STREAM_IDLE_WARNING_MS)
@@ -2233,9 +2283,19 @@ async function* queryModel(
         options.querySource,
       )
       const repetitionTracker = new StreamRepetitionTracker(options.getEditFileContent)
+      const openContentBlocks = directProvider ? new Set<number>() : undefined
 
-      for await (const part of stream) {
-        resetStreamIdleTimer()
+      const parts = directProvider
+        ? readDirectProviderStream(stream, () =>
+            emittedStreamContent && !sawMessageStop && !requestSignal.aborted && !streamIdleAborted,
+          )
+        : stream
+      for await (const part of parts) {
+        const hasContent = (useContentTiming || requestTiming !== undefined) && isDirectProviderContentEvent(part)
+        if (hasContent || part.type === 'message_stop') requestTiming?.stopWatching()
+        if (useContentTiming && hasContent) emittedStreamContent = true
+        if (directProvider && part.type === 'message_stop') clearStreamIdleTimers()
+        else if (!useContentIdle || hasContent) resetStreamIdleTimer()
         if (!hasGenerationSignal && isGenerationSignalEvent(part.type)) {
           hasGenerationSignal = true
         }
@@ -2293,6 +2353,7 @@ async function* queryModel(
             break
           }
           case 'content_block_start':
+            openContentBlocks?.add(part.index)
             // 工具可能已经执行；未知供应商块也可能承载副作用。
             // 此后不因正文复读重发整轮，包括服务端 mcp_tool_use。
             // 本地 tool_use 在 content_block_stop 前尚未提交执行，允许检查 Edit.new_string。
@@ -2521,9 +2582,11 @@ async function* queryModel(
             if (process.env.USER_TYPE === 'ant' && 'research' in part) {
               research = (part as { research: unknown }).research
             }
+            if (!useContentTiming) emittedStreamContent = true
             break
           }
           case 'content_block_stop': {
+            openContentBlocks?.delete(part.index)
             const contentBlock = contentBlocks[part.index]
             if (contentBlock?.type === 'tool_use') {
               // 下一条 yield 会把工具交给上层执行；之后不得再用复读重试丢弃整轮。
@@ -2569,6 +2632,7 @@ async function* queryModel(
               ...(advisorModel && { advisorModel }),
             }
             newMessages.push(m)
+            emittedStreamContent = true
             yield m
             break
           }
@@ -2649,6 +2713,9 @@ async function* queryModel(
             break
           }
           case 'message_stop':
+            if (openContentBlocks?.size) {
+              throw new DirectProviderStreamInterruptedError('Stream received message_stop with unclosed content blocks (incomplete response)')
+            }
             sawMessageStop = true
             break
         }
@@ -2658,9 +2725,12 @@ async function* queryModel(
           event: part,
           ...(part.type === 'message_start' ? { ttftMs } : undefined),
         }
+        if (directProvider && sawMessageStop) break
       }
       // Clear the idle timeout watchdog now that the stream loop has exited
       clearStreamIdleTimers()
+
+      if (requestTiming?.signal.aborted) throw new APIUserAbortError()
 
       // If the stream was aborted by our idle timeout watchdog, fall back to
       // non-streaming retry rather than treating it as a completed stream.
@@ -2688,7 +2758,9 @@ async function* queryModel(
         // Prevent double-emit: this throw lands in the catch block below,
         // whose exit_path='error' probe guards on streamWatchdogFiredAt.
         streamWatchdogFiredAt = null
-        throw new Error('Stream idle timeout - no chunks received')
+        throw useContentIdle
+          ? new DirectProviderTimeoutError('stream idle', STREAM_IDLE_TIMEOUT_MS)
+          : new Error('Stream idle timeout - no chunks received')
       }
 
       // Detect when the stream completed without producing any assistant messages.
@@ -2720,12 +2792,12 @@ async function* queryModel(
         throw new Error('Stream ended without receiving any events')
       }
 
-      if (isDirectProviderMode() && !sawMessageStop) {
+      if (directProvider && !sawMessageStop) {
         logForDebugging(
           'Stream closed before receiving message_stop event',
           { level: 'error' },
         )
-        throw new Error('Stream ended before receiving message_stop (incomplete response)')
+        throw new DirectProviderStreamInterruptedError()
       }
 
       // Log summary if any stalls occurred during streaming
@@ -2769,6 +2841,8 @@ async function* queryModel(
     } catch (streamingError) {
       // Clear the idle timeout watchdog on error path too
       clearStreamIdleTimers()
+      if (requestTiming?.signal.aborted) throw new APIUserAbortError()
+      if (streamingError instanceof DirectProviderStreamInterruptedError) throw streamingError
       if (isContentFilterApiError(streamingError) || isMultimodalApiError(streamingError)) {
         // 明确拒绝或多模态 -32052 错误不进入看门狗重发或非流式回落；交由外层转错误消息或触发两阶段降级。
         throw streamingError
@@ -2798,6 +2872,13 @@ async function* queryModel(
           model:
             options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         })
+      }
+
+      if (directProvider && streamIdleAborted && emittedStreamContent && !signal.aborted) {
+        // Preserve already emitted output and avoid executing streamed tools twice.
+        throw useContentIdle
+          ? new DirectProviderTimeoutError('stream idle', STREAM_IDLE_TIMEOUT_MS)
+          : new APIConnectionTimeoutError({ message: 'Stream idle timeout' })
       }
 
       if (streamingError instanceof APIUserAbortError) {
@@ -2903,6 +2984,7 @@ async function* queryModel(
         repetitionRetriesLeft,
       })
       if (
+        (requestTiming?.canRetry() ?? true) &&
         shouldRetryStreamAfterWatchdog({
           streamIdleAborted,
           streamTruncated,
@@ -2913,6 +2995,7 @@ async function* queryModel(
           signalAborted: signal.aborted,
         })
       ) {
+        requestTiming?.watchRetry(streamingError)
         // 复用既有的回落清理：query.ts 收到本回调后给孤儿 partial 消息 yield
         // tombstone（否则 UI/transcript 里残留半截文本，且失效的 thinking 签名
         // 会让下一轮 API 报 "thinking blocks cannot be modified"），并 discard
@@ -2993,6 +3076,7 @@ async function* queryModel(
           retryBudget.kind === 'repetition'
             ? repetitionRetriesLeft - 1
             : repetitionRetriesLeft,
+          requestTiming,
         )
         return
       }
@@ -3172,7 +3256,10 @@ async function* queryModel(
         clearStreamTransportActivity(clientRequestId)
       }
     }
-  } catch (errorFromRetry) {
+  } catch (caughtError) {
+    const errorFromRetry = requestTiming?.signal.aborted && !signal.aborted
+      ? requestTiming.signal.reason
+      : caughtError
     // FallbackTriggeredError must propagate to query.ts, which performs the
     // actual model switch. Swallowing it here would turn the fallback into a
     // no-op — the user would just see "Model fallback triggered: X -> Y" as
@@ -3187,6 +3274,7 @@ async function* queryModel(
     // threw 404s during iteration (caught by inner catch with fallback), but now
     // with raw streams, 404s are thrown during creation (caught here).
     const is404StreamCreationError =
+      !directProvider &&
       !didFallBackToNonStreaming &&
       errorFromRetry instanceof CannotRetryError &&
       errorFromRetry.originalError instanceof APIError &&
@@ -3390,6 +3478,7 @@ async function* queryModel(
       return
     }
   } finally {
+    if (!existingRequestTiming) requestTiming?.stopWatching()
     stopSessionActivity('api_call')
     // Must be in the finally block: if the generator is terminated early
     // via .return() (e.g. consumer breaks out of for-await-of, or query.ts

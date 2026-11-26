@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNoEmbeddedSourceMaps } from './runtime-sourcemap.mjs'
 import {
+  CONTAINER_BRIDGE_TARGETS,
   DELIVERY_TARGETS,
   FORBIDDEN_INTERNAL_DOMAINS,
   REQUIRED_INTEGRATION_DOCS,
@@ -64,6 +65,9 @@ execFileSync('npm', ['run', 'build'], { cwd: ROOT, stdio: 'inherit' })
 for (const target of DELIVERY_TARGETS) {
   execFileSync('bun', ['--no-env-file', join(__dirname, 'build-runtime.mjs'), '--target', target], { cwd: ROOT, stdio: 'inherit' })
 }
+for (const target of CONTAINER_BRIDGE_TARGETS) {
+  execFileSync('bun', ['--no-env-file', join(__dirname, 'build-bridge.mjs'), '--target', target], { cwd: ROOT, stdio: 'inherit' })
+}
 
 rmSync(BIN_DIR, { recursive: true, force: true })
 
@@ -76,10 +80,14 @@ const requiredDocs = [
 const packagedRipgrepHashes = new Map()
 const packagedRuntimePlatforms = new Map()
 for (const target of DELIVERY_TARGETS) {
-  const { runtime, ripgrep, vendorDir } = RUNTIME_TARGETS[target]
+  const { runtime, ripgrep, bridge, vendorDir } = RUNTIME_TARGETS[target]
   const outDir = join(BIN_DIR, target)
   mkdirSync(outDir, { recursive: true })
-  for (const file of [runtime, ripgrep]) {
+  const filesToCopy = [runtime, ripgrep]
+  if (CONTAINER_BRIDGE_TARGETS.includes(target) && bridge) {
+    filesToCopy.push(bridge)
+  }
+  for (const file of filesToCopy) {
     const dest = join(outDir, file)
     copyFileSync(join(ROOT, 'dist', 'runtime', target, file), dest)
     chmodSync(dest, 0o755)
@@ -87,6 +95,9 @@ for (const target of DELIVERY_TARGETS) {
   }
   packagedRipgrepHashes.set(`package/bin/${target}/${ripgrep}`, ripgrepHashes[`${vendorDir}/${ripgrep}`])
   packagedRuntimePlatforms.set(`package/bin/${target}/${runtime}`, target.split('-')[0])
+  if (CONTAINER_BRIDGE_TARGETS.includes(target) && bridge) {
+    packagedRuntimePlatforms.set(`package/bin/${target}/${bridge}`, target.split('-')[0])
+  }
 }
 
 // Only publish an archive after every delivery check has passed.
@@ -207,7 +218,7 @@ try {
     renameSync(join(staged, file), join(DELIVERY_DIR, file))
   }
   const deliveredTgzPath = join(DELIVERY_DIR, tgzName)
-  if (updateElectronLockIntegrity(ROOT, sdkVersion, deliveredTgzPath, { onlyIfMissing: bump === null })) {
+  if (updateElectronLockIntegrity(ROOT, sdkVersion, deliveredTgzPath)) {
     console.log('Updated examples/electron/package-lock.json integrity for', tgzName)
   }
 

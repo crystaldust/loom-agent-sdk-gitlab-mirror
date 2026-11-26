@@ -16,7 +16,7 @@ function getModuleDir(): string {
   }
 }
 
-function resolveDefaultPackageRoot(): string {
+export function resolveDefaultPackageRoot(): string {
   const moduleDir = getModuleDir()
   return basename(moduleDir) === 'src' ? resolve(moduleDir, '..') : resolve(moduleDir, '..', '..')
 }

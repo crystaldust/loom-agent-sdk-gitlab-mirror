@@ -17,6 +17,7 @@ import type { HookCallbackMatcher } from 'src/types/hooks.js'
 // (rule only checks ./ and / prefixes); explicit disable documents intent.
 // eslint-disable-next-line custom-rules/bootstrap-isolation
 import { randomUUID } from 'src/utils/crypto.js'
+import { normalizeFilesystemPath } from 'src/utils/envUtils.js'
 // eslint-disable-next-line custom-rules/bootstrap-isolation
 import { currentThreadId } from './threadContext.js'
 import type { ModelSetting } from 'src/utils/model/model.js'
@@ -276,10 +277,10 @@ function getInitialState(): State {
   ) {
     const rawCwd = cwd()
     try {
-      resolvedCwd = realpathSync(rawCwd).normalize('NFC')
+      resolvedCwd = normalizeFilesystemPath(realpathSync(rawCwd))
     } catch {
       // File Provider EPERM on CloudStorage mounts (lstat per path component).
-      resolvedCwd = rawCwd.normalize('NFC')
+      resolvedCwd = normalizeFilesystemPath(rawCwd)
     }
   }
   const state: State = {
@@ -502,10 +503,10 @@ export function createThreadState(threadId: string, overrides: Partial<State> = 
   Object.assign(fresh, overrides)
   // 项目身份（originalCwd/projectRoot）锚定到本 thread 的 cwd——绝不继承 daemon 启动 cwd。app-server 池按
   // 非 cwd 键复用 daemon（design §10/D6，同一 daemon 服务不同 cwd 的 thread），若走全局继承，第二个不同 cwd 的
-  // thread 会从错误项目加载 LOOM/CLAUDE.md / settings / sessionStorage / hooks（Codex !303）。NFC 归一对齐
-  // setCwdState/setOriginalCwd/setProjectRoot。未带 cwd override 时回落 getInitialState() 的 daemon 进程 cwd。
+  // thread 会从错误项目加载 LOOM/CLAUDE.md / settings / sessionStorage / hooks（Codex !303）。路径处理与
+  // setCwdState/setOriginalCwd/setProjectRoot 一致。未带 cwd override 时回落 getInitialState() 的 daemon 进程 cwd。
   if (overrides.cwd !== undefined) {
-    const projectCwd = overrides.cwd.normalize('NFC')
+    const projectCwd = normalizeFilesystemPath(overrides.cwd)
     fresh.cwd = projectCwd
     fresh.originalCwd = projectCwd
     fresh.projectRoot = projectCwd
@@ -603,7 +604,7 @@ export function getProjectRoot(): string {
 }
 
 export function setOriginalCwd(cwd: string): void {
-  activeState().originalCwd = cwd.normalize('NFC')
+  activeState().originalCwd = normalizeFilesystemPath(cwd)
 }
 
 /**
@@ -611,7 +612,7 @@ export function setOriginalCwd(cwd: string): void {
  * call this — skills/history should stay anchored to where the session started.
  */
 export function setProjectRoot(cwd: string): void {
-  activeState().projectRoot = cwd.normalize('NFC')
+  activeState().projectRoot = normalizeFilesystemPath(cwd)
 }
 
 export function getCwdState(): string {
@@ -619,7 +620,7 @@ export function getCwdState(): string {
 }
 
 export function setCwdState(cwd: string): void {
-  activeState().cwd = cwd.normalize('NFC')
+  activeState().cwd = normalizeFilesystemPath(cwd)
 }
 
 export function getDirectConnectServerUrl(): string | undefined {
@@ -1039,35 +1040,35 @@ export function setMeter(
   activeState().meter = meter
 
   // Initialize all counters using the provided factory
-  activeState().sessionCounter = createCounter('claude_code.session.count', {
+  activeState().sessionCounter = createCounter('loom.session.count', {
     description: 'Count of CLI sessions started',
   })
-  activeState().locCounter = createCounter('claude_code.lines_of_code.count', {
+  activeState().locCounter = createCounter('loom.lines_of_code.count', {
     description:
       "Count of lines of code modified, with the 'type' attribute indicating whether lines were added or removed",
   })
-  activeState().prCounter = createCounter('claude_code.pull_request.count', {
+  activeState().prCounter = createCounter('loom.pull_request.count', {
     description: 'Number of pull requests created',
   })
-  activeState().commitCounter = createCounter('claude_code.commit.count', {
+  activeState().commitCounter = createCounter('loom.commit.count', {
     description: 'Number of git commits created',
   })
-  activeState().costCounter = createCounter('claude_code.cost.usage', {
+  activeState().costCounter = createCounter('loom.cost.usage', {
     description: `Cost of the ${LOOM_PRODUCT_NAME} session`,
     unit: 'USD',
   })
-  activeState().tokenCounter = createCounter('claude_code.token.usage', {
+  activeState().tokenCounter = createCounter('loom.token.usage', {
     description: 'Number of tokens used',
     unit: 'tokens',
   })
   activeState().codeEditToolDecisionCounter = createCounter(
-    'claude_code.code_edit_tool.decision',
+    'loom.code_edit_tool.decision',
     {
       description:
         'Count of code editing tool permission decisions (accept/reject) for Edit, Write, and NotebookEdit tools',
     },
   )
-  activeState().activeTimeCounter = createCounter('claude_code.active_time.total', {
+  activeState().activeTimeCounter = createCounter('loom.active_time.total', {
     description: 'Total active time in seconds',
     unit: 's',
   })
@@ -1320,7 +1321,7 @@ export function setAllowedSettingSources(sources: SettingSource[]): void {
 
 export function preferThirdPartyAuthentication(): boolean {
   // IDE extension should behave as 1P for authentication reasons.
-  return getIsNonInteractiveSession() && activeState().clientType !== 'claude-vscode'
+  return getIsNonInteractiveSession() && activeState().clientType !== 'loom-vscode'
 }
 
 export function setInlinePlugins(plugins: Array<string>): void {

@@ -4,6 +4,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { isWorkspaceBindingInScope } from './container/workspaceBinding.js'
 import { AgentSdkError, mapRuntimeErrorCode, scrubApiKey } from './errors.js'
 import {
   ACCOUNT_KEY_PATTERN,
@@ -15,6 +16,7 @@ import {
   type InternalSdkDeps,
   PROJECT_KEY_PATTERN,
   resolveAccountKeyFromUserId,
+  resolveReadOnlyStoragePaths,
   SDK_USERS_DIR_NAME,
   type SdkStoragePaths,
   SESSION_ID_PATTERN,
@@ -213,11 +215,10 @@ export async function listPersistedSessions(
   const accountKey = resolveAccountKeyFromUserId(options?.userId)
   const cursor = options?.cursor !== undefined ? decodeListCursor(options.cursor, accountKey) : undefined
 
-  const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, true, 'session_recovery_failed')
-  if (!realHomeDir) {
+  const sdkPaths = resolveReadOnlyStoragePaths(internalDeps, accountKey, 'session_recovery_failed')
+  if (!sdkPaths) {
     return { sessions: [], nextCursor: null }
   }
-  const sdkPaths = deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
   const candidateCountBySessionId = new Map<string, number>()
   const validBySessionId = new Map<string, PersistedSessionSummary>()
 
@@ -267,6 +268,8 @@ export async function listPersistedSessions(
       const filePath = join(projectDir, fileName)
       let fd: number | undefined
       try {
+        if (internalDeps?.historyWorkspaceBinding &&
+          !isWorkspaceBindingInScope(sdkPaths, candidateId, internalDeps.historyWorkspaceBinding)) continue
         const opened = openValidatedJournalHandle(filePath, candidateId, dirName, sdkPaths.accountKey)
         fd = opened.fd
         validBySessionId.set(candidateId, {
@@ -410,11 +413,14 @@ export async function readSessionMessages(
   const limitTurns = validateHistoryLimitTurns(options.limitTurns)
   const beforeCursor = options.before !== undefined ? decodeMessagesCursor(options.before) : undefined
 
-  const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, true, 'session_recovery_failed')
-  if (!realHomeDir) {
+  const sdkPaths = resolveReadOnlyStoragePaths(internalDeps, accountKey, 'session_recovery_failed')
+  if (!sdkPaths) {
     throw new AgentSdkError('session_not_found', `No persisted session "${sessionId}" found`)
   }
-  const sdkPaths = deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
+  if (internalDeps?.historyWorkspaceBinding &&
+    !isWorkspaceBindingInScope(sdkPaths, sessionId, internalDeps.historyWorkspaceBinding)) {
+    throw new AgentSdkError('session_not_found', `No persisted session "${sessionId}" found`)
+  }
   return readAccountSessionMessages(sdkPaths, sessionId, limitTurns, { beforeCursor })
 }
 
@@ -653,9 +659,10 @@ export async function hasPersistedSessionState(
   }
   const sessionId = validateSessionIdInput(options.sessionId)
   const accountKey = resolveAccountKeyFromUserId(options.userId)
-  const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, true, 'session_recovery_failed')
-  if (!realHomeDir) return false
-  const sdkPaths = deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
+  const sdkPaths = resolveReadOnlyStoragePaths(internalDeps, accountKey, 'session_recovery_failed')
+  if (!sdkPaths) return false
+  if (internalDeps?.historyWorkspaceBinding &&
+    !isWorkspaceBindingInScope(sdkPaths, sessionId, internalDeps.historyWorkspaceBinding)) return false
   const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
   if (!match) return false
 
@@ -777,4 +784,42 @@ export function inspectJournalRunForRecovery(
       }
     }
   }
+}
+
+export function inspectLatestJournalRunBySessionId(
+  sdkPaths: SdkStoragePaths,
+  sessionId: string,
+  runId: string,
+  expectedLogId?: string,
+): JournalRunInspection {
+  if (expectedLogId) {
+    return inspectJournalRunForRecovery(sdkPaths, sessionId, expectedLogId, runId)
+  }
+  let match: JournalLocation | null
+  try {
+    match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
+  } catch {
+    return { foundJournal: false, matchingLog: false, hasTurnStarted: false }
+  }
+  if (!match) {
+    return { foundJournal: false, matchingLog: false, hasTurnStarted: false }
+  }
+  let fd: number | undefined
+  let logId: string | undefined
+  try {
+    const opened = openValidatedJournalHandle(match.journalPath, sessionId, match.projectKey, sdkPaths.accountKey)
+    fd = opened.fd
+    logId = opened.header.logId
+  } catch {
+    return { foundJournal: true, matchingLog: false, hasTurnStarted: false }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+  return inspectJournalRunForRecovery(sdkPaths, sessionId, logId, runId)
 }

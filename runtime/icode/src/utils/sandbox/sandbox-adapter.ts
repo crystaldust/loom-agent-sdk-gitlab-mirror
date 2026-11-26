@@ -551,7 +551,7 @@ function isPlatformInEnabledList(): boolean {
  * This checks the user's enabled setting, platform support, and enabledPlatforms restriction
  */
 function isSandboxingEnabled(): boolean {
-  if (!isSupportedPlatform()) {
+  if (!isSupportedPlatform() || !getSandboxEnabledSetting()) {
     return false
   }
 
@@ -564,7 +564,7 @@ function isSandboxingEnabled(): boolean {
     return false
   }
 
-  return getSandboxEnabledSetting()
+  return true
 }
 
 /**

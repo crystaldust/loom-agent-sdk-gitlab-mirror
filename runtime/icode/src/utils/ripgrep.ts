@@ -164,10 +164,19 @@ export class RipgrepTimeoutError extends Error {
   }
 }
 
+function getRipgrepTimeoutMs(): number {
+  // WSL filesystem reads can be substantially slower than native reads.
+  const defaultTimeout = getPlatform() === 'wsl' ? 60_000 : 20_000
+  if (isDirectProviderMode()) return defaultTimeout
+  const seconds = parseInt(process.env.LOOM_GLOB_TIMEOUT_SECONDS || '', 10)
+  return seconds > 0 ? seconds * 1000 : defaultTimeout
+}
+
 function ripGrepRaw(
   args: string[],
   target: string,
   abortSignal: AbortSignal,
+  timeout: number,
   callback: (
     error: ExecFileException | null,
     stdout: string,
@@ -184,12 +193,6 @@ function ripGrepRaw(
   // Use single-threaded mode only if explicitly requested for this call's retry
   const threadArgs = singleThread ? ['-j', '1'] : []
   const fullArgs = [...rgArgs, ...threadArgs, ...args, target]
-  // Allow timeout to be configured via env var (in seconds), otherwise use platform defaults
-  // WSL has severe performance penalty for file reads (3-5x slower on WSL2)
-  const defaultTimeout = getPlatform() === 'wsl' ? 60_000 : 20_000
-  const parsedSeconds =
-    parseInt(process.env.LOOM_GLOB_TIMEOUT_SECONDS || '', 10) || 0
-  const timeout = parsedSeconds > 0 ? parsedSeconds * 1000 : defaultTimeout
 
   // For embedded ripgrep, use spawn with argv0 (execFile doesn't support argv0 properly)
   if (argv0) {
@@ -231,7 +234,9 @@ function ripGrepRaw(
     // escalate to SIGKILL which cannot be caught or ignored.
     // On Windows, child.kill('SIGTERM') throws; use default signal.
     let killTimeoutId: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
     const timeoutId = setTimeout(() => {
+      timedOut = true
       if (process.platform === 'win32') {
         child.kill()
       } else {
@@ -248,7 +253,7 @@ function ripGrepRaw(
       settled = true
       clearTimeout(timeoutId)
       clearTimeout(killTimeoutId)
-      if (code === 0 || code === 1) {
+      if (!timedOut && (code === 0 || code === 1)) {
         // 0 = matches found, 1 = no matches (both are success)
         callback(null, stdout, stderr)
       } else {
@@ -257,6 +262,7 @@ function ripGrepRaw(
         )
         error.code = code ?? undefined
         error.signal = signal ?? undefined
+        error.killed = timedOut
         callback(error, stdout, stderr)
       }
     })
@@ -401,6 +407,17 @@ export async function ripGrepStream(
   })
 }
 
+function readRipgrepOutput(stdout: string, complete: boolean): string[] {
+  if (isDirectProviderMode()) {
+    // Separate the records without removing spaces from a filename or match.
+    const lines = stdout.split(process.platform === 'win32' ? /\r?\n/ : '\n')
+    if (!complete) lines.pop()
+    return lines.filter(Boolean)
+  }
+  const lines = stdout.trim().split('\n').map(line => line.replace(/\r$/, '')).filter(Boolean)
+  return complete ? lines : lines.slice(0, -1)
+}
+
 export async function ripGrep(
   args: string[],
   target: string,
@@ -414,26 +431,37 @@ export async function ripGrep(
   })
 
   return new Promise((resolve, reject) => {
+    const timeout = getRipgrepTimeoutMs()
+    const deadline = performance.now() + timeout
+    const failTimeout = (lines: string[]): void => {
+      reject(new RipgrepTimeoutError(
+        `Ripgrep search timed out after ${timeout / 1000} seconds. The search may have matched files but did not complete in time. Try searching a more specific path or pattern.`,
+        lines,
+      ))
+    }
     const handleResult = (
       error: ExecFileException | null,
       stdout: string,
       stderr: string,
       isRetry: boolean,
     ): void => {
+      if (abortSignal.aborted || error?.code === 'ABORT_ERR') {
+        reject(abortSignal.reason ?? error)
+        return
+      }
       // Success case
       if (!error) {
-        resolve(
-          stdout
-            .trim()
-            .split('\n')
-            .map(line => line.replace(/\r$/, ''))
-            .filter(Boolean),
-        )
+        resolve(readRipgrepOutput(stdout, true))
         return
       }
 
+      const isBufferOverflow = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+      // execFile sets killed for its own timeout, whereas a child that exits
+      // on a signal outside our control is a process failure.
+      const isTimeout = error.killed === true && !isBufferOverflow
+
       // Exit code 1 is normal "no matches"
-      if (error.code === 1) {
+      if (error.code === 1 && !isTimeout) {
         resolve([])
         return
       }
@@ -450,7 +478,12 @@ export async function ripGrep(
       // Note: We only use -j 1 for this specific retry, not for future calls.
       // Persisting single-threaded mode globally caused timeouts on large repos
       // where EAGAIN was just a transient startup error.
-      if (!isRetry && isEagainError(stderr)) {
+      if (!isRetry && !isTimeout && !isBufferOverflow && isEagainError(stderr)) {
+        const remaining = Math.floor(deadline - performance.now())
+        if (remaining <= 0) {
+          failTimeout(readRipgrepOutput(stdout, false))
+          return
+        }
         logForDebugging(
           `rg EAGAIN error detected, retrying with single-threaded mode (-j 1)`,
         )
@@ -459,6 +492,7 @@ export async function ripGrep(
           args,
           target,
           abortSignal,
+          remaining,
           (retryError, retryStdout, retryStderr) => {
             handleResult(retryError, retryStdout, retryStderr, true)
           },
@@ -467,55 +501,43 @@ export async function ripGrep(
         return
       }
 
-      // For all other errors, try to return partial results if available
-      const hasOutput = stdout && stdout.trim().length > 0
-      const isTimeout =
-        error.signal === 'SIGTERM' ||
-        error.signal === 'SIGKILL' ||
-        error.code === 'ABORT_ERR'
-      const isBufferOverflow =
-        error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-
-      let lines: string[] = []
-      if (hasOutput) {
-        lines = stdout
-          .trim()
-          .split('\n')
-          .map(line => line.replace(/\r$/, ''))
-          .filter(Boolean)
-        // Drop last line for timeouts and buffer overflow - it may be incomplete
-        if (lines.length > 0 && (isTimeout || isBufferOverflow)) {
-          lines = lines.slice(0, -1)
-        }
+      if (!isTimeout && !isBufferOverflow) {
+        const status = typeof error.code === 'number'
+          ? `exit code ${error.code}`
+          : error.code ?? error.signal ?? 'unknown status'
+        // ripgrep stderr and execFile errors can echo patterns and local paths.
+        const detail = stderr.startsWith('rg: regex parse error:')
+          ? ' Invalid regular expression.'
+          : stderr.startsWith('rg: error parsing glob ')
+            ? ' Invalid glob pattern.'
+            : ''
+        const failure = new Error(`Ripgrep search failed (${status}).${detail}`)
+        if (error.code !== 2) logError(failure)
+        reject(failure)
+        return
       }
+
+      // Timeouts and output limits can leave complete matches before a torn tail.
+      const lines = readRipgrepOutput(stdout, false)
 
       logForDebugging(
-        `rg error (signal=${error.signal}, code=${error.code}, stderr: ${stderr}), ${lines.length} results`,
+        `rg error (signal=${error.signal}, code=${error.code}), ${lines.length} partial results`,
       )
 
-      // code 2 = ripgrep usage error (already handled); ABORT_ERR = caller
-      // explicitly aborted (not an error, just a cancellation — interactive
-      // callers may abort on every keystroke-after-debounce).
-      if (error.code !== 2 && error.code !== 'ABORT_ERR') {
-        logError(error)
+      if (isTimeout && (isDirectProviderMode() || lines.length === 0)) {
+        failTimeout(lines)
+        return
       }
 
-      // If we timed out with no results, throw an error so Claude knows the search
-      // didn't complete rather than thinking there were no matches
-      if (isTimeout && lines.length === 0) {
-        reject(
-          new RipgrepTimeoutError(
-            `Ripgrep search timed out after ${getPlatform() === 'wsl' ? 60 : 20} seconds. The search may have matched files but did not complete in time. Try searching a more specific path or pattern.`,
-            lines,
-          ),
-        )
+      if (isBufferOverflow && lines.length === 0) {
+        reject(new Error('Ripgrep search exceeded the output limit. Try a narrower search.'))
         return
       }
 
       resolve(lines)
     }
 
-    ripGrepRaw(args, target, abortSignal, (error, stdout, stderr) => {
+    ripGrepRaw(args, target, abortSignal, timeout, (error, stdout, stderr) => {
       handleResult(error, stdout, stderr, false)
     })
   })

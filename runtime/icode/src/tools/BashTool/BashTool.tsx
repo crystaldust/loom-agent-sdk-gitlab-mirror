@@ -6,6 +6,8 @@ import type { CanUseToolFn } from '../../types/canUseTool.js';
 import type { AppState } from 'src/state/AppState.js';
 import { z } from 'zod/v4';
 import { getKairosActive } from '../../bootstrap/state.js';
+import { currentThreadId } from '../../bootstrap/threadContext.js';
+import { recordDirectProviderToolExecution } from '../../cli/directProviderState.js';
 import { TOOL_SUMMARY_MAX_LENGTH } from '../../constants/toolLimits.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from '../../services/analytics/index.js';
 import { notifyVscodeFileUpdated } from '../../services/mcp/vscodeSdkMcp.js';
@@ -20,6 +22,7 @@ import { extractClaudeCodeHints } from '../../utils/claudeCodeHints.js';
 import { captureBeforeWrite, captureSucceeded } from '../../services/sessionChanges/toolCapture.js';
 import { logError } from '../../utils/log.js';
 import { detectCodeIndexingFromCommand } from '../../utils/codeIndexing.js';
+import { isDirectProviderMode } from '../../utils/directProviderMode.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
 import { isENOENT, ShellError } from '../../utils/errors.js';
 import { detectFileEncoding, detectLineEndings, getFileModificationTime, writeTextContent } from '../../utils/file.js';
@@ -229,7 +232,9 @@ const isBackgroundTasksDisabled =
 isEnvTruthy(process.env.LOOM_DISABLE_BACKGROUND_TASKS);
 const fullInputSchema = lazySchema(() => z.strictObject({
   command: z.string().describe('The command to execute'),
-  timeout: semanticNumber(z.number().optional()).describe(`Optional timeout in milliseconds (max ${getMaxTimeoutMs()})`),
+  timeout: semanticNumber((isDirectProviderMode()
+    ? z.number().int().min(1).max(getMaxTimeoutMs())
+    : z.number()).optional()).describe(`Optional timeout in milliseconds (max ${getMaxTimeoutMs()})`),
   description: z.string().optional().describe(`Clear, concise description of what this command does in active voice. Never use words like "complex" or "risk" in the description - just describe what it does.
 
 For simple commands (git, npm, standard CLI tools), keep it brief (5-10 words):
@@ -735,6 +740,9 @@ export const BashTool = buildTool({
       if (result.preSpawnError) {
         throw new Error(result.preSpawnError);
       }
+      if (isDirectProviderMode() && toolUseContext.toolUseId && result.execution) {
+        recordDirectProviderToolExecution(currentThreadId(), toolUseContext.toolUseId, result.execution);
+      }
       if (interpretationResult.isError && !isInterrupt) {
         // stderr is merged into stdout (merged fd); outputWithSbFailures
         // already has the full output. Pass '' for stdout to avoid
@@ -881,7 +889,10 @@ async function* runShellCommand({
     timeout,
     run_in_background
   } = input;
-  const timeoutMs = timeout || getDefaultTimeoutMs();
+  const timeoutMs = isDirectProviderMode() ? timeout ?? getDefaultTimeoutMs() : timeout || getDefaultTimeoutMs();
+  if (isDirectProviderMode() && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > getMaxTimeoutMs())) {
+    throw new Error(`Bash timeout must be an integer between 1 and ${getMaxTimeoutMs()} milliseconds`);
+  }
   let fullOutput = '';
   let lastProgressOutput = '';
   let lastTotalLines = 0;

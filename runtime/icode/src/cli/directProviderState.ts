@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import {
@@ -7,17 +8,30 @@ import {
   realpathCanonical,
   type SdkStoragePaths,
 } from '../../../../src/internalDeps.js'
-import { ModelConfigSchema, type WireModelConfig } from '../../../../src/protocol/v1.js'
+import {
+  ModelConfigSchema,
+  type ArtifactVerifyCandidateFile,
+  type WireModelConfig,
+} from '../../../../src/protocol/v1.js'
 import type { ScannedSkillEntry } from '../../../../src/skillsStore.js'
 import { getWindowsLocalPathIssue } from '../../../../src/windowsLocalPath.js'
+import type { DomainKnowledgeMode } from './domainKnowledge.js'
 import type { ValidationResult } from '../Tool.js'
+import { isDirectProviderMode } from '../utils/directProviderMode.js'
 
-export { getWindowsLocalPathIssue }
+export { getWindowsLocalPathIssue, isDirectProviderMode }
 
 export const DirectProviderModelConfigSchema = ModelConfigSchema
 export type DirectProviderModelConfig = WireModelConfig
 
 export type DirectProviderPersistenceMode = 'disabled' | 'create_or_resume' | 'resume_only'
+
+export interface DirectProviderToolExecutionOutcome {
+  exitCode?: number | null
+  signal?: string | null
+  timedOut?: boolean
+  cancelled?: boolean
+}
 
 export interface DirectProviderThreadState {
   threadId: string
@@ -28,6 +42,7 @@ export interface DirectProviderThreadState {
   realOutputDir?: string
   domainKnowledgeDir?: string
   realDomainKnowledgeDir?: string
+  domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
   realSkillsDirs?: string[]
   activeSkillCatalog?: Map<string, ScannedSkillEntry>
@@ -37,6 +52,8 @@ export interface DirectProviderThreadState {
   lockFile?: string
   artifactsDir?: string
   disablePersistence: boolean
+  verifySubmittedFilesEnabled?: boolean
+  toolExecutionsByUseId: Map<string, DirectProviderToolExecutionOutcome>
   sdkPaths?: SdkStoragePaths
   journalPersistenceFailed?: boolean
   allowedTools?: Set<string>
@@ -47,11 +64,16 @@ export interface DirectProviderThreadState {
   compactionCircuitBreakerNotifiedThisTurn?: boolean
 }
 
-const threadStates = new Map<string, DirectProviderThreadState>()
-
-export function isDirectProviderMode(): boolean {
-  return process.env.LOOM_DIRECT_PROVIDER === '1'
+interface PendingArtifactVerification {
+  threadId: string
+  resolve: (result: { ok: true } | { ok: false; error: string }) => void
+  timer: ReturnType<typeof setTimeout>
 }
+
+const DEFAULT_RUNTIME_ARTIFACT_VERIFY_TIMEOUT_MS = 15_000
+const pendingArtifactVerifications = new Map<string, PendingArtifactVerification>()
+
+const threadStates = new Map<string, DirectProviderThreadState>()
 
 export function isWindowsDirectProviderMode(): boolean {
   return process.platform === 'win32' && isDirectProviderMode()
@@ -103,6 +125,7 @@ export function setDirectProviderThreadState(state: {
   workspaceRoot: string
   outputDir?: string
   domainKnowledgeDir?: string
+  domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
   persistenceMode?: DirectProviderPersistenceMode
   projectKey?: string
@@ -110,6 +133,7 @@ export function setDirectProviderThreadState(state: {
   lockFile?: string
   artifactsDir?: string
   disablePersistence?: boolean
+  verifySubmittedFilesEnabled?: boolean
   allowedTools?: string[]
   modelConfig?: DirectProviderModelConfig
   emit?: (event: Record<string, unknown>) => void
@@ -147,6 +171,7 @@ export function setDirectProviderThreadState(state: {
     realOutputDir,
     domainKnowledgeDir: state.domainKnowledgeDir ? resolve(state.domainKnowledgeDir) : undefined,
     realDomainKnowledgeDir,
+    domainKnowledgeMode: state.domainKnowledgeMode,
     skillsDirs,
     realSkillsDirs,
     persistenceMode,
@@ -155,6 +180,8 @@ export function setDirectProviderThreadState(state: {
     lockFile: state.lockFile ? resolve(state.lockFile) : undefined,
     artifactsDir,
     disablePersistence,
+    verifySubmittedFilesEnabled: state.verifySubmittedFilesEnabled === true,
+    toolExecutionsByUseId: new Map(),
     sdkPaths,
     allowedTools: state.allowedTools ? new Set(state.allowedTools) : undefined,
     modelConfig: state.modelConfig,
@@ -171,6 +198,81 @@ export function getDirectProviderThreadState(threadId?: string): DirectProviderT
 
 export function deleteDirectProviderThreadState(threadId: string): void {
   threadStates.delete(threadId)
+  for (const [reqId, pending] of pendingArtifactVerifications) {
+    if (pending.threadId !== threadId) continue
+    clearTimeout(pending.timer)
+    pendingArtifactVerifications.delete(reqId)
+    pending.resolve({ ok: false, error: 'Session closed before host artifact verification completed' })
+  }
+}
+
+export function recordDirectProviderToolExecution(
+  threadId: string | undefined,
+  toolUseId: string,
+  outcome: DirectProviderToolExecutionOutcome,
+): void {
+  if (!threadId || !toolUseId) return
+  const state = threadStates.get(threadId)
+  if (!state) return
+  state.toolExecutionsByUseId.set(toolUseId, outcome)
+}
+
+export function consumeDirectProviderToolExecution(
+  threadId: string | undefined,
+  toolUseId: string,
+): DirectProviderToolExecutionOutcome | undefined {
+  if (!threadId || !toolUseId) return undefined
+  const state = threadStates.get(threadId)
+  if (!state) return undefined
+  const found = state.toolExecutionsByUseId.get(toolUseId)
+  if (found !== undefined) state.toolExecutionsByUseId.delete(toolUseId)
+  return found
+}
+
+export function requestDirectProviderArtifactVerification(
+  state: DirectProviderThreadState,
+  files: ArtifactVerifyCandidateFile[],
+  timeoutMs = DEFAULT_RUNTIME_ARTIFACT_VERIFY_TIMEOUT_MS,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!state.emit) {
+    return Promise.resolve({ ok: false, error: 'Host artifact verification channel is unavailable' })
+  }
+  const requestId = randomUUID()
+  return new Promise((resolvePromise) => {
+    const timer = setTimeout(() => {
+      pendingArtifactVerifications.delete(requestId)
+      resolvePromise({ ok: false, error: `Host artifact verification timed out after ${timeoutMs}ms` })
+    }, timeoutMs)
+    timer.unref?.()
+    pendingArtifactVerifications.set(requestId, {
+      threadId: state.threadId,
+      resolve: resolvePromise,
+      timer,
+    })
+    state.emit!({
+      type: 'artifact_verify_request',
+      requestId,
+      files,
+    })
+  })
+}
+
+export function resolveDirectProviderArtifactVerification(
+  threadId: string,
+  requestId: string,
+  ok: boolean,
+  error?: string,
+): boolean {
+  const pending = pendingArtifactVerifications.get(requestId)
+  if (!pending || pending.threadId !== threadId) return false
+  clearTimeout(pending.timer)
+  pendingArtifactVerifications.delete(requestId)
+  if (ok) {
+    pending.resolve({ ok: true })
+  } else {
+    pending.resolve({ ok: false, error: error?.trim() || 'Deliverable file rejected by host mount verification' })
+  }
+  return true
 }
 
 export function getActiveDirectProviderModelConfig(threadId?: string): DirectProviderModelConfig | undefined {
@@ -190,7 +292,9 @@ export function isPathInsideRealRoot(candidatePath: string, realRoot: string): b
   return normalizedCandidate === normalizedRootPath || normalizedCandidate.startsWith(normalizedRoot)
 }
 
-export function getProtectedSdkRoots(state?: DirectProviderThreadState): string[] {
+export type ProtectedSdkPathState = Pick<DirectProviderThreadState, 'sdkPaths' | 'artifactsDir' | 'journalFile' | 'lockFile'>
+
+export function getProtectedSdkRoots(state?: ProtectedSdkPathState): string[] {
   const sdkPaths = state?.sdkPaths ?? resolveSdkPathsBestEffort()
   const raw = [
     sdkPaths?.baseSdkProjectsDir,
@@ -212,7 +316,7 @@ export function getProtectedSdkRoots(state?: DirectProviderThreadState): string[
 
 export function isProtectedSdkPath(
   candidatePath: string,
-  state?: DirectProviderThreadState,
+  state?: ProtectedSdkPathState,
 ): boolean {
   const abs = resolve(candidatePath)
   const real = resolveReadCandidateRealpath(abs)

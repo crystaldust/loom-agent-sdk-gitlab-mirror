@@ -10,7 +10,7 @@
 export declare function createAgentSession(options: SessionOptions): Promise<AgentSession>
 ```
 
-`createAgentSession` 按以下严格串行步骤完成本地启动：
+`createAgentSession` 在宿主模式下按以下步骤启动。Docker 模式的目标核验和 Bridge 启动见 [12 Docker 工作区接入](12-docker-workspaces.md)。
 
 ```mermaid
 sequenceDiagram
@@ -48,6 +48,7 @@ sequenceDiagram
 ```ts
 export type SessionPersistenceMode = 'disabled' | 'create_or_resume' | 'resume_only'
 export type SessionPermissionMode = 'default' | 'bypassPermissions'
+export type DomainKnowledgeMode = 'hybrid' | 'strict'
 
 export interface SessionPersistenceState {
   mode: SessionPersistenceMode
@@ -63,32 +64,42 @@ export interface SessionOptions {
   model: ModelConfig
   instructions?: string
   domainKnowledgeDir?: string
+  domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode
   permissionMode?: SessionPermissionMode
+  executionTarget?: ExecutionTarget
+  runtimeTimeouts?: SessionRuntimeTimeouts
+  signal?: AbortSignal
+  onStartupProgress?: (progress: SessionStartupProgress) => void
   onEvent: (event: AgentEvent) => void
 }
 ```
 
 | 字段 | 类型 | 必填 | 校验规则与行为说明 |
 |---|---|---|---|
-| workspaceRoot | string | 是 | 必须非空；路径须已存在且为可读目录（不会自动创建）；内部解析并缓存 realpath 作为工具工作区根；Windows 下禁止 UNC、设备路径及符号链接/联接点 |
+| workspaceRoot | string | 是 | 宿主模式使用已存在的可读目录，Windows 下限制 UNC、设备路径及符号链接或联接点。Docker 模式使用容器内绝对路径，须在已核验的读写绑定挂载内 |
 | model | ModelConfig | 是 | 严格对象校验（拒绝未知多余字段），详见第 3 节 |
 | onEvent | 函数 | 是 | 同步事件回调；SDK 先更新内部状态再投递；内部同步异常被隔离不会中断 Agent，但异步回调异常需宿主自行捕获 |
+| executionTarget | ExecutionTarget | 否 | 省略或 kind 为 host 时在宿主启动。kind 为 docker 时使用指定容器，路径和挂载见第 12 章 |
+| runtimeTimeouts | SessionRuntimeTimeouts | 否 | initializeMs 默认 30000，threadStartMs 默认 10000，resumeMs 默认 30000。打开既有存档使用 resumeMs。可从 60000 至 90000 毫秒试测慢机握手 |
+| signal | AbortSignal | 否 | 在新建或恢复期间取消启动并回收已启动的 Runtime。会话就绪后使用 run 的 signal 或会话取消接口 |
+| onStartupProgress | 函数 | 否 | 启动阶段回调，含 phase、status 和 elapsedMs。阶段超过 5000 毫秒时发送 slow |
 | sessionId | string | 否 | 须匹配 1 至 64 位小写字母、数字、下划线或连字符，且不能为 con/prn/aux/nul/com1-9/lpt1-9 等保留名（全平台拦截）；create_or_resume 与 disabled 省略时自动生成 UUID；resume_only 时必填 |
 | userId | string | 否 | 可选账户隔离标识；须为合法非空非纯空白 Unicode（拒绝孤立代理项、控制/零宽字符、超过 1024 字节），按精确 UTF-8 字节计算 SHA-256 隔离会话存档/锁/产物，同时共享 runtime 目录；详见专题 11 |
 | persistence | SessionPersistenceMode | 否 | 可选 create_or_resume（默认）、resume_only 或 disabled |
 | permissionMode | SessionPermissionMode | 否 | 可选 default（默认，目录外读写与 Bash 逐次审批）或 bypassPermissions（常规文件读写与 Bash 免审；但提问、safetyCheck 敏感路径、只读目录与 ~/.loom 保护仍生效，POSIX root 无 IS_SANDBOX=1 自动降级）；详见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
 | domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
+| domainKnowledgeMode | DomainKnowledgeMode | 否 | 可选 hybrid（默认，知识库未命中时声明缺失后再用通用知识补充）或 strict（领域问题未命中时明确说明缺失并拒绝凭通用知识推测）；未配置 domainKnowledgeDir 时传入抛出 invalid_config，详见第 08 章 |
 | skillsDirs | string[] | 否 | 1 至 16 个显式只读技能目录（先声明优先、同 realpath 去重）；格式错抛 invalid_config，目录异常或指向受保护 ~/.loom 抛 skills_unavailable；配置后开放 Skill 工具、input.skill 触发与 listSkills，详见第 08 章 |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要
 
-SDK 默认从操作系统当前账户主目录解析固定存储路径，忽略外部 `LOOM_CONFIG_DIR`：
+宿主模式从操作系统当前账户主目录解析存储路径，忽略外部 `LOOM_CONFIG_DIR`。Docker 模式使用容器的状态目录及工作区绑定，见 [12 历史、续聊与删除](12-docker-workspaces.md#4-历史续聊与删除)。
 
 | 模式 | 存档不存在时行为 | 存档已存在时行为 | 典型使用场景 |
 |---|---|---|---|
@@ -113,6 +124,7 @@ export interface ModelConfig {
   maxContextTokens: number
   maxOutputTokens: number
   requestTimeoutMs?: number
+  timeouts?: ModelTimeouts
 }
 ```
 
@@ -126,17 +138,29 @@ export interface ModelConfig {
 | apiKey | string | 是 | 裁剪后非空字符串；仅通过 stdin 管道注入 Runtime 内存，出站请求同时设置 x-api-key 与 Authorization: Bearer |
 | maxContextTokens | number | 是 | 正整数（int > 0）；显式覆写上下文窗口预算与压缩阈值基准 |
 | maxOutputTokens | number | 是 | 正整数（int > 0）；SDK 仅校验正整数，配置时应小于 maxContextTokens 且不超过网关单次输出上限（DeepSeek 常见上限为 8192） |
-| requestTimeoutMs | number | 否 | 若传入须为正整数（int > 0）；一旦传值会同时覆盖单次 HTTP 等待、流式首字节 TTFB 与流空闲看门狗为同一值；省略时 HTTP 客户端默认 600000 ms，流式 TTFB 与流空闲看门狗均默认 330000 ms |
+| requestTimeoutMs | number | 否 | 通用客户端超时及流式响应头、流空闲的兼容覆盖值。省略时通用客户端默认 600000 毫秒，流式响应头和流空闲默认各 330000 毫秒 |
+| timeouts | ModelTimeouts | 否 | 分别设置响应头、首个有效内容、流空闲与自动重试预算 |
 
-> 特别提醒：`requestTimeoutMs` 约束的是**单次请求等待**和**相邻有效 SSE 帧空闲窗口**，不是整轮 Run 的总耗时上限。一轮 Run 可包含多轮工具往返，其中**每次模型调用**默认允许最多 2 次错误重试（即单次调用最多 3 次尝试；另有流式复读与 `max_output_tokens` 续写等独立恢复）。另外如果显式传入 `requestTimeoutMs: 180000`，HTTP 等待和流空闲超时都会从默认 600s / 330s 缩至 180s。
+所有超时值为 1 到 2147483647 的整数毫秒。显式 `timeouts` 字段优先于同阶段兼容值。每次模型逻辑调用按以下阶段计时。
+
+| 字段 | 范围 |
+|---|---|
+| responseHeadersMs | 每次 HTTP 发送后等待响应头 |
+| firstContentMs | 从该逻辑调用首次发送到首个有效文本或工具内容，涵盖首内容之前的重试 |
+| streamIdleMs | SSE 流内等待有效内容的间隔，纯元事件不会刷新显式配置的窗口 |
+| retryBudgetMs | 逻辑调用的自动重试预算，覆盖重试退避和发起重试后的首内容等待。Retry-After 超出剩余预算时结束重试 |
+
+一轮 Run 可以包含多次模型调用、工具和人工交互。宿主可按业务使用 `run(input, { signal })` 发起整轮取消，或通过 `cancel()` 和 `dispose()` 处理超时。
 
 ### 3.2 直连请求行为保证
 
 为了安全适配 DeepSeek 等 Anthropic Messages 兼容网关，SDK 对出站模型请求强制执行以下策略（宿主无需额外传参）：
 
-- **禁用 Thinking 与非标字段**：请求体不发送 `thinking`、顶层 `session_id`、额外扩展 body 与实验性 beta header；工具定义仅发送标准 `name`、`description`、`input_schema`，防止网关因 `Extra inputs are not permitted` 报错。
+- **禁用 Thinking**：直连 DeepSeek 官方 Anthropic 根地址 `https://api.deepseek.com/anthropic` 时，生成请求发送 `thinking: { type: 'disabled' }` 以关闭服务端默认的思考模式。其他兼容端点的生成请求省略 `thinking`。
+- **精简请求字段**：请求体省略顶层 `session_id`、额外扩展 body 与实验性 beta header。工具定义仅发送标准 `name`、`description`、`input_schema`，防止网关因 `Extra inputs are not permitted` 报错。
 - **单模型锁定**：主回复、摘要压缩与内部分类全部使用同一 `model.model`，不会回退外部硬编码别名。
-- **强制流式 `message_stop` 必达**：禁用半途降级非流式重试；若流未收到 `message_stop` 即关闭，直接失败并映射为 `stream_interrupted`。
+- **校验流式结束帧与空响应自愈**：已打开的内容块全部关闭后，`message_stop` 立即结束流。提前断开或结束时仍有未关闭的块会报 `stream_interrupted`，流空闲超时报 `model_timeout`。内容已开始交付时保留已收到的输出，结束本轮请求。若模型在非纯结构化 `submit_result` 收尾时返回不含任何可见正文的 `end_turn`（0 内容块、纯空白文本或仅思考块），Runtime 自动清理空块并触发 1 次 `recovering_output` 续轮恢复；仍为空时按 fail-closed 报 `stream_interrupted`，绝不静默成功。SDK 始终使用流式请求。
+- **固定请求错误直接返回**：HTTP 401 返回 `model_auth_error`，HTTP 413 返回 `context_length_exceeded`。两种响应均只请求一次。
 - **禁用隐式项目记忆**：不读取工作区 `CLAUDE.md`、个人记忆与自动遥测；所有业务规则必须显式通过 `instructions`、`domainKnowledgeDir` 或 `skillsDirs` 传入。
 
 ## 4. 子进程环境隔离与目录规划

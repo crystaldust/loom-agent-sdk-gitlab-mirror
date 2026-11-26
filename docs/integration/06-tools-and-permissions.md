@@ -34,7 +34,7 @@
 | submit_result | 自动执行并内部校验 | 自动执行并内部校验 | 校验 JSON 可序列化与文件在允许目录内存在，无磁盘写入副作用 |
 
 > 关于 Bash 安全边界的严肃声明：
-> 一旦宿主用户对某次 `Bash` 审批返回 `allow`（或会话启用了 `bypassPermissions` 免审批模式），Runtime 会在本机操作系统直接执行该 shell 命令（**不提供操作系统级容器或虚拟沙箱隔离**）。行业目录对 `Read`/`Edit`/`Write` 工具的只读守卫**不能**隔离已执行的 `Bash` 子进程自身的系统调用。因此，在 `default` 模式下宿主 UI 应醒目展示 `input.command`；**仅在宿主运行环境自身受控或处于容器隔离内时，才建议开启 `bypassPermissions`**。
+> 获准的 `Bash` 在 Runtime 所在环境执行。宿主模式直接使用本机操作系统，Docker 模式使用指定容器的用户与挂载边界。文件工具的只读守卫不限制 Bash 子进程的系统调用，资料与 SDK 资源的容器挂载应设置相应权限。按需审批时，宿主 UI 应展示完整的 `input.command`。容器的 root 降级和可信沙箱配置见 [12 Docker 工作区接入](12-docker-workspaces.md)。
 
 ### 2.1 `permissionMode`：`default` 与 `bypassPermissions` 边界说明
 
@@ -69,7 +69,7 @@
 
 ## 4. 内置工具 Schema 与可见输出边界
 
-> 关键说明：宿主在 `AgentEvent`（`tool.started.input` / `interaction.requested.interaction.input`）中能拿到工具**完整入参**，而在 `tool.completed` 中**只能拿到截断至前 1000 字符的纯文本 `outputPreview`**。各工具在 Runtime 内部使用的结构化结果对象（例如 `Edit.structuredPatch`、`Write.originalFile`、`Read` 的 `text`/`image` 对象）**不会**通过事件流透出给宿主；前端如需展示 diff 预览，应直接基于 `input.old_string` / `input.new_string` / `input.content` 自行计算。
+> 宿主通过 `tool.started.input` 或审批事件取得工具完整入参，通过 `tool.completed.outputPreview` 展示最长 1000 字符的输出预览。Bash 的 `tool.completed.execution` 可提供结构化退出信息。工具内部对象如 `Edit.structuredPatch` 和 `Write.originalFile` 仅供 Runtime 使用，前端可基于工具入参生成 diff 预览。
 
 ### 4.1 `Read` — 读取文件、图像、PDF 与 Notebook
 
@@ -97,7 +97,7 @@
 
 ### 4.3 `Grep` — 基于同级 `rg` 的正则内容检索
 
-依赖 Runtime 同级目录下静态 `rg`（带 `--no-config` 隔离用户配置文件），默认单次检索超时 `20 秒`（WSL 下 `60 秒`），输出缓冲区上限 `20 MB`。
+依赖 Runtime 同级目录下静态 `rg`，并使用 `--no-config` 隔离用户配置。一次检索含瞬时进程错误重试，共用 20 秒预算（WSL 为 60 秒）。输出缓冲区上限为 20 MB。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -144,7 +144,7 @@
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | command | string | 是 | 要执行的前台 Shell 命令 |
-| timeout | number | 否 | 可选超时（毫秒）；默认 120000 ms（2 分钟），最大 600000 ms（10 分钟） |
+| timeout | number | 否 | 正整数毫秒，默认 120000，上限 600000。超出范围会在进入审批前拒绝 |
 | description | string | 否 | 简明动作描述（宿主可用于审批卡片辅助说明） |
 | dangerouslyDisableSandbox | boolean | 否 | 历史参数保留（直连 SDK 本身无沙箱，default 模式下每次执行均受宿主审批守卫） |
 

@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ConfiguredSessionState, SessionStartInput } from './main'
+import type { ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, SessionStartInput, SettingsUpdate } from './main'
+import type { DemoTurn } from './result-history'
+import type { DiagramView } from './app-design'
+import type { DialogAction, ProjectLocator } from './host-actions'
+import type { HostActionPreview, ProjectResolution } from './host-catalog'
 import type {
-  AgentEvent,
   InteractionResponse,
   PersistedSessionSummary,
-  PersistedTurn,
   ResponseReceipt,
   RunInput,
   RunResult,
@@ -14,7 +16,7 @@ import type {
 
 contextBridge.exposeInMainWorld('agentChat', {
   bootstrap: () => ipcRenderer.invoke('agent:bootstrap'),
-  saveSettings: (config: Partial<Pick<SessionStartInput, 'baseUrl' | 'model' | 'apiKey' | 'workspaceRoot' | 'domainKnowledgeDir' | 'skillsDirs'>>):
+  saveSettings: (config: SettingsUpdate):
     Promise<{ hasSavedApiKey: boolean; apiKeyMask: string }> =>
     ipcRenderer.invoke('agent:saveSettings', config),
   configure: (config: SessionStartInput): Promise<ConfiguredSessionState> =>
@@ -22,6 +24,11 @@ contextBridge.exposeInMainWorld('agentChat', {
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
   send: (input: string | RunInput): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
+  resolveProject: (locator: ProjectLocator, userId?: string): Promise<ProjectResolution> =>
+    ipcRenderer.invoke('demo:resolveProject', locator, userId),
+  previewHostAction: (action: DialogAction, userId?: string): Promise<HostActionPreview> =>
+    ipcRenderer.invoke('demo:previewHostAction', action, userId),
+  saveDiagramPng: (view: DiagramView, png: Uint8Array): Promise<boolean> => ipcRenderer.invoke('agent:saveDiagramPng', view, png),
   run: (input: string | RunInput): Promise<RunResult> => ipcRenderer.invoke('agent:run', input),
   respond: (response: InteractionResponse): Promise<ResponseReceipt> =>
     ipcRenderer.invoke('agent:respond', response),
@@ -38,15 +45,20 @@ contextBridge.exposeInMainWorld('agentChat', {
     userId?: string
     before?: string
     limitTurns?: number
-  }): Promise<{ turns: PersistedTurn[]; nextCursor: string | null }> =>
+  }): Promise<{ turns: DemoTurn[]; nextCursor: string | null }> =>
     ipcRenderer.invoke('agent:getSessionMessages', options),
   hasPersistedSession: (options: { sessionId: string; userId?: string }): Promise<boolean> =>
     ipcRenderer.invoke('agent:hasPersistedSession', options),
   deletePersistedSession: (options: { sessionId: string; userId?: string }): Promise<boolean> =>
     ipcRenderer.invoke('agent:deletePersistedSession', options),
-  onEvent: (listener: (event: AgentEvent) => void): (() => void) => {
-    const handler = (_evt: unknown, event: AgentEvent) => listener(event)
+  onEvent: (listener: (event: DemoAgentEvent) => void): (() => void) => {
+    const handler = (_evt: unknown, event: DemoAgentEvent) => listener(event)
     ipcRenderer.on('agent:event', handler)
     return () => ipcRenderer.removeListener('agent:event', handler)
+  },
+  onStartupProgress: (listener: (event: DemoStartupProgress) => void): (() => void) => {
+    const handler = (_evt: unknown, event: DemoStartupProgress) => listener(event)
+    ipcRenderer.on('agent:startup-progress', handler)
+    return () => ipcRenderer.removeListener('agent:startup-progress', handler)
   },
 })

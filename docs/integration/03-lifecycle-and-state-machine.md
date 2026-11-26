@@ -172,8 +172,8 @@ stateDiagram-v2
 | lifecycle | 含义 | 可调用操作 | 宿主处理建议 |
 |---|---|---|---|
 | ready | 会话可用且子进程健康（持久化若 locked 为 true 则仅读不可新发轮次） | send()（需 activeRun === null 且未持久化锁定）、run()、subscribe()、respond()、cancel()、getState()、dispose() | 展示可用态；发送前检查 activeRun === null 与 persistence.locked === false |
-| unavailable | Runtime 已崩溃或发生协议不匹配，进程已不可用，根因保留在 SessionState.error | getState()、subscribe()、dispose()；send() 与 run() 抛出 runtime_crashed；cancel() 直接返回 confirmed 为 true | 结合 SessionState.error 提示故障并调用 dispose() 回收残余资源，再重新 createAgentSession() |
-| closing | dispose() 已启动，正在优雅停止并回收 Runtime 进程树与租约；若回收失败会停留在本状态并写入 SessionState.error | getState()、dispose()（单飞等待或失败后重试）；send() 与 run() 立即抛出 session_closed；cancel() 返回 confirmed 为 true | 展示正在关闭态并禁用发送；若 dispose() 拒绝可再次调用 dispose() 重试回收 |
+| unavailable | Runtime 已不可用，根因保留在 SessionState.error，轮次可能仍在依据日志收尾 | getState()、subscribe()、dispose()；send() 与 run() 抛出 runtime_crashed；cancel() 可等待在途轮次收尾 | 结合 SessionState.error 提示故障并调用 dispose() 回收残余资源，再重新 createAgentSession() |
+| closing | dispose() 已启动，正在优雅停止并回收 Runtime 进程树与租约；若回收失败会停留在本状态并写入 SessionState.error | getState()、dispose()（单飞等待或失败后重试）；send() 与 run() 立即抛出 session_closed；cancel() 可等待在途轮次收尾 | 展示正在关闭态并禁用发送；若 dispose() 拒绝可再次调用 dispose() 重试回收 |
 | closed | 进程树与租约已确认回收完成 | getState()、dispose()（立即 resolve）；send() 与 run() 抛出 session_closed；cancel() 返回 confirmed 为 true | 视为彻底销毁，如需继续对话必须重新 createAgentSession() |
 
 ### 2.2 单次 Run 状态机与细粒度阶段
@@ -226,7 +226,7 @@ stateDiagram-v2
 | executing_tools | 至少一个工具正在本机执行 | toolUseId、toolName |
 | compacting | 正在执行上下文自动压缩（context.compaction.phase 为 started） | 无 |
 | retrying_model | 模型请求命中可重试错误（如 429 或断流）正在退避重试 | attempt、maxAttempts |
-| recovering_output | 模型输出触发 max_tokens 后正在执行自动续写恢复 | attempt、maxAttempts |
+| recovering_output | 模型输出触发 max_tokens 或非纯结构化收尾返回空正文后正在执行自动续写恢复 | attempt、maxAttempts |
 | waiting_interaction | 存在至少一条挂起的提问或工具审批交互 | 无 |
 | committing | 轮次已收束，等待终态落盘确认与最终收敛 | 无 |
 
@@ -249,6 +249,7 @@ stateDiagram-v2
   - `input` 非对象、`text` 非字符串或 `trim().length === 0` 抛出 `AgentSdkError('invalid_config')`。
   - 传入可选 `input.skill` 时：若当前会话未配置 `skillsDirs`，或技能名不匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`、对象包含除 `name`/`args` 外的未知字段、`args` 非字符串或超过 16 KiB UTF-8，均直接 reject `AgentSdkError('invalid_config')`。
 - **接纳与完成边界**：resolve `{ runId }` 仅代表已接纳进入队列，不代表执行结束；宿主在收到 `run.completed` 事件后再发送下一条，不会触发 `session_busy`（内部协议要等到 Runtime 完成事务提交与 `turn_finished` 并对 RPC ACK 后才清理 `activeRun` 并发出 `run.completed`）。
+- **协议期限**：持久化准入默认等 10 秒。收到 Runtime 终态后再等最多 5 秒 RPC 回执。缺少准入或回执时，SDK 停止接收该 Runtime 的迟到消息并通过进程回收及日志对账收敛，宿主按最终状态决定是否继续。
 
 ### 3.2 `session.getState()`
 
@@ -260,12 +261,12 @@ stateDiagram-v2
 
 `cancel()` 为有界两阶段软中断（不盲杀子进程），并发调用共享同一个 Promise：
 
-1. 若当前没有 `activeRun` 或 `lifecycle !== 'ready'`（含 `unavailable`、`closing` 与 `closed`），立即返回 `{ confirmed: true }` 且不新发事件（若 `ready` 首帧尚未发出会先同步刷出）。
-2. 若在持久化模式尚在等待 Runtime `turn_accepted` 期间调用 `cancel()`：在被接纳前不会提前发孤立 `cancelling`；接纳后立即补发 `cancelling` 并发送 `turn/interrupt`。
-3. 对已接纳 Run，首次 `cancel()` 会先同步将 `activeRun.status` 置为 `'cancelling'` 并撤销全部挂起交互（触发 `interaction.resolved(reason='run_cancelled')`），在下一微任务发出 `run.state(status='cancelling')`，随后等待最多 `15,000ms`（内部 `turn/interrupt` RPC 超时 `5,000ms` 已吞掉为 `{ confirmed: false }` 收敛，不会抛出 `model_timeout`）。
+1. 若当前没有 `activeRun`，立即返回 `{ confirmed: true }`。若 `ready` 首帧尚未发出，会先同步刷出。
+2. 首次 `cancel()` 起的总确认预算为 15 秒，包含等待持久化准入。准入前保留取消请求，接纳后补发 `cancelling` 并尝试中断。若会话已进入 `unavailable` 或 `closing` 且轮次仍在收尾，取消调用只等待当前轮次的结果。
+3. 对已接纳 Run，首次 `cancel()` 会先同步将 `activeRun.status` 置为 `'cancelling'` 并撤销全部挂起交互。中断 RPC 最多占用剩余预算中的 5 秒。
 4. **返回含义**：
    - `{ confirmed: true }`：Run 已在窗口内收尾（最终态仍以 `run.completed.result.status` 为准，可能为 `'cancelled'`、封口后竞态 `'completed'`、`'failed'` 或 `'interrupted'`）。
-   - `{ confirmed: false }`：超时未收敛，Run 仍停留在 `'cancelling'` 且 Runtime 存活；可由 UI 提示用户是否强行 `dispose()` 重建。
+   - `{ confirmed: false }`：预算内无法确认轮次收尾。宿主可关闭会话，等进程与租约释放后再恢复。
 
 ### 3.4 `session.dispose()`
 
@@ -300,7 +301,7 @@ export interface AgentSessionManager {
 | 方法 | 行为与门控规则 | 失败与边界说明 |
 |---|---|---|
 | replaceSession(options) | 预检配置（含待创建 outputDir 父目录权限）后关闭空闲旧会话并创建新会话 | 并发切换或当前会话有在途 Run 时 reject session_busy；托管器已 dispose 时 reject session_closed |
-| resumeSession(options) | 与 replaceSession 共用门控，按 resume_only 恢复会话并同时返回首页 turns 与 nextCursor | 门控与错误处理同上；存档不存在时 reject session_not_found 且不销毁旧会话 |
+| resumeSession(options) | 与 replaceSession 共用门控，按 resume_only 恢复会话并同时返回首页 turns 与 nextCursor。恢复其他存档时，先恢复目标，再关闭空闲的旧会话。新会话的 ready 事件在返回后派发 | 恢复其他存档时，目标不存在、无法恢复或被占用会保留可用的旧会话。重新打开当前存档时，先检查存档头和可读历史首页，预检失败会保留旧会话。预检通过后关闭旧实例以交接排他锁，此后 Runtime 仍可能因存档状态变化或模型检查点损坏而恢复失败 |
 | getSession() | 同步返回当前可用 AgentSession 实例 | 无会话、正在切换/关闭、或当前会话已处于 unavailable / closing / closed 时返回 undefined |
 | closeSession() | 显式回收当前会话并释放槽位，允许后续再次 replaceSession / resumeSession | 若清理失败可重试调用；托管器已 dispose 时 reject session_closed |
 | dispose() | 永久关闭托管器，等待已受理的创建/续聊收敛并回收底层 Runtime 进程树 | 若某次启动与进程回收双失败，托管器会保留该失败句柄，允许再次调用 closeSession() 或 dispose() 重试清理 |
@@ -318,7 +319,7 @@ export interface AgentSessionManager {
 
 ## 6. 取消超时与异常会话安全重建示例
 
-注意检查 **`confirmed && current.getState().lifecycle === 'ready'`**：若原会话其实已经 `unavailable`，`cancel()` 同样返回 `{ confirmed: true }`，绝不能把它原样退回；另外重建持久化会话时必须沿用 `current.sessionId`（`disabled` 模式无磁盘上下文可继承）：
+检查 **`confirmed && current.getState().lifecycle === 'ready'`** 后再复用原会话。轮次已经收尾时，`unavailable` 会话也可返回 `{ confirmed: true }`。重建持久化会话时沿用 `current.sessionId`，`disabled` 模式会创建新上下文。
 
 ```ts
 import { createAgentSession, type AgentSession, type SessionOptions } from '@loom/agent-sdk'

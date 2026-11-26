@@ -38,7 +38,7 @@ export interface EventBase {
 | 正文消息 | message.discarded | 流式重试或内容拒绝触发内核撤回孤儿文本块时 | 按 messageIds 移除已渲染的废弃气泡，避免残留半截文本 |
 | 工具执行 | tool.started | 单个工具入参解析完成准备执行 | 按 toolUseId 创建工具卡片并展示入参 |
 | 工具执行 | tool.progress | 目前仅 Bash 工具标准输出增量推送 | 按 toolUseId 追加控制台输出 |
-| 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功/失败并展示 <= 1000 字符纯文本预览 |
+| 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功或失败，展示预览并在 execution 存在时读取命令退出信息 |
 | 人机交互 | interaction.requested | 需要提问（question）或审批（approval） | 以 interactionId 登记并展示交互卡片 |
 | 人机交互 | interaction.resolved | 交互已回填、被取消或随轮次/会话终止撤销 | 按 interactionId 立即关闭卡片；若轮次仍在运行（未进入 cancelling）且所有挂起项已清空，紧随其后会收到 run.state(running) |
 | 上下文与诊断 | context.domain_knowledge | 每次 send()/run() 模型请求前目录预扫完毕 | 展示资料加载状态或异常告警 |
@@ -385,8 +385,21 @@ type ToolCompletedEvent = EventBase & {
   toolName: string
   isError: boolean
   outputPreview: string
+  execution?: ToolExecutionOutcome
 }
 ```
+
+```ts
+type ToolExecutionOutcome = {
+  exitCode?: number | null
+  signal?: string | null
+  timedOut?: boolean
+  cancelled?: boolean
+}
+```
+
+Bash 有执行记录时可提供 `execution`，宿主模式与 Docker 模式使用同一结构。审批拒绝、启动前失败及其他工具可以省略该字段。单次工具的 `exitCode` 与整个轮次的 `run.completed.result.status` 各自表达命令和任务结果。
+
 ```json
 {
   "type": "tool.completed",

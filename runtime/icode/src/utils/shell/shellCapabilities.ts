@@ -284,7 +284,7 @@ export async function initializeShellCapabilities(
 ): Promise<ShellCapabilitySnapshot> {
   if (initialization) return initialization
   const resolvedDeps = deps ?? getProductionInitDeps()
-  initialization = (async () => {
+  const task = (async () => {
     const deadlineAt = resolvedDeps.now() + SHELL_PROBE_BUDGET_MS
     const [powershell, bash] = await Promise.all([
       resolvedDeps.detectPowerShell(deadlineAt),
@@ -301,10 +301,53 @@ export async function initializeShellCapabilities(
     if (resolvedDeps.platform === 'win32' && snapshot.bash.available) {
       resolvedDeps.env.SHELL = snapshot.bash.path
     }
-    currentSnapshot = snapshot
+    if (initialization === task) {
+      currentSnapshot = snapshot
+    }
     return snapshot
-  })()
-  return initialization
+  })().catch(error => {
+    if (initialization === task) {
+      initialization = null
+    }
+    throw error
+  })
+  initialization = task
+  return task
+}
+
+export async function initializeDirectProviderShellCapabilities(
+  deps?: Partial<
+    Pick<ShellCapabilityInitDeps, 'platform' | 'detectBash' | 'env' | 'now'>
+  >,
+): Promise<ShellCapabilitySnapshot> {
+  if (initialization) return initialization
+  const platform = deps?.platform ?? process.platform
+  const env = deps?.env ?? process.env
+  if (platform === 'win32') {
+    // LOOM PATCH: Direct-provider SDK disables both Bash and PowerShell on Windows.
+    // Skip spawning powershell.exe / bash.exe probes during daemon startup so initialize
+    // cannot hang on Windows shell or pipe teardown.
+    const snapshot = resolveShellCapabilitySnapshot({
+      platform: 'win32',
+      powerShellToolAllowed: false,
+      powershell: null,
+      bash: null,
+      gitBashOverride: 'unset',
+    })
+    currentSnapshot = snapshot
+    initialization = Promise.resolve(snapshot)
+    return initialization
+  }
+  // LOOM PATCH: Direct-provider SDK never exposes PowerShell on any platform.
+  // Skip pwsh/powershell subprocess probing before RPC initialize on POSIX hosts too.
+  return initializeShellCapabilities({
+    platform,
+    powerShellToolAllowed: false,
+    detectPowerShell: async () => null,
+    detectBash: deps?.detectBash ?? detectProductionBash,
+    now: deps?.now ?? (() => Date.now()),
+    env,
+  })
 }
 
 export function getShellCapabilitySnapshot(): ShellCapabilitySnapshot {

@@ -1,8 +1,8 @@
-import { app, BrowserWindow, clipboard, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
+import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -15,23 +15,49 @@ import {
   type AgentEvent,
   type AgentSession,
   type InteractionResponse,
-  type PersistedTurn,
   type RunInput,
   type SessionOptions,
   type SessionPermissionMode,
   type SessionPersistenceMode,
+  type SessionStartupProgress,
   type SessionState,
   type SkillsStatus,
 } from '@loom/agent-sdk'
-import { isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
+import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
+import { APP_DESIGN_SKILL } from './app-design'
+import { readDiagramSkillRestrictions, type DiagramSkillRestrictions } from './diagram-availability'
+import { ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
+import { dialogActionSchema, projectLocatorSchema, readHostActionResult, type HostActionResult } from './host-actions'
+import { previewDemoAction, resolveDemoProject } from './host-catalog'
+import { readPlatformKnowledge } from './platform-knowledge'
+import { mockAppDesign } from './diagram-mock'
+import { checkDiagramDemo } from './diagram-smoke'
+import { mockProjectGuideToolIdPrefix, mockProjectNavigation, mockProjectToolIdPrefix } from './project-navigation-mock'
+import { checkProjectNavigation } from './project-navigation-smoke'
+import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
+import { RunBudget } from './run-budget'
+import { readDockerProfile } from './docker-profile'
+
+export type DemoAgentEvent = AgentEvent & {
+  toolActivities?: ToolActivity[]
+  skillRestrictions?: DiagramSkillRestrictions
+  hostActions?: HostActionResult
+  executionBudgetMessage?: string
+}
+
+export type DemoStartupProgress = SessionStartupProgress & { requestId: string }
 
 interface ChatRecord {
   id: string
   role: 'user' | 'assistant' | 'system'
   text: string
+  timestamp?: number
   runId?: string
   status?: string
+  toolActivity?: ToolActivity
+  diagram?: StoredDiagram
+  hostActions?: HostActionResult
 }
 
 export interface SessionStartInput {
@@ -46,13 +72,20 @@ export interface SessionStartInput {
   userId?: string
   permissionMode?: SessionPermissionMode
   persistence?: SessionPersistenceMode
-  maxContextTokens?: number
+  maxContextTokens?: number | null
   maxOutputTokens?: number
+  startupRequestId?: string
 }
+
+export type SettingsUpdate = Partial<Pick<SessionStartInput,
+  'baseUrl' | 'model' | 'apiKey' | 'workspaceRoot' | 'domainKnowledgeDir' | 'skillsDirs' | 'maxContextTokens'
+>>
 
 interface SessionView {
   sessionState: SessionState | null
   history: ChatRecord[]
+  streamingTimestamps?: Record<string, number>
+  skillRestrictions?: DiagramSkillRestrictions
   nextCursor: string | null
   userId?: string
   initialSkills?: SkillsStatus
@@ -62,10 +95,14 @@ export type ConfiguredSessionState = SessionView & { sessionState: SessionState;
 
 let mainWindow: BrowserWindow | null = null
 const manager = createSessionManager()
-let liveChat: Omit<SessionView, 'sessionState' | 'history'> & {
+const startupShutdown = new AbortController()
+let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamps'> & {
   session: AgentSession
   sessionInstanceId: string
   history: Map<string, ChatRecord>
+  streamingTimestamps: Map<string, number>
+  toolActivity: ToolActivityTracker
+  runBudget?: RunBudget
 } | undefined
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
@@ -74,16 +111,89 @@ let beforeSmokeBootstrapReply: ((view: SessionView) => Promise<void>) | undefine
 let smokeHistoryPageReads = 0
 let quitting = false
 let quitCode = 0
-const smokeMode = process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
+const diagramSmokeMode = process.argv.includes('--smoke-diagram')
+const smokeMode = diagramSmokeMode || process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
 const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = 'The assistant is streaming before reload. '
 const smokeFullText = smokePartialText + 'Both questions should survive.'
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
+const dockerProfile = (() => {
+  try {
+    const profile = readDockerProfile(process.argv)
+    if (profile && useMock) throw new Error('Docker profile cannot be combined with mock or smoke mode')
+    return profile
+  } catch (err) {
+    console.error('ELECTRON_START_FAILED:', err instanceof Error ? err.message : 'Invalid Docker profile')
+    // Exit before Electron can turn a module load error into a blocking dialog.
+    process.exit(1)
+  }
+})()
+const executionTarget = dockerProfile?.executionTarget
+const targetOptions = executionTarget ? { executionTarget } : {}
+const historyOptions = dockerProfile ? { ...targetOptions, workspaceRoot: dockerProfile.workspaceRoot } : {}
+const DEFAULT_MODEL = 'deepseek-flash'
+const DEFAULT_MAX_CONTEXT_TOKENS = 1024_000
+const DEFAULT_MAX_OUTPUT_TOKENS = 384_000
+const EXECUTION_BUDGET_MS = dockerProfile?.runTimeoutMs ?? 5 * 60_000
+const defaultMaxContextTokens = readDefaultMaxContextTokens()
 const demoSkillsDir = join(__dirname, '..', 'skills')
+const defaultDomainKnowledgeDir = process.env.LOOM_DOMAIN_KNOWLEDGE_DIR?.trim() || join(__dirname, '..', 'domainKnowledge')
 const mockOutlineToolIdPrefix = 'mock_demo_outline_'
-const smokeDirectory = smokeMode
-  ? mkdtempSync(join(tmpdir(), 'loom-electron-smoke-')) : undefined
-if (smokeDirectory) app.setPath('userData', smokeDirectory)
+const mockDesignToolIdPrefix = 'mock_app_design_'
+const smokeDirectory = smokeMode ? process.env.LOOM_ELECTRON_SMOKE_DIR : undefined
+if (smokeMode && !smokeDirectory) {
+  throw new Error('Launch the isolated smoke profile with npm run start:smoke or npm run start:smoke:diagram')
+}
+if (smokeDirectory) {
+  app.setPath('userData', smokeDirectory)
+  const smokeHomeDir = join(smokeDirectory, 'home')
+  mkdirSync(smokeHomeDir, { recursive: true })
+  process.env.HOME = smokeHomeDir
+  if (process.platform === 'win32') process.env.USERPROFILE = smokeHomeDir
+}
+const timingLog = createTimingLog(join(app.getPath('userData'), 'agent-timing.jsonl'))
+// Keep the existing storage directory and diagram format so older diagrams can still be restored.
+const resultDirectory = join(app.getPath('userData'), 'diagram-results')
+const resultHistory = new ResultHistory(executionTarget
+  ? join(resultDirectory, 'docker', createHash('sha256').update(JSON.stringify([
+    executionTarget.hostStateDir, executionTarget.workspaceId, dockerProfile.workspaceRoot,
+  ])).digest('hex'))
+  : resultDirectory)
+
+const mockDomainPrefix = /^<domain_knowledge_reference>\n[\s\S]*?<\/domain_knowledge_reference>\n\n/
+const mockDomainBlock = /<domain_knowledge_reference>\n[\s\S]*?<\/domain_knowledge_reference>/
+
+function mockSystemText(system: unknown): string {
+  if (typeof system === 'string') return system
+  if (!Array.isArray(system)) return ''
+  return system
+    .filter((block): block is { type?: string; text?: string } => typeof block === 'object' && block !== null)
+    .filter(block => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text!)
+    .join('\n\n')
+}
+
+function mockIsToolResultOnlyUserMessage(content: unknown): boolean {
+  return Array.isArray(content) && content.length > 0 && content.every(
+    block => typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool_result',
+  )
+}
+
+function mockMessageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return JSON.stringify(content ?? '').slice(0, 120)
+  return content.filter(block => block?.type === 'text' && typeof block.text === 'string').at(-1)?.text ?? ''
+}
+
+function mockHasProjectGuide(content: unknown, messages: readonly { content: unknown }[]): boolean {
+  const text = JSON.stringify(content ?? '')
+  if (text.includes('host-action.create-project')) return true
+  // Runtime can reuse a previous successful Read when a document has not changed.
+  return text.includes('File unchanged since last read.') && messages.some(message =>
+    Array.isArray(message.content) && message.content.some(block => block?.type === 'tool_result'
+      && block.tool_use_id?.startsWith(mockProjectGuideToolIdPrefix) && !block.is_error
+      && JSON.stringify(block.content ?? '').includes('host-action.create-project')))
+}
 
 async function ensureMockSseServer(): Promise<string> {
   if (mockServerUrl) return mockServerUrl
@@ -97,19 +207,19 @@ async function ensureMockSseServer(): Promise<string> {
       req.on('data', (c) => chunks.push(Buffer.from(c)))
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          system?: unknown
           messages?: Array<{ role: string; content: unknown }>
           tools?: Array<{ name: string }>
         }
-        const lastMsg = body.messages?.[body.messages.length - 1]
+        const messages = body.messages ?? []
+        const lastMsg = messages.at(-1)
         const blocks = Array.isArray(lastMsg?.content)
-          ? lastMsg.content as Array<{ type?: string; text?: string; tool_use_id?: string; is_error?: boolean }>
+          ? lastMsg.content as Array<{ type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }>
           : undefined
-        const textPreview =
-          typeof lastMsg?.content === 'string'
-            ? lastMsg.content
-            : blocks
-              ? blocks.filter(block => block.type === 'text').at(-1)?.text ?? ''
-              : JSON.stringify(lastMsg?.content ?? '').slice(0, 120)
+        const modelInput = mockMessageText(lastMsg?.content)
+        const legacyPrefix = mockDomainPrefix.exec(modelInput)?.[0] ?? ''
+        const domainKnowledge = mockDomainBlock.exec(mockSystemText(body.system))?.[0] ?? legacyPrefix
+        const textPreview = modelInput.slice(legacyPrefix.length)
 
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
         const sendEvt = (ev: string, data: object) =>
@@ -140,7 +250,7 @@ async function ensureMockSseServer(): Promise<string> {
             type: 'message',
             role: 'assistant',
             content: [],
-            model: 'deepseek-chat',
+            model: DEFAULT_MODEL,
             stop_reason: null,
             stop_sequence: null,
             usage: { input_tokens: 42, output_tokens: 1 },
@@ -177,6 +287,23 @@ async function ensureMockSseServer(): Promise<string> {
         const outlineResult = blocks?.find(
           block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockOutlineToolIdPrefix),
         )
+        const diagramResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignToolIdPrefix),
+        )
+        const projectActionResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockProjectToolIdPrefix),
+        )
+        const projectGuideResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockProjectGuideToolIdPrefix),
+        )
+        if (!diagramResult && textPreview.includes(`<invoked_skill name="${APP_DESIGN_SKILL}"`)
+          && body.tools?.some(tool => tool.name === 'submit_result')) {
+          sendTextDelta('正在整理报修派单应用的流程和技能。')
+          sendEvt('content_block_stop', { index: 0 })
+          sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { data: mockAppDesign })
+          finish('tool_use')
+          return
+        }
         if (!outlineResult && textPreview.trim() === '用 demo-outline 技能生成交付检查提纲'
           && body.tools?.some(tool => tool.name === 'Skill')) {
           sendTextDelta('正在读取提纲技能。')
@@ -185,9 +312,39 @@ async function ensureMockSseServer(): Promise<string> {
           finish('tool_use')
           return
         }
+        if (!projectActionResult) {
+          const priorInput = projectGuideResult && messages.slice(0, -1).reverse().find(message =>
+            message.role === 'user' && !mockIsToolResultOnlyUserMessage(message.content) && mockMessageText(message.content).trim().length > 0)
+          const actionPrompt = priorInput ? mockMessageText(priorInput.content).replace(mockDomainPrefix, '') : textPreview
+          const projectNavigation = mockProjectNavigation(actionPrompt, messages, smokeMode)
+          if (projectNavigation) {
+            const guideDirectory = /^- host-actions\.md(?: \| |\r?$)/m.test(domainKnowledge)
+              ? /^Directory \(read-only\): (.+)$/m.exec(domainKnowledge)?.[1] : undefined
+            if (!projectGuideResult && guideDirectory && body.tools?.some(tool => tool.name === 'Read')) {
+              sendTextDelta('正在查阅宿主动作说明。')
+              sendEvt('content_block_stop', { index: 0 })
+              sendToolUse(1, mockProjectGuideToolIdPrefix + randomUUID(), 'Read', { file_path: join(guideDirectory, 'host-actions.md') })
+              finish('tool_use')
+              return
+            }
+            if (projectGuideResult && !projectGuideResult.is_error
+              && mockHasProjectGuide(projectGuideResult.content, messages)
+              && body.tools?.some(tool => tool.name === 'submit_result')) {
+              sendTextDelta(projectNavigation.text)
+              sendEvt('content_block_stop', { index: 0 })
+              sendToolUse(1, mockProjectToolIdPrefix + randomUUID(), 'submit_result', { data: projectNavigation.data })
+              finish('tool_use')
+              return
+            }
+          }
+        }
         let reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
-        if (outlineResult) {
+        if (diagramResult) {
+          reply = diagramResult.is_error ? '应用设计提交失败。' : '已提交报修派单的流程图和系统概要设计。'
+        } else if (outlineResult) {
           reply = outlineResult.is_error ? 'Mock 模型未能读取 demo-outline。' : '交付检查提纲：构建产物、校验完整性、验证运行。'
+        } else if (projectActionResult) {
+          reply = projectActionResult.is_error ? '此次未能提供页面入口。' : '还可以继续向我了解项目准备工作。'
         } else if (textPreview.includes('<invoked_skill ')) {
           const checklist = textPreview.match(/<invoked_skill name="demo-checklist"[^>]*>([\s\S]*?)<\/invoked_skill>/)?.[1]
           const checklistTarget = checklist?.match(/^检查对象：([^\r\n]*)/m)?.[1]?.trim()
@@ -216,36 +373,118 @@ async function ensureMockSseServer(): Promise<string> {
 
 const trustedUiUrl = pathToFileURL(join(__dirname, 'index.html')).href
 
+function stopRunBudget(chat: NonNullable<typeof liveChat>): void {
+  chat.runBudget?.finish()
+  chat.runBudget = undefined
+}
+
+async function runWithBudget<Result>(submit: (session: AgentSession) => Promise<Result>): Promise<Result> {
+  const session = requireSession()
+  const chat = liveChat
+  if (!chat || chat.session !== session || chat.runBudget || session.getState().activeRun) return submit(session)
+  const budget = new RunBudget(EXECUTION_BUDGET_MS, () => {
+    if (liveChat !== chat || chat.runBudget !== budget) return
+    void session.cancel().then(async ({ confirmed }) => {
+      if (!confirmed && liveChat === chat && chat.runBudget === budget) await session.dispose()
+    }).catch(() => console.warn('ELECTRON_RUN_BUDGET_CLEANUP_FAILED'))
+  })
+  chat.runBudget = budget
+  try {
+    return await submit(session)
+  } catch (error) {
+    if (chat.runBudget === budget) stopRunBudget(chat)
+    throw error
+  }
+}
+
 function forwardEventToRenderer(event: AgentEvent): void {
   if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
+  const toolActivities = liveChat.toolActivity.observe(event)
+  let executionBudgetMessage: string | undefined
+  if (event.type === 'run.state' && event.status === 'cancelling') {
+    // Cancellation revokes pending interactions, but the run still owns the budget until it settles.
+    liveChat.runBudget?.resume()
+  } else if (event.type === 'run.phase') {
+    if (event.phase === 'waiting_interaction') liveChat.runBudget?.pause()
+    else liveChat.runBudget?.resume()
+  }
+  let skillRestrictions: DiagramSkillRestrictions | undefined
+  let hostActions: HostActionResult | undefined
+  if (event.type !== 'tool.progress') {
+    for (const toolActivity of toolActivities ?? []) {
+      liveChat.history.set(toolActivity.id, { id: toolActivity.id, role: 'system', text: '', runId: event.runId, toolActivity })
+    }
+  }
   if (event.type === 'run.state' && event.status === 'started' && event.userMessage) {
     const { messageId: id, text } = event.userMessage
-    liveChat.history.set(id, { id, role: 'user', text, runId: event.runId })
+    liveChat.history.set(id, { id, role: 'user', text, runId: event.runId, timestamp: event.timestamp })
+  } else if (event.type === 'message.delta') {
+    if (!liveChat.streamingTimestamps.has(event.messageId)) {
+      liveChat.streamingTimestamps.set(event.messageId, event.timestamp)
+    }
   } else if (event.type === 'message.completed') {
+    liveChat.streamingTimestamps.delete(event.messageId)
     liveChat.history.set(event.messageId, {
       id: event.messageId,
       role: 'assistant',
       text: event.text,
       runId: event.runId,
+      timestamp: event.timestamp,
     })
   } else if (event.type === 'message.discarded') {
     for (const id of event.messageIds) {
+      liveChat.streamingTimestamps.delete(id)
       liveChat.history.delete(id)
     }
-  } else if (event.type === 'run.completed' && event.result.status !== 'completed') {
-    liveChat.history.set(`status-${event.runId}`, {
-      id: `status-${event.runId}`,
-      role: 'system',
-      text: `Run ${event.result.status}${event.result.error ? `: [${event.result.error.code}] ${event.result.error.message}` : ''}`,
-      runId: event.runId,
-      status: event.result.status,
-    })
+  } else if (event.type === 'run.completed') {
+    if (liveChat.runBudget?.exceeded) {
+      executionBudgetMessage = `本轮执行达到 ${EXECUTION_BUDGET_MS / 1_000} 秒预算，已停止。`
+    }
+    stopRunBudget(liveChat)
+    liveChat.streamingTimestamps.clear()
+    const { data, invokedSkills, status } = event.result
+    hostActions = status === 'completed' ? readHostActionResult(data) : undefined
+    if (hostActions) {
+      const id = `ui-action-${event.runId}`
+      liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, hostActions })
+      const { persistence } = liveChat.session.getState()
+      if (persistence && persistence.mode !== 'disabled') {
+        resultHistory.save(event.sessionId, liveChat.userId, event.runId, { hostActions })
+      }
+    } else if (status === 'completed' && data && typeof data === 'object' && 'kind' in data && data.kind === 'app-design'
+      && invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)) {
+      const { domainKnowledge: knowledge, persistence } = liveChat.session.getState()
+      if (!dockerProfile && knowledge && knowledge.status !== 'error') {
+        skillRestrictions = readDiagramSkillRestrictions(knowledge.directory)
+      }
+      const diagram = { data, skillRestrictions }
+      const id = `design-${event.runId}`
+      liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
+      if (persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
+    }
+    liveChat.skillRestrictions = skillRestrictions
+    if (event.result.status !== 'completed') {
+      liveChat.history.set(`status-${event.runId}`, {
+        id: `status-${event.runId}`,
+        role: 'system',
+        text: executionBudgetMessage
+          ?? `Run ${event.result.status}${event.result.error ? `: [${event.result.error.code}] ${event.result.error.message}` : ''}`,
+        runId: event.runId,
+        status: event.result.status,
+      })
+    }
   } else if (event.type === 'session.state' && event.state === 'closed') {
+    stopRunBudget(liveChat)
     liveChat = undefined
+  } else if (event.type === 'session.state' && event.state !== 'ready') {
+    liveChat.runBudget?.pause()
   }
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
-    mainWindow.webContents.send('agent:event', event)
+    const uiEvent: DemoAgentEvent = toolActivities || skillRestrictions || hostActions || executionBudgetMessage
+      ? { ...event, toolActivities, skillRestrictions, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
+      : event
+    mainWindow.webContents.send('agent:event', uiEvent)
   }
 }
 
@@ -263,22 +502,32 @@ function captureSessionView(): SessionView {
   return {
     sessionState,
     history: [...liveChat.history.values()],
+    streamingTimestamps: Object.fromEntries(liveChat.streamingTimestamps),
+    skillRestrictions: liveChat.skillRestrictions,
     nextCursor: liveChat.nextCursor,
     userId: liveChat.userId,
     initialSkills: liveChat.initialSkills,
   }
 }
 
-function historyRecords(turns: PersistedTurn[]): Map<string, ChatRecord> {
+function historyRecords(turns: DemoTurn[]): Map<string, ChatRecord> {
   const records = new Map<string, ChatRecord>()
-  for (const { runId, status, messages, error } of turns) {
-    for (const { messageId: id, role, text } of messages) {
-      records.set(id, { id, role, text, runId })
+  for (const { runId, status, messages, error, diagram, hostActions } of turns) {
+    for (const { messageId: id, role, text, timestamp } of messages) {
+      records.set(id, { id, role, text, runId, timestamp })
     }
     if (status !== 'completed') {
       const id = `status-${runId}`
       const detail = error ? ` ([${error.code}] ${error.message})` : ''
       records.set(id, { id, role: 'system', text: `历史轮次状态: ${status}${detail}`, runId, status })
+    }
+    if (diagram) {
+      const id = `design-${runId}`
+      records.set(id, { id, role: 'system', text: '', runId, diagram })
+    }
+    if (hostActions) {
+      const id = `ui-action-${runId}`
+      records.set(id, { id, role: 'system', text: '', runId, hostActions })
     }
   }
   return records
@@ -317,16 +566,46 @@ function assertOptionalSessionIdInput(raw: unknown): void {
   }
 }
 
+function readDefaultMaxContextTokens(): number {
+  const raw = process.env.LOOM_MAX_CONTEXT_TOKENS?.trim()
+  if (!raw) return DEFAULT_MAX_CONTEXT_TOKENS
+  const value = Number(raw)
+  if (/^\d+$/.test(raw) && isContextTokenLimit(value) && value > DEFAULT_MAX_OUTPUT_TOKENS) return value
+  console.warn(`LOOM_MAX_CONTEXT_TOKENS 必须为大于 ${DEFAULT_MAX_OUTPUT_TOKENS} 的整数，使用默认值 ${DEFAULT_MAX_CONTEXT_TOKENS}`)
+  return DEFAULT_MAX_CONTEXT_TOKENS
+}
+
+function readMaxContextTokens(value: unknown, maxOutputTokens: number): number {
+  if (!isContextTokenLimit(value) || value <= maxOutputTokens) {
+    throw new Error(`上下文长度必须为大于 ${maxOutputTokens} 的整数`)
+  }
+  return value
+}
+
 async function configureSession(config: SessionStartInput, persistSettings: boolean): Promise<ConfiguredSessionState> {
   assertOptionalUserIdInput(config.userId)
   assertOptionalSessionIdInput(config.sessionId)
   const { sessionId, userId } = config
-  const skillsDirs = config.skillsDirs?.length ? config.skillsDirs : undefined
+  const domainKnowledgeDir = dockerProfile
+    ? (config.domainKnowledgeDir ?? dockerProfile.domainKnowledgeDir)?.trim() || undefined
+    : config.domainKnowledgeDir?.trim() || defaultDomainKnowledgeDir
+  const platformKnowledge = !dockerProfile && domainKnowledgeDir ? readPlatformKnowledge(domainKnowledgeDir) : undefined
+  const configuredSkills = config.skillsDirs ?? dockerProfile?.skillsDirs
+  const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
+  const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
+  const requestId = config.startupRequestId ?? randomUUID()
+  const configuredInitializeMs = process.env.LOOM_DEMO_INITIALIZE_TIMEOUT_MS
+  const initializeMs = configuredInitializeMs === undefined ? undefined : Number(configuredInitializeMs)
+  if (initializeMs !== undefined && (!Number.isInteger(initializeMs) || initializeMs < 1 || initializeMs > 2_147_483_647)) {
+    throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
+  }
   const options: SessionOptions = {
-    workspaceRoot: config.workspaceRoot,
-    domainKnowledgeDir: config.domainKnowledgeDir?.trim() || undefined,
+    workspaceRoot: dockerProfile?.workspaceRoot ?? config.workspaceRoot,
+    outputDir: dockerProfile?.outputDir,
+    ...targetOptions,
+    domainKnowledgeDir,
     skillsDirs,
-    instructions: config.instructions?.trim() || undefined,
+    instructions: [config.instructions?.trim(), platformKnowledge].filter(Boolean).join('\n\n') || undefined,
     sessionId,
     userId,
     permissionMode: config.permissionMode,
@@ -335,9 +614,23 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       baseUrl: config.baseUrl,
       model: config.model,
       apiKey: config.apiKey,
-      maxContextTokens: config.maxContextTokens ?? 64_000,
-      maxOutputTokens: config.maxOutputTokens ?? 8_192,
+      maxContextTokens: readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens),
+      maxOutputTokens,
       requestTimeoutMs: 120_000,
+      timeouts: {
+        responseHeadersMs: 120_000,
+        firstContentMs: 120_000,
+        streamIdleMs: 90_000,
+        retryBudgetMs: 180_000,
+      },
+    },
+    ...(initializeMs !== undefined && { runtimeTimeouts: { initializeMs } }),
+    signal: startupShutdown.signal,
+    onStartupProgress(progress) {
+      timingLog.append({ type: 'session.startup', timestamp: Date.now(), requestId, ...progress })
+      if (config.startupRequestId && mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
+        mainWindow.webContents.send('agent:startup-progress', { requestId, ...progress } satisfies DemoStartupProgress)
+      }
     },
     onEvent: forwardEventToRenderer,
   }
@@ -345,7 +638,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   if (persistence === 'resume_only' && sessionId === undefined) {
     throw new Error('持久化续聊须提供 sessionId')
   }
-  const initialSkills = skillsDirs ? await listSkills({ skillsDirs }) : undefined
+  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions, signal: startupShutdown.signal }) : undefined
   const resumed = persistence === 'resume_only'
     ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
     : undefined
@@ -355,11 +648,11 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     // A normal create_or_resume call can also open an existing journal. Explicit resume
     // already supplied this page while holding the journal lock.
     const page = resumed ?? (session.getState().persistence?.restored
-      ? await getSessionMessages({ sessionId: session.sessionId, userId, limitTurns: 50 }).catch(() => ({ turns: [], nextCursor: null }))
+      ? await getSessionMessages({ sessionId: session.sessionId, userId, limitTurns: 50, ...historyOptions }).catch(() => ({ turns: [], nextCursor: null }))
       : { turns: [], nextCursor: null })
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
-    const history = historyRecords(page.turns)
+    const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
     const saved = persistSettings && saveSettings({
       baseUrl: config.baseUrl,
       model: config.model,
@@ -367,9 +660,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       workspaceRoot: config.workspaceRoot,
       domainKnowledgeDir: config.domainKnowledgeDir,
       skillsDirs: config.skillsDirs,
+      maxContextTokens: config.maxContextTokens,
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills,
+      streamingTimestamps: new Map(),
+      toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
     }
     return {
       sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills,
@@ -401,7 +697,7 @@ function loadSavedSettings(): SavedSettings {
   return settings
 }
 
-function saveSettings(next: SavedSettings, { allowEphemeralKey = false } = {}): boolean {
+function saveSettings(next: SettingsUpdate, { allowEphemeralKey = false } = {}): boolean {
   if (smokeMode) return false
   const path = getSettingsPath()
   const prev = loadSettings(path)
@@ -410,10 +706,11 @@ function saveSettings(next: SavedSettings, { allowEphemeralKey = false } = {}): 
     model: next.model?.trim() || prev.model,
     apiKey: next.apiKey?.trim() || prev.apiKey,
     encryptedApiKey: prev.encryptedApiKey,
-    workspaceRoot: next.workspaceRoot?.trim() || prev.workspaceRoot,
+    workspaceRoot: (!dockerProfile && next.workspaceRoot?.trim()) || prev.workspaceRoot,
     domainKnowledgeDir:
-      next.domainKnowledgeDir !== undefined ? next.domainKnowledgeDir.trim() : prev.domainKnowledgeDir,
-    skillsDirs: next.skillsDirs ?? prev.skillsDirs,
+      !dockerProfile && next.domainKnowledgeDir !== undefined ? next.domainKnowledgeDir.trim() : prev.domainKnowledgeDir,
+    skillsDirs: dockerProfile ? prev.skillsDirs : next.skillsDirs ?? prev.skillsDirs,
+    maxContextTokens: next.maxContextTokens === null ? undefined : next.maxContextTokens ?? prev.maxContextTokens,
   }
   if (process.platform === 'win32' && merged.apiKey) {
     try {
@@ -495,9 +792,9 @@ function registerIpc(): void {
     assertTrustedIpcSender(evt)
     const saved = loadSavedSettings()
     const defaultWorkspace =
-      (smokeDirectory ? join(smokeDirectory, 'workspace') : undefined) ||
+      dockerProfile?.workspaceRoot || (smokeDirectory ? join(smokeDirectory, 'workspace') : undefined) ||
       saved.workspaceRoot || process.env.LOOM_WORKSPACE_ROOT || join(app.getPath('temp'), 'loom-electron-chat-ws')
-    mkdirSync(defaultWorkspace, { recursive: true })
+    if (!dockerProfile) mkdirSync(defaultWorkspace, { recursive: true })
     const baseUrl = useMock
       ? await ensureMockSseServer()
       : saved.baseUrl || process.env.DEEPSEEK_ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic'
@@ -506,14 +803,19 @@ function registerIpc(): void {
     const view = {
       defaults: {
         baseUrl,
-        model: saved.model || process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+        model: saved.model || process.env.DEEPSEEK_MODEL || DEFAULT_MODEL,
+        maxContextTokens: defaultMaxContextTokens,
+        savedMaxContextTokens: saved.maxContextTokens,
         hasSavedApiKey: Boolean(saved.apiKey),
         apiKeyMask: maskApiKey(presetKey),
         hasPresetKey: useMock || Boolean(presetKey),
         workspaceRoot: defaultWorkspace,
-        domainKnowledgeDir: saved.domainKnowledgeDir ?? process.env.LOOM_DOMAIN_KNOWLEDGE_DIR ?? '',
-        skillsDirs: saved.skillsDirs ?? [],
-        demoSkillsDir,
+        domainKnowledgeDir: dockerProfile
+          ? dockerProfile.domainKnowledgeDir ?? ''
+          : saved.domainKnowledgeDir?.trim() || defaultDomainKnowledgeDir,
+        skillsDirs: (dockerProfile ? dockerProfile.skillsDirs : saved.skillsDirs) ?? [],
+        demoSkillsDir: dockerProfile ? '' : demoSkillsDir,
+        ...(executionTarget ? { dockerContainer: executionTarget.containerId } : {}),
         mockMode: useMock,
       },
       ...captureSessionView(),
@@ -526,11 +828,14 @@ function registerIpc(): void {
     return view
   })
 
-  ipcMain.handle('agent:saveSettings', async (evt, input: Partial<SessionStartInput>) => {
+  ipcMain.handle('agent:saveSettings', async (evt, input: SettingsUpdate) => {
     assertTrustedIpcSender(evt)
     const raw = assertPlainRecord(input, 'settings payload')
     assertOptionalStringFields(raw, ['baseUrl', 'model', 'apiKey', 'workspaceRoot', 'domainKnowledgeDir'])
-    saveSettings({ ...raw, skillsDirs: readSkillsDirs(raw.skillsDirs) } as SavedSettings)
+    const maxContextTokens = raw.maxContextTokens == null
+      ? raw.maxContextTokens
+      : readMaxContextTokens(raw.maxContextTokens, DEFAULT_MAX_OUTPUT_TOKENS)
+    saveSettings({ ...raw, skillsDirs: readSkillsDirs(raw.skillsDirs), maxContextTokens } as SettingsUpdate)
     const saved = loadSavedSettings()
     return {
       hasSavedApiKey: Boolean(saved.apiKey),
@@ -542,7 +847,7 @@ function registerIpc(): void {
     assertTrustedIpcSender(evt)
     const skillsDirs = readSkillsDirs(paths)
     if (!skillsDirs?.length) throw new Error('请至少填写一个技能目录')
-    return listSkills({ skillsDirs })
+    return listSkills({ skillsDirs, ...targetOptions })
   })
 
   ipcMain.handle('agent:copyMessage', (evt, text: unknown) => {
@@ -551,9 +856,38 @@ function registerIpc(): void {
     clipboard.writeText(text)
   })
 
+  ipcMain.handle('agent:saveDiagramPng', async (evt, view: unknown, bytes: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (view !== 'workflow' && view !== 'systemDesign') throw new Error('无效的图类型')
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 8 || bytes.byteLength > 64 * 1024 * 1024) {
+      throw new Error('无效的 PNG 数据')
+    }
+    const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (png.readBigUInt64BE(0) !== 0x89504e470d0a1a0an) throw new Error('无效的 PNG 数据')
+    const fileName = view === 'workflow' ? '流程图.png' : '系统概要设计图.png'
+    let defaultPath = fileName
+    try {
+      defaultPath = join(app.getPath('documents'), fileName)
+    } catch {
+      // An isolated or redirected profile can lack a Documents path.
+    }
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow!, {
+      title: '导出 PNG',
+      defaultPath,
+      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+    })
+    if (canceled || !filePath) return false
+    await writeFile(filePath, png)
+    return true
+  })
+
   ipcMain.handle('agent:configure', async (evt, input: SessionStartInput) => {
     assertTrustedIpcSender(evt)
     const raw = assertPlainRecord(input, 'configure payload')
+    if (raw.startupRequestId !== undefined &&
+      (typeof raw.startupRequestId !== 'string' || !/^[a-f0-9-]{36}$/.test(raw.startupRequestId))) {
+      throw new Error('Invalid startup request identifier')
+    }
     if (typeof raw.model !== 'string' || !raw.model.trim()) {
       throw new Error('请填写有效的 Model')
     }
@@ -572,8 +906,9 @@ function registerIpc(): void {
         : useMock
           ? await ensureMockSseServer()
           : saved.baseUrl || 'https://api.deepseek.com/anthropic'
+    const inputKey = typeof typedInput.apiKey === 'string' ? typedInput.apiKey.trim() : ''
     const resolvedKey =
-      (typeof typedInput.apiKey === 'string' ? typedInput.apiKey.trim() : '') ||
+      inputKey ||
       saved.apiKey ||
       process.env.DEEPSEEK_API_KEY ||
       (useMock ? 'sk-mock-demo' : '')
@@ -585,18 +920,37 @@ function registerIpc(): void {
       baseUrl: resolvedBaseUrl,
       apiKey: resolvedKey,
       skillsDirs: readSkillsDirs(raw.skillsDirs),
+      maxContextTokens: typedInput.maxContextTokens === undefined ? saved.maxContextTokens : typedInput.maxContextTokens,
       permissionMode,
-    }, !useMock)
+    }, !useMock && (!dockerProfile || Boolean(inputKey || saved.apiKey)))
+  })
+
+  ipcMain.handle('demo:resolveProject', (evt, input: unknown, userId?: string) => {
+    assertTrustedIpcSender(evt)
+    assertOptionalUserIdInput(userId)
+    const locator = projectLocatorSchema.safeParse(input)
+    if (!locator.success) throw new Error('无效的项目定位信息')
+    return resolveDemoProject(locator.data, userId)
+  })
+
+  ipcMain.handle('demo:previewHostAction', (evt, input: unknown, userId?: string) => {
+    assertTrustedIpcSender(evt)
+    assertOptionalUserIdInput(userId)
+    const action = dialogActionSchema.safeParse(input)
+    if (!action.success) throw new Error('无效的宿主动作')
+    return previewDemoAction(action.data, userId)
   })
 
   ipcMain.handle('agent:send', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    return requireSession().send(readRunInput(input))
+    const runInput = readRunInput(input)
+    return runWithBudget(session => session.send(runInput))
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    return requireSession().run(readRunInput(input))
+    const runInput = readRunInput(input)
+    return runWithBudget(session => session.run(runInput))
   })
 
   ipcMain.handle('agent:respond', async (evt, response: InteractionResponse) => {
@@ -621,7 +975,7 @@ function registerIpc(): void {
   ipcMain.handle('agent:listSessions', async (evt, options?: { limit?: number; cursor?: string; userId?: string }) => {
     assertTrustedIpcSender(evt)
     if (options !== undefined) assertPlainRecord(options, 'listSessions options')
-    return listSessions(options)
+    return listSessions({ limit: options?.limit, cursor: options?.cursor, userId: options?.userId, ...historyOptions })
   })
 
   ipcMain.handle(
@@ -633,7 +987,9 @@ function registerIpc(): void {
         throw new Error('Expected non-empty sessionId')
       }
       if (smokeMode) smokeHistoryPageReads++
-      return getSessionMessages(options)
+      const { sessionId, userId, before, limitTurns } = options
+      const page = await getSessionMessages({ sessionId, userId, before, limitTurns, ...historyOptions })
+      return { ...page, turns: resultHistory.withResults(options.sessionId, options.userId, page.turns) }
     },
   )
 
@@ -643,7 +999,7 @@ function registerIpc(): void {
     if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
       throw new Error('Expected non-empty sessionId')
     }
-    return hasPersistedSession(options)
+    return hasPersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions })
   })
 
   ipcMain.handle('agent:deletePersistedSession', async (evt, options: { sessionId: string; userId?: string }) => {
@@ -652,7 +1008,9 @@ function registerIpc(): void {
     if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
       throw new Error('Expected non-empty sessionId')
     }
-    return deletePersistedSession(options)
+    const deleted = await deletePersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions })
+    if (deleted) resultHistory.delete(options.sessionId, options.userId)
+    return deleted
   })
 }
 
@@ -672,7 +1030,7 @@ async function waitForSmokeUi(window: BrowserWindow, condition: string, label: s
 async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string, baseUrl: string): Promise<void> {
   const options: SessionStartInput = {
     baseUrl, workspaceRoot,
-    model: 'deepseek-chat',
+    model: DEFAULT_MODEL,
     apiKey: 'sk-electron-smoke',
     sessionId: 'smoke-reload',
     persistence: 'disabled',
@@ -685,6 +1043,10 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   const fullAssistant = countText('#messages .msg.assistant .msg-text', smokeFullText) + ' === 1'
   const running = '!document.getElementById("cancelBtn").disabled'
   const pendingTwo = 'document.querySelectorAll("#messages [data-interaction-id]").length === 2'
+  const messageTimesVisible = `(() => {
+    const messages = Array.from(document.querySelectorAll('#messages .msg.user, #messages .msg.assistant'))
+    return messages.length >= 2 && messages.every(node => node.querySelector('time.msg-time[datetime]:not([hidden])'))
+  })()`
 
   const first = await configureSession(options, false)
   beforeSmokeBootstrapReply = async ({ sessionState }) => {
@@ -706,15 +1068,17 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   const runResult = session.run({ text: smokeReloadPrompt })
   void runResult.catch(() => {}) // The renderer may fail before reaching the result await below.
   try {
-    await waitForSmokeUi(window, [singleUser, partialAssistant, running].join(' && '), 'first in-flight delta')
+    await waitForSmokeUi(window, [singleUser, partialAssistant, messageTimesVisible, running].join(' && '), 'first in-flight delta and message times')
     const runId = session.getState().activeRun?.runId
     if (!releaseSmokeStream || !runId) throw new Error('Stream never reached the reload checkpoint')
     await reload()
-    await waitForSmokeUi(window, [singleUser, partialAssistant, running].join(' && '), 'partial text restored after reload')
+    await waitForSmokeUi(window, [singleUser, partialAssistant, messageTimesVisible, running].join(' && '), 'partial text and message times restored after reload')
     releaseSmokeStream()
     await waitForSmokeUi(window, [fullAssistant, pendingTwo].join(' && '), 'two concurrent questions')
     await reload()
-    const twoTools = countText('#messages .msg.system', '执行工具: AskUserQuestion') + ' === 2'
+    const twoTools = `Array.from(document.querySelectorAll('#messages [data-tool-status="running"]'))
+      .filter(node => node.querySelector('.tool-name')?.textContent === 'AskUserQuestion' && node.querySelector('time.tool-start[datetime]')
+        && node.textContent.includes('向用户提问（1 项）')).length === 2`
     await waitForSmokeUi(window, [singleUser, fullAssistant, pendingTwo, twoTools, running].join(' && '), 'questions and tools restored after reload')
     const question = session.getState().activeRun?.pendingInteractions[0]
     if (question?.kind !== 'question') throw new Error('The first pending interaction was not a question')
@@ -734,7 +1098,11 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     const result = await runResult
     if (result.status !== 'completed' || result.runId !== runId) throw new Error('Reload interrupted the original run')
     await reload()
-    await waitForSmokeUi(window, [singleUser, fullAssistant, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history visible after reload')
+    const twoCompletedTools = `Array.from(document.querySelectorAll('#messages [data-tool-status="succeeded"]'))
+      .filter(node => node.querySelector('.tool-name')?.textContent === 'AskUserQuestion'
+        && node.querySelector('time.tool-start[datetime]') && node.querySelector('time.tool-end[datetime]')
+        && /[0-9]/.test(node.querySelector('.tool-duration')?.textContent)).length === 2`
+    await waitForSmokeUi(window, [singleUser, fullAssistant, messageTimesVisible, twoCompletedTools, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history and tool timings visible after reload')
 
     const replacement = await configureSession(options, false)
     if (replacement.sessionState.sessionInstanceId === first.sessionState.sessionInstanceId) {
@@ -790,14 +1158,6 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
 
 async function runAutomatedSmokeCheck(): Promise<void> {
   if (!mainWindow) return
-  if (smokeDirectory) {
-    const smokeHomeDir = join(smokeDirectory, 'home')
-    mkdirSync(smokeHomeDir, { recursive: true })
-    process.env.HOME = smokeHomeDir
-    if (process.platform === 'win32') {
-      process.env.USERPROFILE = smokeHomeDir
-    }
-  }
   const result = await mainWindow.webContents.executeJavaScript(`
     (async () => {
       const boot = await window.agentChat.bootstrap();
@@ -818,6 +1178,9 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           workspaceRoot: boot.defaults.workspaceRoot,
         });
         const firstRun = await runTurn('Hello from Electron Renderer');
+        if (firstRun.usage?.maxContextTokens !== boot.defaults.maxContextTokens) {
+          throw new Error('The default context length did not reach the session');
+        }
         let deltaTimeout;
         const delta = await Promise.race([
           firstDelta,
@@ -911,6 +1274,10 @@ async function runAutomatedSmokeCheck(): Promise<void> {
         const userSelect = document.getElementById('userSelect');
         const removeUser = document.getElementById('removeUserBtn');
         await waitForDom(() => !userSelect.disabled, 'account controls ready');
+        const contextInput = document.getElementById('maxContextTokensInput');
+        if (contextInput.value !== '' || contextInput.placeholder !== String(boot.defaults.maxContextTokens)) {
+          throw new Error('The settings drawer did not show the default context length');
+        }
         if (userSelect.value !== '' || !removeUser.disabled) throw new Error('Expected protected default account');
         document.getElementById('addUserBtn').click();
         document.getElementById('newUserIdInput').value = 'smoke-alice';
@@ -939,9 +1306,21 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           () => document.getElementById('messages').textContent.includes('History turn 1'),
           'older history turn loaded in DOM',
         );
+        const allChatMessages = () => [...document.querySelectorAll('#messages .msg.user, #messages .msg.assistant')];
+        const historyTimesVisible = (messages) => messages.every(message => allChatMessages().some(node =>
+          node.querySelector('.msg-text').textContent === message.text &&
+          node.querySelector('time.msg-time:not([hidden])')?.dateTime === new Date(message.timestamp).toISOString()
+        ));
+        const previewTimesVisible = historyTimesVisible([...pageOlder.turns, ...pageLatest.turns].flatMap(turn => turn.messages));
         const previousInstance = (await window.agentChat.getState()).sessionInstanceId;
         const resumeButton = Array.from(document.querySelectorAll('.preview-banner button'))
           .find((button) => button.textContent === '继续该会话');
+        const candidateContextTokens = ${DEFAULT_MAX_OUTPUT_TOKENS + 128_000};
+        const customContextTokens = boot.defaults.maxContextTokens === candidateContextTokens
+          ? candidateContextTokens + 128000 : candidateContextTokens;
+        document.getElementById('toggleCfgBtn').click();
+        contextInput.value = String(customContextTokens);
+        document.getElementById('closeCfgBtn').click();
         resumeButton.click();
         await waitForDom(
           () => !document.getElementById('sendBtn').disabled &&
@@ -961,9 +1340,11 @@ async function runAutomatedSmokeCheck(): Promise<void> {
         const composingEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
         prompt.dispatchEvent(composingEnter);
         prompt.dispatchEvent(new CompositionEvent('compositionend'));
+        const imeConfirmEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+        prompt.dispatchEvent(imeConfirmEnter);
         const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, cancelable: true });
         prompt.dispatchEvent(imeEnter);
-        const imeKeptDraft = !composingEnter.defaultPrevented && !imeEnter.defaultPrevented && prompt.value === 'hello';
+        const imeKeptDraft = !composingEnter.defaultPrevented && !imeConfirmEnter.defaultPrevented && !imeEnter.defaultPrevented && prompt.value === 'hello';
         prompt.value = '';
         const regularEnter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
         prompt.dispatchEvent(regularEnter);
@@ -975,12 +1356,20 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           hasTurn2: document.getElementById('messages').textContent.includes('History turn 2'),
           hasTurn3: document.getElementById('messages').textContent.includes('History turn 3 after resume'),
           hasCopyButtons,
+          previewTimesVisible,
+          resumedTimesVisible: historyTimesVisible(resumed.history) &&
+            allChatMessages().every(node => node.querySelector('time.msg-time[datetime]:not([hidden])')),
           imeSafe: imeKeptDraft && regularEnter.defaultPrevented,
           continuedFromPreview: continuedState.persistence.mode === 'resume_only' &&
             continuedState.sessionInstanceId !== previousInstance,
           resumedPageShownOnce: messageTexts.length === expectedTexts.length &&
             expectedTexts.every((text, index) => messageTexts[index] === text),
         };
+        const resumedContextRun = await runTurn('Verify context length after resume');
+        if (resumedContextRun.status !== 'completed' || resumedContextRun.usage?.maxContextTokens !== customContextTokens) {
+          throw new Error('The context length from the settings drawer did not reach the resumed session');
+        }
+        await waitForDom(() => !removeUser.disabled, 'account controls ready after the resumed turn');
         removeUser.click();
         if (userSelect.value !== '' || userSelect.options.length !== 1 ||
             !(await window.agentChat.hasPersistedSession({ userId: 'smoke-alice', sessionId: 'smoke-hist-1' }))) {
@@ -1008,6 +1397,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
           disabledMode: state.persistence?.mode,
           runStatus: firstRun.status,
           text: firstRun.text,
+          contextTokens: { default: firstRun.usage.maxContextTokens, resumed: resumedContextRun.usage.maxContextTokens },
           deltaCount: events.filter((e) => e.type === 'message.delta' && e.runId === firstRun.runId && e.sessionInstanceId === state.sessionInstanceId).length,
           uiCheck,
           historyCheck: {
@@ -1056,6 +1446,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     !ui.hasTurn2 ||
     !ui.hasTurn3 ||
     !ui.hasCopyButtons ||
+    !ui.previewTimesVisible ||
+    !ui.resumedTimesVisible ||
     !ui.imeSafe ||
     !ui.continuedFromPreview ||
     !ui.resumedPageShownOnce ||
@@ -1094,6 +1486,12 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     await manager.closeSession()
     await mainWindow.loadFile(join(__dirname, 'index.html'))
     await checkSkillsDemo(mainWindow)
+    await manager.closeSession()
+    await mainWindow.loadFile(join(__dirname, 'index.html'))
+    await checkDiagramDemo(mainWindow, () => manager.closeSession())
+    await manager.closeSession()
+    await mainWindow.loadFile(join(__dirname, 'index.html'))
+    await checkProjectNavigation(mainWindow, () => manager.closeSession())
   }
   app.quit()
 }
@@ -1119,15 +1517,16 @@ app.whenReady().then(async () => {
   mainWindow.on('closed', () => {
     mainWindow = null
   })
-  if (smokeMode) {
-    try {
-      await runAutomatedSmokeCheck()
-    } catch (err) {
-      console.error('ELECTRON_SMOKE_FAILED:', err)
-      quitCode = 1
-      app.quit()
-    }
+  if (diagramSmokeMode) {
+    await checkDiagramDemo(mainWindow, () => manager.closeSession())
+    app.quit()
+  } else if (smokeMode) {
+    await runAutomatedSmokeCheck()
   }
+}).catch((err) => {
+  console.error(smokeMode ? 'ELECTRON_SMOKE_FAILED:' : 'ELECTRON_START_FAILED:', err)
+  quitCode = 1
+  app.quit()
 })
 
 app.on('window-all-closed', () => {
@@ -1140,6 +1539,7 @@ app.on('before-quit', async (event) => {
   event.preventDefault()
   if (quitting) return
   quitting = true
+  startupShutdown.abort()
   try {
     await manager.dispose()
   } catch (err) {
@@ -1147,11 +1547,15 @@ app.on('before-quit', async (event) => {
     console.error('ELECTRON_DISPOSE_FAILED:', err instanceof Error ? err.message : 'Unknown shutdown error')
   } finally {
     try {
-      if (mockServer) {
-        await new Promise<void>((resolveClose) => mockServer!.close(() => resolveClose()))
+      await timingLog.flush()
+      const server = mockServer
+      if (server) {
+        await new Promise<void>((resolveClose, rejectClose) => {
+          server.close((err) => err ? rejectClose(err) : resolveClose())
+          server.closeAllConnections()
+        })
         mockServer = null
       }
-      if (smokeDirectory) rmSync(smokeDirectory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
     } catch (err) {
       quitCode ||= 1
       console.error('ELECTRON_CLEANUP_FAILED:', err instanceof Error ? err.message : 'Unknown cleanup error')

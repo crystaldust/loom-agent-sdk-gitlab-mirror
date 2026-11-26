@@ -6,14 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { type AgentEvent, type AgentSession } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 import { readSessionMessages } from '../../src/sessionStore.js'
-
-const HOST_RUNTIME = join(
-  process.cwd(),
-  'dist',
-  'runtime',
-  `${process.platform}-${process.arch}`,
-  process.platform === 'win32' ? 'loom-runtime.exe' : 'loom-runtime',
-)
+import { HOST_RUNTIME } from '../helpers/hostRuntime.js'
 
 function writeSseEvent(res: ServerResponse, type: string, data: object): void {
   res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
@@ -66,7 +59,7 @@ function createTempFixture(): { root: string; workspace: string; homeDir: string
   return { root, workspace, homeDir, skillsDir }
 }
 
-describe.skipIf(!existsSync(HOST_RUNTIME))('SDK controlled skills with real Runtime', () => {
+describe('SDK controlled skills with real Runtime', () => {
   it('keeps the base 8-tool contract when skillsDirs is omitted and rejects explicit skill calls', async () => {
     const { root, workspace, homeDir } = createTempFixture()
     const requests: Array<{ tools?: Array<{ name: string }> }> = []

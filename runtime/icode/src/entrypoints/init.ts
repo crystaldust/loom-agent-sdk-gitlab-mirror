@@ -47,7 +47,10 @@ import {
 import { configureGlobalAgents } from '../utils/proxy.js'
 import { isBetaTracingEnabled } from '../utils/telemetry/betaSessionTracing.js'
 import { getTelemetryAttributes } from '../utils/telemetryAttributes.js'
-import { initializeShellCapabilities } from '../utils/shell/shellCapabilities.js'
+import {
+  initializeDirectProviderShellCapabilities,
+  initializeShellCapabilities,
+} from '../utils/shell/shellCapabilities.js'
 
 // initialize1PEventLogging is dynamically imported to defer OpenTelemetry sdk-logs/resources
 
@@ -58,7 +61,7 @@ export const init = memoize(async (): Promise<void> => {
   if (isDirectProviderMode()) {
     enableConfigs()
     setupGracefulShutdown()
-    await initializeShellCapabilities()
+    await initializeDirectProviderShellCapabilities()
     return
   }
   const initStartTime = Date.now()

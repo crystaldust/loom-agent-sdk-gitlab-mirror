@@ -1,3 +1,5 @@
+import { isDirectProviderMode } from './directProviderMode.js'
+
 // Constants for timeout values
 const DEFAULT_TIMEOUT_MS = 120_000 // 2 minutes
 const MAX_TIMEOUT_MS = 600_000 // 10 minutes
@@ -10,6 +12,7 @@ type EnvLike = Record<string, string | undefined>
  * @param env Environment variables to check (defaults to process.env for production use)
  */
 export function getDefaultBashTimeoutMs(env: EnvLike = process.env): number {
+  if (isDirectProviderMode()) return DEFAULT_TIMEOUT_MS
   const envValue = env.BASH_DEFAULT_TIMEOUT_MS
   if (envValue) {
     const parsed = parseInt(envValue, 10)
@@ -26,6 +29,7 @@ export function getDefaultBashTimeoutMs(env: EnvLike = process.env): number {
  * @param env Environment variables to check (defaults to process.env for production use)
  */
 export function getMaxBashTimeoutMs(env: EnvLike = process.env): number {
+  if (isDirectProviderMode()) return MAX_TIMEOUT_MS
   const envValue = env.BASH_MAX_TIMEOUT_MS
   if (envValue) {
     const parsed = parseInt(envValue, 10)

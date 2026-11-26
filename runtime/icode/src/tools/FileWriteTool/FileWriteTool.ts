@@ -356,7 +356,7 @@ export const FileWriteTool = buildTool({
 
     // Log when writing to a memory file (event name kept for continuity)
     if (isTopLevelMemoryFilePath(fullFilePath)) {
-      logEvent('tengu_write_claudemd', {})
+      logEvent('tengu_write_memory_md', {})
     }
 
     let gitDiff: ToolUseDiff | undefined
