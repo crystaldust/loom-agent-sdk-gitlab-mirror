@@ -198,7 +198,6 @@ export const SOURCES = [
 
 /**
  * The JSON Schema URL for Loom settings
- * You can edit the contents at https://github.com/SchemaStore/schemastore/blob/master/src/schemas/json/claude-code-settings.json
  */
 export const LOOM_SETTINGS_SCHEMA_URL =
-  'https://json.schemastore.org/claude-code-settings.json'
+  'https://loom.aicoda.tech/schemas/loom-settings.json'

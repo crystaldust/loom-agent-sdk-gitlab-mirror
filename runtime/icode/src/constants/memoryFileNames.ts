@@ -20,9 +20,13 @@ import { getFsImplementation } from '../utils/fsOperations.js'
  *    IntelliJ / VS, where C# File.Exists is false for directories) aligned.
  */
 export const LOOM_MEMORY_FILE = 'LOOM.md'
-export const LEGACY_MEMORY_FILE = 'CLAUDE.md'
+// LOOM PATCH: External SDK builds disable implicit project memory files and do
+// not embed legacy CLAUDE.md filenames into delivered runtime binaries.
+export const LEGACY_MEMORY_FILE =
+  process.env.USER_TYPE === 'ant' ? 'CLAUDE.md' : LOOM_MEMORY_FILE
 export const LOOM_LOCAL_MEMORY_FILE = 'LOOM.local.md'
-export const LEGACY_LOCAL_MEMORY_FILE = 'CLAUDE.local.md'
+export const LEGACY_LOCAL_MEMORY_FILE =
+  process.env.USER_TYPE === 'ant' ? 'CLAUDE.local.md' : LOOM_LOCAL_MEMORY_FILE
 
 function isRegularFileSync(path: string): boolean {
   try {

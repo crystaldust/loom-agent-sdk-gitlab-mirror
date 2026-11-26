@@ -257,7 +257,7 @@ export const SettingsSchema = lazySchema(() =>
   z
     .object({
       $schema: z
-        .literal(LOOM_SETTINGS_SCHEMA_URL)
+        .string()
         .optional()
         .describe(`JSON Schema reference for ${LOOM_PRODUCT_NAME} settings`),
       apiKeyHelper: z
@@ -1035,10 +1035,10 @@ export const SettingsSchema = lazySchema(() =>
         .array(z.string())
         .optional()
         .describe(
-          'Glob patterns or absolute paths of memory files (LOOM.md, legacy CLAUDE.md) to exclude from loading. ' +
+          'Glob patterns or absolute paths of memory files (LOOM.md) to exclude from loading. ' +
             'Patterns are matched against absolute file paths using picomatch. ' +
             'Only applies to User, Project, and Local memory types (Managed/policy files cannot be excluded). ' +
-            'Examples: "/home/user/monorepo/LOOM.md", "**/code/CLAUDE.md", "**/some-dir/.loom/rules/**"',
+            'Examples: "/home/user/monorepo/LOOM.md", "**/code/LOOM.md", "**/some-dir/.loom/rules/**"',
         ),
       pluginTrustMessage: z
         .string()

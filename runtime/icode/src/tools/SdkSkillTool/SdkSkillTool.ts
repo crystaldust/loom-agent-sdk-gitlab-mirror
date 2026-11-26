@@ -1,13 +1,8 @@
 import { z } from 'zod/v4'
-import {
-  loadSkillBodySafe,
-  SKILL_NAME_PATTERN,
-} from '../../../../../src/skillsStore.js'
+import { SKILL_NAME_PATTERN } from '../../../../../src/skillsStore.js'
 import { currentThreadId } from '../../bootstrap/threadContext.js'
-import {
-  getDirectProviderThreadState,
-  isProtectedSdkPath,
-} from '../../cli/directProviderState.js'
+import { getDirectProviderThreadState } from '../../cli/directProviderState.js'
+import { scanSdkResource } from '../../cli/sdkResourceScan.js'
 import { buildTool, type ToolDef } from '../../Tool.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 
@@ -63,7 +58,7 @@ export const SdkSkillTool = buildTool({
   async checkPermissions(input) {
     return { behavior: 'allow', updatedInput: input }
   },
-  async call(input: Input) {
+  async call(input: Input, context) {
     const threadId = currentThreadId()
     const dpState = getDirectProviderThreadState(threadId)
     const rawName = input.skill.trim().replace(/^\/+/, '')
@@ -100,10 +95,11 @@ export const SdkSkillTool = buildTool({
     }
 
     try {
-      const loaded = loadSkillBodySafe(entry, {
-        args: input.args,
-        isProtectedPath: (candidate) => isProtectedSdkPath(candidate, dpState),
+      const signal = context.abortController.signal
+      const loaded = await scanSdkResource('skill_body', { entry, args: input.args }, {
+        signal, protectedState: dpState, threadId,
       })
+      signal.throwIfAborted()
 
       dpState?.emit?.({
         type: 'skill_invoked',

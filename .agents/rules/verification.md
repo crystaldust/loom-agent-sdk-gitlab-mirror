@@ -28,7 +28,7 @@ paths:
 
 | 链路 | 检查重点 |
 |---|---|
-| Linux Electron 与跨平台宿主 | 实际架构、CPU 指令集、glibc、ELF 执行策略和 Electron 版本；app.asar 外的静态可执行资源；主进程持有、渲染层重载、正常及异常退出进程树回收（POSIX fd 3 进程组与 Windows stdin EOF 任务树）；Windows 禁用 Bash |
+| Linux Electron 与跨平台宿主 | 实际架构、CPU 指令集、glibc、ELF 执行策略和 Electron 版本；app.asar 外的静态可执行资源；主进程持有、渲染层重载、正常关闭和宿主崩溃后的进程树回收（POSIX fd 3 进程组与 Windows stdin EOF 任务树）；Linux Runtime 自身强制退出后，仍需回收在途 Bash 和已返回命令的同组子进程；Windows 禁用 Bash |
 | DeepSeek 直连 | 实际配置端点和模型；非 thinking 且无非标字段污染；客户端工具配对、message_stop 流式终止、半途断流、超时、错误及压缩；不经过 ACP / LBS |
 | 行业资料 | typed 配置到达 Runtime；每任务首次模型请求前载入；realpath 只读防越界、更新生效、压缩后重读及预算；区分预载入口与实际读取依据 |
 | 受控本地技能 | skillsDirs 显式挂载与 listSkills 免 Runtime 枚举；只读与 realpath 防越界；拒绝非普通文件与 FIFO 防挂起；模型按需调用与显式触发；禁止内联 shell、提权及模型覆写 |

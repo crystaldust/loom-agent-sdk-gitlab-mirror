@@ -3,14 +3,30 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { AgentSdkError } from './errors.js'
+import type { WorkspaceBindingInput, WorkspaceHistoryBinding } from './protocol/workspaceScope.js'
+import type { ArtifactVerifyCandidateFile } from './protocol/v1.js'
 import type { AgentErrorCode } from './types.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 
 export interface InternalSdkDeps {
   homeDir?: string
+  loomRootDir?: string
   runtimePath?: string
   ripgrepPath?: string
+  workingDirectory?: string
+  baseEnv?: NodeJS.ProcessEnv
+  workspaceBinding?: WorkspaceBindingInput
+  historyWorkspaceBinding?: WorkspaceHistoryBinding
+  verifySubmittedFiles?: (
+    files: ArtifactVerifyCandidateFile[],
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
   cancelSettleTimeoutMs?: number
+  startupSlowThresholdMs?: number
+  turnAdmissionTimeoutMs?: number
+  terminalAckTimeoutMs?: number
+  turnInterruptTimeoutMs?: number
+  permissionRespondTimeoutMs?: number
+  sessionDeleteTimeoutMs?: number
 }
 
 export interface SdkStoragePaths {
@@ -206,6 +222,65 @@ export function deriveSdkStoragePathsFromAccountKey(
 
 export function deriveSdkStoragePaths(realHomeDir: string, userId?: unknown): SdkStoragePaths {
   return deriveSdkStoragePathsFromAccountKey(realHomeDir, resolveAccountKeyFromUserId(userId))
+}
+
+export function deriveSdkStoragePathsFromLoomRoot(
+  realLoomDir: string,
+  accountKey?: string,
+): SdkStoragePaths {
+  const normalizedAccountKey = normalizeAccountKeyInput(accountKey)
+  const loomDir = realLoomDir
+  const projectsRootDir = join(loomDir, 'projects')
+  const baseSdkProjectsDir = join(projectsRootDir, 'agent-sdk')
+  const baseSdkStateDir = join(loomDir, 'agent-sdk')
+  const runtimeConfigSegments = ['agent-sdk', 'runtime'] as const
+  const sdkProjectsSegments = normalizedAccountKey
+    ? ['projects', 'agent-sdk', SDK_USERS_DIR_NAME, normalizedAccountKey]
+    : ['projects', 'agent-sdk']
+  const stateScopeSegments = normalizedAccountKey
+    ? ['agent-sdk', SDK_USERS_DIR_NAME, normalizedAccountKey]
+    : ['agent-sdk']
+  const sdkProjectsDir = normalizedAccountKey
+    ? join(baseSdkProjectsDir, SDK_USERS_DIR_NAME, normalizedAccountKey)
+    : baseSdkProjectsDir
+  const sdkStateDir = normalizedAccountKey
+    ? join(baseSdkStateDir, SDK_USERS_DIR_NAME, normalizedAccountKey)
+    : baseSdkStateDir
+
+  return {
+    realHomeDir: realLoomDir,
+    loomDir,
+    projectsRootDir,
+    baseSdkProjectsDir,
+    sdkProjectsDir,
+    baseSdkStateDir,
+    sdkStateDir,
+    ...(normalizedAccountKey ? { accountKey: normalizedAccountKey } : {}),
+    sdkProjectsSegments,
+    runtimeConfigSegments,
+    locksDirSegments: [...stateScopeSegments, 'locks'],
+    artifactsRootSegments: [...stateScopeSegments, 'artifacts'],
+    tmpDirSegments: [...stateScopeSegments, 'tmp'],
+    runtimeConfigDir: join(baseSdkStateDir, 'runtime'),
+    locksDir: join(sdkStateDir, 'locks'),
+    artifactsRootDir: join(sdkStateDir, 'artifacts'),
+    tmpDir: join(sdkStateDir, 'tmp'),
+  }
+}
+
+export function resolveReadOnlyStoragePaths(
+  internalDeps: InternalSdkDeps | undefined,
+  accountKey: string | undefined,
+  errorCode: AgentErrorCode = 'session_recovery_failed',
+): SdkStoragePaths | null {
+  if (internalDeps?.loomRootDir !== undefined) {
+    const realLoomDir = inspectHomeDirReadOnly(internalDeps.loomRootDir, true, errorCode)
+    if (!realLoomDir) return null
+    return deriveSdkStoragePathsFromLoomRoot(realLoomDir, accountKey)
+  }
+  const realHomeDir = inspectHomeDirReadOnly(internalDeps?.homeDir, true, errorCode)
+  if (!realHomeDir) return null
+  return deriveSdkStoragePathsFromAccountKey(realHomeDir, accountKey)
 }
 
 export function formatEphemeralArtifactsLeaf(sessionId: string, instanceId?: string): string {

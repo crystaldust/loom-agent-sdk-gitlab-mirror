@@ -1425,7 +1425,7 @@ export function areMcpConfigsAllowedWithEnterpriseMcpConfig(
   // unbreak the VSCode extension for certain enterprise customers who have enterprise MCP config enabled.
   // https://anthropic.slack.com/archives/C093UA0KLD7/p1764975463670109
   return Object.values(configs).every(
-    c => c.type === 'sdk' && c.name === 'claude-vscode',
+    c => c.type === 'sdk' && c.name === 'loom-vscode',
   )
 }
 

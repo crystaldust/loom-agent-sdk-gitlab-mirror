@@ -19,6 +19,7 @@ import {
   computeProjectKey,
   deriveSdkStoragePaths,
   getSessionArtifactsPath,
+  getSessionEphemeralArtifactsPath,
   getSessionJournalPath,
   getSessionLockPath,
   realpathCanonical,
@@ -56,6 +57,11 @@ type StubMode =
   | 'post-seal-cancel'
   | 'persist-fail-mid-turn'
   | 'delete-busy'
+  | 'hang-restore'
+  | 'hang-delete'
+  | 'late-admission'
+  | 'late-admission-error-ack'
+  | 'late-terminal-ack'
 
 function createStubRuntimeScript(dir: string, mode: StubMode = 'normal'): string {
   const scriptPath = join(dir, `stub-runtime-${mode}-${Math.random().toString(16).slice(2)}.mjs`)
@@ -78,6 +84,7 @@ let sealingTimer = null
 let activeRunId = null
 let cancelAccepted = false
 let sealing = false
+let beforeClose
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
 const emitEvent = (ev) => send({ jsonrpc: '2.0', method: 'event', params: { threadId: activeThreadId, event: ev } })
@@ -88,7 +95,10 @@ const appendRecord = (rec) => {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
-rl.on('close', () => process.exit(0))
+rl.on('close', () => {
+  if (beforeClose) beforeClose()
+  process.stdout.end(() => process.exit(0))
+})
 rl.on('line', (line) => {
   if (!line.trim()) return
   const msg = JSON.parse(line)
@@ -107,6 +117,7 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'session/delete') {
+    if (mode === 'hang-delete') return
     if (mode === 'delete-busy') {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: 'session_busy', message: 'Busy in other OS process' } })
       return
@@ -127,6 +138,7 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'thread/start') {
+    if (mode === 'hang-restore') return
     if (mode === 'path-with-401-error') {
       send({
         jsonrpc: '2.0',
@@ -195,6 +207,15 @@ rl.on('line', (line) => {
     }
 
     appendRecord({ type: 'turn.started', runId, messageId: runId, text: msg.params.text, seq: seq++, ts: Date.now() })
+    if (mode === 'late-admission' || mode === 'late-admission-error-ack') {
+      beforeClose = () => {
+        emitEvent({ type: 'turn_accepted', logId: activeLogId, runId })
+        send({ jsonrpc: '2.0', id: msg.id, ...(mode === 'late-admission'
+          ? { result: { ok: true } }
+          : { error: { code: 'turn_failed', message: 'Late Runtime error' } }) })
+      }
+      return
+    }
     emitEvent({ type: 'turn_accepted', logId: activeLogId, runId })
 
     if (mode === 'crash-after-admission-before-finished') {
@@ -239,6 +260,13 @@ rl.on('line', (line) => {
     emitEvent({ type: 'assistant_text', messageId: runId + ':a:1', text: 'ok: ' + msg.params.text })
     emitEvent({ type: 'result', subtype: 'success', durationMs: 5, isError: false })
     emitEvent({ type: 'turn_finished', runId, status: 'completed' })
+    if (mode === 'late-terminal-ack') {
+      beforeClose = () => {
+        emitEvent({ type: 'turn_finished', runId, status: 'failed', errorCode: 'model_request_error' })
+        send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+      }
+      return
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
     return
   }
@@ -397,6 +425,80 @@ describe('SessionOwner journal persistence contracts, lease, crash recovery, and
     expect(await deletePersistedSessionState({ sessionId: 'lease-1' }, { homeDir, runtimePath })).toBe(true)
     expect(await hasPersistedSessionState({ sessionId: 'lease-1' }, { homeDir })).toBe(false)
     expect(await deletePersistedSessionState({ sessionId: 'lease-1' }, { homeDir, runtimePath })).toBe(false)
+  })
+
+  it('uses the restore budget for existing journals and reclaims the maintenance Runtime after a delete timeout', async () => {
+    const dir = makeTempDir('sdk-restore-deadlines-')
+    const homeDir = join(dir, 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const options = { workspaceRoot: dir, model: BASE_MODEL, sessionId: 'same-journal', onEvent: () => {} }
+    const runtimePath = createStubRuntimeScript(dir)
+    const session = await SessionOwner.create(options, { homeDir, runtimePath })
+    await session.dispose()
+
+    await expect(SessionOwner.create({ ...options, runtimeTimeouts: { threadStartMs: 1200, resumeMs: 60 } }, {
+      homeDir, runtimePath: createStubRuntimeScript(dir, 'hang-restore'),
+    })).rejects.toMatchObject({ code: 'model_timeout', timeout: { phase: 'restore', budgetMs: 60 } })
+    await expect(deletePersistedSessionState({ sessionId: options.sessionId }, {
+      homeDir, runtimePath: createStubRuntimeScript(dir, 'hang-delete'), sessionDeleteTimeoutMs: 60,
+    })).rejects.toMatchObject({ code: 'model_timeout', timeout: { phase: 'session_delete', budgetMs: 60 } })
+    expect(await deletePersistedSessionState({ sessionId: options.sessionId }, { homeDir, runtimePath })).toBe(true)
+  })
+
+  it('reconciles one committed terminal result and drops the conflicting late frame during teardown', async () => {
+    const dir = makeTempDir('sdk-late-terminal-')
+    const homeDir = join(dir, 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const sessionId = 'late-terminal'
+    const events: AgentEvent[] = []
+    const session = await SessionOwner.create({
+      workspaceRoot: dir, model: BASE_MODEL, sessionId, onEvent: (event) => events.push(event),
+    }, { homeDir, runtimePath: createStubRuntimeScript(dir, 'late-terminal-ack'), terminalAckTimeoutMs: 45 })
+    try {
+      const result = await session.run({ text: 'Preserve the journal outcome' })
+      expect(result).toMatchObject({ status: 'completed', text: 'ok: Preserve the journal outcome' })
+      expect(session.getState().lifecycle).toBe('unavailable')
+      expect(events.filter((event) => event.type === 'run.completed')).toHaveLength(1)
+      const page = await readSessionMessages({ sessionId }, { homeDir })
+      expect(page.turns.map(({ status }) => status)).toEqual(['completed'])
+    } finally {
+      await session.dispose()
+    }
+  })
+
+  it.each(['late-admission', 'late-admission-error-ack'] as const)('reconciles a journaled admission after a timeout with %s', async mode => {
+    const dir = makeTempDir('sdk-late-admission-')
+    const homeDir = join(dir, 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const sessionId = mode
+    const events: AgentEvent[] = []
+    let activeWhenCancelling: string | undefined
+    let cancellation: Promise<{ confirmed: boolean; settled: boolean }> | undefined
+    const session = await SessionOwner.create({
+      workspaceRoot: dir, model: BASE_MODEL, sessionId, onEvent: (event) => {
+        events.push(event)
+        if (event.type === 'diagnostic' && event.details?.phase === 'turn_admission') {
+          activeWhenCancelling = session.getState().activeRun?.status
+          cancellation = session.cancel().then(({ confirmed }) => ({
+            confirmed,
+            settled: session.getState().activeRun === null,
+          }))
+        }
+      },
+    }, { homeDir, runtimePath: createStubRuntimeScript(dir, mode), turnAdmissionTimeoutMs: 45 })
+    try {
+      const result = await session.run({ text: 'Admission exists only in the journal until teardown' })
+      expect(result).toMatchObject({ status: 'interrupted', error: { code: 'model_timeout' } })
+      expect(activeWhenCancelling).toBe('admitting')
+      expect(await cancellation).toEqual({ confirmed: true, settled: true })
+      expect(session.getState().lifecycle).toBe('unavailable')
+      expect(events.filter((event) => event.type === 'run.state' && event.status === 'started')).toHaveLength(1)
+      expect(events.filter((event) => event.type === 'run.completed')).toHaveLength(1)
+      const page = await readSessionMessages({ sessionId }, { homeDir })
+      expect(page.turns.map(({ runId }) => runId)).toEqual([result.runId])
+    } finally {
+      await session.dispose()
+    }
   })
 
   it('handles admission rejection, pre/post admission crashes, mid-turn persistence failure locking, and post-seal cancel', async () => {
@@ -781,7 +883,11 @@ rl.on('line', (line) => {
     expect(readFileSync(envLogFile, 'utf8')).not.toContain('alice@corp.com')
     expect(readFileSync(envLogFile, 'utf8')).not.toContain('bob@corp.com')
 
-    // Concurrent disabled sessions with same (userId, sessionId) succeed with separate tmp ephemeral dirs
+    // An old host can still be using the unsuffixed path while new instances start.
+    const oldHostDir = getSessionEphemeralArtifactsPath(deriveSdkStoragePaths(homeDir, 'alice@corp.com'), sharedSid)
+    mkdirSync(oldHostDir, { recursive: true })
+    const oldHostFile = join(oldHostDir, 'old-host.txt')
+    writeFileSync(oldHostFile, 'other host file')
     const disabled1 = await SessionOwner.create(
       { workspaceRoot: ws, model: BASE_MODEL, sessionId: sharedSid, userId: 'alice@corp.com', persistence: 'disabled', onEvent: () => {} },
       { homeDir, runtimePath: recordingScript },
@@ -794,6 +900,7 @@ rl.on('line', (line) => {
       (disabled2 as unknown as { ephemeralArtifactsDir?: string }).ephemeralArtifactsDir,
     )
     await Promise.all([disabled1.dispose(), disabled2.dispose()])
+    expect(readFileSync(oldHostFile, 'utf8')).toBe('other host file')
 
     // A protocol error still reports unavailable, while failed Runtime cleanup retains the lease.
     let sawUnavailableResolve!: () => void

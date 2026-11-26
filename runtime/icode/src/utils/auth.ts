@@ -93,7 +93,7 @@ const DEFAULT_API_KEY_HELPER_TTL = 5 * 60 * 1000
 function isManagedOAuthContext(): boolean {
   return (
     isEnvTruthy(process.env.LOOM_REMOTE) ||
-    process.env.LOOM_ENTRYPOINT === 'claude-desktop'
+    process.env.LOOM_ENTRYPOINT === 'loom-desktop'
   )
 }
 
@@ -1206,7 +1206,7 @@ export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
   warning?: string
 } {
   if (!shouldUseClaudeAIAuth(tokens.scopes)) {
-    logEvent('tengu_oauth_tokens_not_claude_ai', {})
+    logEvent('tengu_oauth_tokens_not_loom', {})
     return { success: true }
   }
 
@@ -1697,7 +1697,7 @@ export function isTeamSubscriber(): boolean {
 export function isTeamPremiumSubscriber(): boolean {
   return (
     getSubscriptionType() === 'team' &&
-    getRateLimitTier() === 'default_claude_max_5x'
+    getRateLimitTier() === 'default_loom_max_5x'
   )
 }
 

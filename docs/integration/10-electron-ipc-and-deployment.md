@@ -27,6 +27,7 @@
 | 示例通道 | 主进程行为 |
 |---|---|
 | agent:configure | 验证配置及发送者后新建或续聊（透传 permissionMode、domainKnowledgeDir 与 skillsDirs），同时返回状态、展示历史和分页游标 |
+| agent:startup-progress | 按本次配置请求 ID 转发阶段进度。慢于 5 秒时由渲染层显示握手、建会话或恢复阶段 |
 | agent:saveSettings | 校验并持久化宿主设置与凭证（不直接暴露明文密钥给渲染层） |
 | agent:bootstrap | 同步采集展示历史与活动快照。回包可以附宿主配置默认值与凭据掩码 |
 | agent:send / agent:run | 经 manager.getSession() 调用会话（支持可选显式 skill 触发）。send 返回接纳信息，run 返回单轮结果 |
@@ -43,19 +44,22 @@
 - 收到非 `completed` 的 `run.completed`（或读取历史 `PersistedTurn`）时，将 `result.status` 与 `error`（`[code] message`）同步记入状态提示，避免用户只看到截断文本。
 - 收到 `session.state('closing')` 时立即通知界面禁用输入；收到 `session.state('closed')` 时清理主进程展示缓存。
 
-`before-quit` 等待 SDK 托管器处理在途创建与进程回收，应用继续负责自身的退出流程。例如：
+`before-quit` 先中止传给 `SessionOptions.signal` 的启动信号，再等待 SDK 托管器回收进程。示例为交互运行设置 5 分钟执行预算，等待人工交互期间暂停，预算用尽后发起取消并按取消结果回收。
 
 ```ts
 import { app } from 'electron'
 import { createSessionManager } from '@loom/agent-sdk'
 
 const manager = createSessionManager()
+// Pass startupShutdown.signal to each create/replace/resume call.
+const startupShutdown = new AbortController()
 let quitting = false
 
 app.on('before-quit', (event) => {
   event.preventDefault()
   if (quitting) return
   quitting = true
+  startupShutdown.abort()
   void manager.dispose().then(
     () => app.exit(0),
     (error: unknown) => {
@@ -76,6 +80,12 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 
 宿主可为多个可信窗口分别持有托管器或直接持有会话。全局注册一次 IPC，在主进程按已登记窗口、账户和实例验证请求，再将事件推到对应的受信任页面。页面关闭时清理对应会话，应用退出时等待所有仍持有的会话清理完成并处理失败。
 
+### 3.4 Docker 工作区
+
+由主进程保存并核验 Docker 启动配置。会话创建、恢复、历史与技能扫描使用主进程选定的执行目标，历史接口同时使用该目标的 `workspaceRoot`。渲染层只传入允许的任务、分页和交互字段。向界面展示的产物使用 `RunResult.files[].path`，容器路径保留用于诊断。
+
+按 [12 Docker 工作区接入](12-docker-workspaces.md) 准备挂载，确保 Electron 的 `asarUnpack` 暴露实际可绑定的 Linux 二进制目录。Demo 实现可在源码中的 `examples/electron` 查看。
+
 ## 4. 目标环境上线验收清单
 
 面向客户发布前，须在目标部署环境（Linux 实机、真实打包后的 `electron-builder` 产物与目标模型端点）逐项验收（Mock 服务不能替代实机验收）：
@@ -84,7 +94,7 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 |---|---|
 | 交付校验与包加载 | SHA256SUMS 校验通过；安装 tgz 后无需额外安装 zod 或 Bun 即可在 CJS 与 ESM 导入 |
 | 打包与运行环境 | electron-builder 产物在目标 Linux（CPU、glibc、ELF 策略、noexec）与目标 Electron 版本正常启动；app.asar.unpacked 下 loom-runtime 与 rg 权限 0755 且可执行 |
-| 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩；请求无 thinking 与非标字段；SSE 中断报 stream_interrupted；401/429/400/超时映射准确 |
+| 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩。官方 DeepSeek 生成请求显式关闭 thinking，其余兼容端点省略 thinking，均省略非标字段。SSE 中断报 stream_interrupted，鉴权、限流、请求错误与超时映射准确 |
 | 凭证与隔离 | 个人 ~/.loom、~/.claude 及宿主环境变量不污染会话；环境变量与诊断日志无 apiKey 明文；Windows/Linux 配置加密或 0600 权限 |
 | 基础权限与只读守卫 | workspaceRoot 与 outputDir 自动放行；domainKnowledgeDir 与 skillsDirs 严格只读且越界符号链接拒绝；受保护 ~/.loom 子树不可穿透，skillsDirs 指向受保护 ~/.loom 目录时启动/枚举直接拒绝；未配 skillsDirs 时不开放 Skill 工具 |
 | default 与 bypassPermissions | default 下 Bash 每次必审、目录外写与受保护路径审批；bypassPermissions 下常规读写与 Bash 免审，且 AskUserQuestion、safetyCheck 敏感路径、只读目录写拒、~/.loom 保护与 POSIX root 无 sandbox 降级仍生效 |

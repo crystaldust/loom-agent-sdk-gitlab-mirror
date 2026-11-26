@@ -355,8 +355,7 @@ export function validateSkillInvocationInput(raw: unknown): SkillInvocationInput
   return { name }
 }
 
-function validateReadableDirectory(dirPath: string): { absDir: string; realDir: string } {
-  const absDir = resolve(dirPath)
+function validateReadableDirectory(dirPath: string, absDir = resolve(dirPath)): { absDir: string; realDir: string } {
   const pathIssue = getWindowsLocalPathIssue(dirPath, absDir)
   if (pathIssue) {
     throw new AgentSdkError('skills_unavailable', `Invalid skillsDir (${absDir}): ${pathIssue}`)
@@ -376,7 +375,7 @@ function validateReadableDirectory(dirPath: string): { absDir: string; realDir: 
   }
 }
 
-export function validateSkillsDirsInput(raw: unknown, homeDir?: string): string[] | undefined {
+export function validateSkillsDirsInput(raw: unknown, homeDir?: string, absoluteDirectories?: readonly string[]): string[] | undefined {
   if (raw === undefined) return undefined
   if (!Array.isArray(raw)) {
     throw new AgentSdkError('invalid_config', 'skillsDirs must be a non-empty array of local directory paths')
@@ -395,7 +394,7 @@ export function validateSkillsDirsInput(raw: unknown, homeDir?: string): string[
     if (typeof item !== 'string' || !item.trim()) {
       throw new AgentSdkError('invalid_config', `skillsDirs[${i}] must be a non-empty directory path`)
     }
-    const { absDir, realDir } = validateReadableDirectory(item)
+    const { absDir, realDir } = validateReadableDirectory(item, absoluteDirectories?.[i])
     if (isProtected(absDir) || isProtected(realDir)) {
       throw new AgentSdkError('skills_unavailable', `Configured skillsDir overlaps protected SDK storage (${absDir})`)
     }
@@ -843,11 +842,12 @@ export function loadSkillBodySafe(
 export async function listLocalSkills(
   options: { skillsDirs: string[] },
   homeDir?: string,
+  absoluteDirectories?: readonly string[],
 ): Promise<SkillsStatus> {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new AgentSdkError('invalid_config', 'listSkills({ skillsDirs }) requires an options object with skillsDirs')
   }
-  const normalizedDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
+  const normalizedDirs = validateSkillsDirsInput(options.skillsDirs, homeDir, absoluteDirectories)
   if (!normalizedDirs) {
     throw new AgentSdkError('invalid_config', 'listSkills({ skillsDirs }) requires a non-empty skillsDirs array')
   }

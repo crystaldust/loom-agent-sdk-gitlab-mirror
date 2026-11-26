@@ -14,7 +14,7 @@ import type {
   BuiltInAgentDefinition,
 } from '../loadAgentsDir.js'
 
-export const LOOM_GUIDE_AGENT_TYPE = 'claude-code-guide'
+export const LOOM_GUIDE_AGENT_TYPE = 'loom-guide'
 
 function getClaudeCodeGuideBasePrompt(): string {
   // Ant-native builds alias find/grep to embedded bfs/ugrep and remove the
@@ -48,7 +48,7 @@ function getClaudeCodeGuideBasePrompt(): string {
 - Only consult third-party SDK/API documentation when the user explicitly asks about that integration. First identify the actual SDK or provider from the user's request or project dependencies; use ${WEB_SEARCH_TOOL_NAME} to locate that provider's official documentation when needed.
 - Internal protocol names, compatibility environment variables, or model response formatting do not establish the actual model provider. Never label another product's documentation as ${LOOM_PRODUCT_NAME} documentation.
 - A compatible terminal IDE bridge is separate from the native ${LOOM_PRODUCT_NAME} IDE plugin. Do not promise that installing the native plugin enables /ide bridge connections.
-- Preserve real configuration identifiers such as LOOM.md, legacy CLAUDE.md, and supported compatibility paths; explain their scope instead of renaming them.`
+- Preserve real configuration identifiers such as LOOM.md and supported compatibility paths; explain their scope instead of renaming them.`
 }
 
 export const LOOM_GUIDE_AGENT: BuiltInAgentDefinition = {

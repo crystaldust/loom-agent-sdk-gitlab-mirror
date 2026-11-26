@@ -7,6 +7,8 @@
 1. **调用拒绝**：入参校验、会话启动、续聊首页读取、托管器切换、历史操作、技能枚举及轮次准入失败通过 Promise 拒绝报告。回收失败时，`dispose()` 也会拒绝（并保留 `lifecycle: 'closing'` 与 `SessionState.error`），支持再次重试。`AgentSdkError` 实例同步暴露只读 `retryable: boolean` 属性。
 2. **轮次结果**：接纳后，模型鉴权、限流、上下文超限、内容安全拦截、输出长度超限、重复输出守卫、断流、资料/技能加载失败、提交校验失败和 Runtime 崩溃等通过 `run.completed` 的 `result` 报告（不再以假助手消息 `message.completed` 污染对话正文与持久化历史）。`run()` 返回同一个轮次结果，按 `status` 和 `error` 判断。不可继续的故障还会发出 `session.state(unavailable)` 并将根因保留在 `SessionState.error`。
 
+控制 RPC 与轮次握手超时继续使用 `model_timeout` 错误码。直接抛出的 `AgentSdkError.timeout` 可提供 `phase`、`elapsedMs` 和 `budgetMs`，用于区分 Runtime 初始化、恢复和轮次准入。恢复前先核对是否已有成功提交的结果。发起取消后的确认结果以 `confirmed` 为准。
+
 ```ts
 import {
   AgentSdkError,
@@ -31,6 +33,7 @@ export function classifyErrorAction(
           ? ((errOrCode as { code: AgentErrorCode }).code)
           : undefined
 
+  if (errOrCode instanceof AgentSdkError && errOrCode.timeout) return 'check_run_state'
   if (code && isRetryableErrorCode(code)) {
     return 'retry_later'
   }
@@ -108,7 +111,7 @@ export function extractRunFailure(result: RunResult): string | null {
 
 | 错误码 | 可重试 | 报告通道 | 常见原因 | 会话状态影响 | 宿主处理建议 |
 |---|---|---|---|---|---|
-| model_auth_error | 否 | run.completed / model.retry / diagnostic / context.compaction | 远端模型返回 HTTP 401 或鉴权失败 | 保持 ready | 提示核对 apiKey、端点权限与余额 |
+| model_auth_error | 否 | run.completed / diagnostic / context.compaction | 远端模型返回 HTTP 401 或鉴权失败，SDK 使用固定凭证时只请求一次 | 保持 ready | 提示核对 apiKey、端点权限与余额 |
 | model_rate_limited | 是 | run.completed / model.retry / diagnostic / context.compaction | 模型网关返回 HTTP 429 限流 | 保持 ready | 展示退避提示（model.retry 会在自动重试时提前发出） |
 | model_timeout | 是 | run.completed / model.retry / diagnostic / context.compaction / 控制 RPC reject（创建、续聊、托管器、删除、respond） | 模型首字节或 SSE 空闲超时；或内部初始化/删除/交互回填控制 RPC 超时（cancel 超时收敛为 confirmed=false，不抛本码） | 通常保持 ready | 核对网络连通性与 requestTimeoutMs；确认上一轮终态后再重发 |
 | model_request_error | 否 | run.completed / model.retry / diagnostic / context.compaction | HTTP 400 或 5xx（如 maxOutputTokens 超出服务端上限、model 名称无效、服务端 overloaded） | 保持 ready | 核对 model 与预算参数后重试 |
@@ -116,7 +119,7 @@ export function extractRunFailure(result: RunResult): string | null {
 | content_filtered | 否 | run.completed | 模型或网关内容安全拦截（stop_reason 为 refusal 或 content_filter） | 保持 ready | 提示内容被安全策略拦截，引导修改请求内容 |
 | max_output_tokens_exceeded | 否 | run.completed | 单轮输出触及 maxOutputTokens 且自动续写恢复次数耗尽 | 保持 ready | 提示拆分任务或适当调大 maxOutputTokens |
 | stream_repetition_detected | 是 | run.completed | 流式输出命中重复死循环守卫且重发预算耗尽 | 保持 ready | 提示模型输出异常循环，引导重试或调整提示词 |
-| stream_interrupted | 是 | run.completed / model.retry / diagnostic / context.compaction | SSE 连接未收到 message_stop 即被关闭（EOF）、premature close 或 ECONNRESET（SSE 空闲超时归入 model_timeout） | 保持 ready | 告知用户回复不完整；重试前检查已执行工具副作用 |
+| stream_interrupted | 是 | run.completed / model.retry / diagnostic / context.compaction | SSE 连接未收到 message_stop 即被关闭（EOF）、premature close、ECONNRESET，或模型返回空正文且自动恢复后仍为空（SSE 空闲超时归入 model_timeout） | 保持 ready | 告知用户回复不完整；重试前检查已执行工具副作用 |
 
 ### 2.5 工具执行、行业资料、本地技能与结果提交
 
@@ -132,6 +135,8 @@ export function extractRunFailure(result: RunResult): string | null {
 SDK 内部自动对错误字符串与结构化 `details` 执行脱敏过滤（不对外导出脱敏工具函数），覆盖全部错误消息、`diagnostic.details`（含 Runtime 意外崩溃时附带的最多末尾 `4096` 字符 `stderrTail`）以及内部最多保留最后 `8192` 字符的 `stderr` 缓冲（将明文 `apiKey`、`sk-...`、`Bearer ...`、`x-api-key` 键值与敏感凭证键名替换为 `[REDACTED]`，并保留 token 计数字段、序列化 `Error` 且阻断循环引用）。宿主自己落盘日志时禁止序列化整个 `SessionOptions` 或 `ModelConfig`，仅保留 `baseUrl`、`model`、`error.code` 与 `error.message`，并订阅 `model.retry` 与 `diagnostic` 事件辅助定位限流退避和进程崩溃根因。
 
 ## 4. 常见故障排查手册
+
+Docker 的容器架构、绑定挂载、宿主代理和 ROS 日志问题见 [12 Docker 首次接入核对与排障](12-docker-workspaces.md#6-首次接入核对与排障)。
 
 ### 快速索引
 
@@ -160,6 +165,7 @@ SDK 内部自动对错误字符串与结构化 `details` 执行脱敏过滤（�
 
 ### Q6：流式输出半途断开并报错 `stream_interrupted`
 - 检查中间 Nginx/网关是否开启了缓冲或 `proxy_read_timeout` 过短（需关闭 proxy buffering），并适当增大 `model.requestTimeoutMs`。
+- 已收到增量再遇到断流时，SDK 保留已交付的部分输出，会话仍可接收下一轮输入。检查已执行的工具操作后再决定是否重新发起请求。
 
 ### Q7：宿主已配 `HTTPS_PROXY` 或自签证书环境变量，Runtime 仍不通网络
 - 出于隔离安全，SDK 会剔除宿主代理与 `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` 变量。企业内网代理或私有 CA 须将根证书安装到系统信任库或走系统级透明网关并在目标环境实测。

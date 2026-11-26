@@ -16,17 +16,37 @@ import { JsonRpcRequestSchema } from '../../../../src/protocol/v1.js'
  *
  * 类型用 import type（运行时擦除）避免与 appServerDaemon.ts 形成模块循环。
  */
+function getBunStdinStream(): AsyncIterable<Uint8Array> | undefined {
+  // LOOM PATCH: On Bun (especially Windows compiled binaries), native Bun.stdin.stream()
+  // avoids Node process.stdin pipe compatibility stalls and reliably observes stdin EOF.
+  if (typeof Bun !== 'undefined' && typeof Bun.stdin?.stream === 'function') {
+    return Bun.stdin.stream() as unknown as AsyncIterable<Uint8Array>
+  }
+  return undefined
+}
+
 export function createStdioDaemonIO(
-  stdin: Readable = process.stdin,
+  stdin?: Readable,
   stdout: Writable = process.stdout,
 ): DaemonIO {
   return {
     async *read(): AsyncIterable<DaemonRequest> {
       let buf = ''
-      // utf8 编码 + StringDecoder：跨 chunk 的多字节字符由流层正确拼接，避免手工 Buffer 拼接的截断坑。
-      stdin.setEncoding('utf8')
-      for await (const chunk of stdin) {
-        buf += chunk as string
+      const decoder = new TextDecoder('utf-8')
+      const bunStream = stdin === undefined ? getBunStdinStream() : undefined
+      const source: AsyncIterable<string | Uint8Array> =
+        bunStream ??
+        (() => {
+          const stream = stdin ?? process.stdin
+          stream.setEncoding('utf8')
+          return stream
+        })()
+
+      for await (const chunk of source) {
+        buf +=
+          typeof chunk === 'string'
+            ? chunk
+            : decoder.decode(chunk, { stream: true })
         for (;;) {
           const nl = buf.indexOf('\n')
           if (nl === -1) break
@@ -36,6 +56,7 @@ export function createStdioDaemonIO(
           if (req !== undefined) yield req
         }
       }
+      buf += decoder.decode()
       // EOF：flush 残留（无结尾换行）的尾行。
       const tail = parseRequestLine(buf)
       if (tail !== undefined) yield tail

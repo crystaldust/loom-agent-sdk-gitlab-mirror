@@ -1,14 +1,17 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createServer, type ServerResponse } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { buildIsolatedRuntimeEnv } from '../../src/env.js'
+import { DETACH_FOR_PROCESS_GROUP, terminateProcessTree } from '../../src/processTree.js'
+import { DEFAULT_CONTROL_RPC_TIMEOUT_MS, DEFAULT_INITIALIZE_TIMEOUT_MS } from '../../src/protocol/v1.js'
 import { validateDirectProviderRpc } from '../../runtime/icode/src/cli/directProviderRpc.js'
+import { HOST_RUNTIME } from '../helpers/hostRuntime.js'
 
-const HOST_RUNTIME = join(process.cwd(), 'dist', 'runtime', `${process.platform}-${process.arch}`, 'loom-runtime')
 const model = { protocol: 'anthropic-messages' as const, baseUrl: 'http://127.0.0.1:1', model: 'fixture',
   apiKey: 'private-bridge-fixture-key', maxContextTokens: 64000, maxOutputTokens: 8192 }
 const initialize = { protocolVersion: 'v1', clientInfo: { name: 'fixture', version: '0.1.0', host: 'node' }, capabilities: ['thread-api'] }
@@ -29,7 +32,14 @@ function reply(res: ServerResponse, number: number) {
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sdk-private-bridge-')))
   const child = spawn(HOST_RUNTIME, [], { cwd: root, env: buildIsolatedRuntimeEnv({ runtimeConfigDir: root, sdkHomeDir: root, model }),
-    stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true })
+    stdio: DETACH_FOR_PROCESS_GROUP ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+    detached: DETACH_FOR_PROCESS_GROUP, windowsHide: true })
+  try {
+    await once(child, 'spawn')
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true })
+    throw error
+  }
   let nextId = 1
   const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   const events: unknown[] = []
@@ -45,10 +55,17 @@ async function fixture() {
     for (const waiter of pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error('Runtime exited before RPC response')) }
     pending.clear()
   })
-  child.stderr!.resume()
+  let stderrTail = ''
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+    stderrTail = (stderrTail + chunk).slice(-1200)
+  })
   const rpc = (method: string, params: object) => new Promise<any>((resolve, reject) => {
     const id = nextId++
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`RPC ${method} timed out`)) }, 3000)
+    const timeoutMs = id === 1 ? DEFAULT_INITIALIZE_TIMEOUT_MS : DEFAULT_CONTROL_RPC_TIMEOUT_MS
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error(`RPC ${method} timed out after ${timeoutMs}ms${stderrTail ? `\n${stderrTail}` : ''}`))
+    }, timeoutMs)
     pending.set(id, { resolve, reject, timer })
     child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
   })
@@ -57,7 +74,7 @@ async function fixture() {
     child.stdin!.end()
     await waitForExit(child, 1200)
     if (child.exitCode === null && child.signalCode === null) {
-      try { process.kill(-child.pid!, 'SIGKILL') } catch {}
+      await terminateProcessTree(child)
       await waitForExit(child, 1200)
     }
     for (const waiter of pending.values()) clearTimeout(waiter.timer)
@@ -76,7 +93,7 @@ async function waitForExit(child: ChildProcess, timeout: number) {
   })
 }
 
-describe.skipIf(!existsSync(HOST_RUNTIME))('Direct-provider private RPC bridge', () => {
+describe('Direct-provider private RPC bridge', { timeout: DEFAULT_INITIALIZE_TIMEOUT_MS + DEFAULT_CONTROL_RPC_TIMEOUT_MS }, () => {
   it('completes consecutive normal turns before acknowledging each request', async () => {
     let requests = 0
     const server = createServer(async (req, res) => {

@@ -1,6 +1,8 @@
 import { homedir } from 'os'
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'path'
 import { getCwd } from './cwd.js'
+import { isDirectProviderMode } from './directProviderMode.js'
+import { normalizeFilesystemPath } from './envUtils.js'
 import { getFsImplementation } from './fsOperations.js'
 import { getPlatform } from './platform.js'
 import { posixPathToWindowsPath } from './windowsPaths.js'
@@ -49,39 +51,39 @@ export function expandPath(path: string, baseDir?: string): string {
     throw new Error('Path contains null bytes')
   }
 
-  // Handle empty or whitespace-only paths
-  const trimmedPath = path.trim()
-  if (!trimmedPath) {
-    return normalize(actualBaseDir).normalize('NFC')
+  // Spaces are part of a valid POSIX filename. Leave Windows validation to the SDK path guard.
+  const inputPath = isDirectProviderMode() ? path : path.trim()
+  if (!inputPath) {
+    return normalizeFilesystemPath(normalize(actualBaseDir))
   }
 
   // Handle home directory notation
-  if (trimmedPath === '~') {
-    return homedir().normalize('NFC')
+  if (inputPath === '~') {
+    return normalizeFilesystemPath(homedir())
   }
 
-  if (trimmedPath.startsWith('~/')) {
-    return join(homedir(), trimmedPath.slice(2)).normalize('NFC')
+  if (inputPath.startsWith('~/')) {
+    return normalizeFilesystemPath(join(homedir(), inputPath.slice(2)))
   }
 
   // On Windows, convert POSIX-style paths (e.g., /c/Users/...) to Windows format
-  let processedPath = trimmedPath
-  if (getPlatform() === 'windows' && trimmedPath.match(/^\/[a-z]\//i)) {
+  let processedPath = inputPath
+  if (getPlatform() === 'windows' && inputPath.match(/^\/[a-z]\//i)) {
     try {
-      processedPath = posixPathToWindowsPath(trimmedPath)
+      processedPath = posixPathToWindowsPath(inputPath)
     } catch {
       // If conversion fails, use original path
-      processedPath = trimmedPath
+      processedPath = inputPath
     }
   }
 
   // Handle absolute paths
   if (isAbsolute(processedPath)) {
-    return normalize(processedPath).normalize('NFC')
+    return normalizeFilesystemPath(normalize(processedPath))
   }
 
   // Handle relative paths
-  return resolve(actualBaseDir, processedPath).normalize('NFC')
+  return normalizeFilesystemPath(resolve(actualBaseDir, processedPath))
 }
 
 /**

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -6,7 +7,7 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { bundleDeclarations } from '../../scripts/bundle-declarations.mjs'
 import { assertNoEmbeddedSourceMaps } from '../../scripts/runtime-sourcemap.mjs'
-import { DELIVERY_TARGETS, REQUIRED_INTEGRATION_DOCS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
+import { CONTAINER_BRIDGE_TARGETS, DELIVERY_TARGETS, REQUIRED_INTEGRATION_DOCS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
 import {
   assertDeliveryVersionUpgradeReady,
   assertVersionSync,
@@ -55,13 +56,29 @@ describe('self-contained delivery package', () => {
       const checksums = readFileSync(join(deliveryDir, 'SHA256SUMS'), 'utf8').trim()
       expect(checksums).toMatch(new RegExp(`^[0-9a-f]{64}  ${tgzName.replace(/\./g, '\\.')}$`))
 
+      const electronLock = JSON.parse(readFileSync(join(process.cwd(), 'examples', 'electron', 'package-lock.json'), 'utf8'))
+      const archiveIntegrity = createHash('sha512').update(readFileSync(join(deliveryDir, tgzName))).digest('base64')
+      expect(electronLock.packages['node_modules/@loom/agent-sdk'].integrity).toBe(`sha512-${archiveIntegrity}`)
+
       mkdirSync(packageDir, { recursive: true })
       execFileSync('tar', ['-xzf', join(deliveryDir, tgzName), '-C', packageDir, '--strip-components=1'])
-      const env = { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' }
+      const skillsDir = join(dir, 'skills')
+      mkdirSync(join(skillsDir, 'fixture-skill'), { recursive: true })
+      writeFileSync(join(skillsDir, 'fixture-skill', 'SKILL.md'), '---\nname: fixture-skill\ndescription: Package worker fixture\n---\nRead the instructions.')
+      const env = { ...process.env, HOME: dir, USERPROFILE: dir, NODE_PATH: '', NODE_OPTIONS: '' }
       for (const format of ['cjs', 'esm']) {
         const load = format === 'cjs' ? "require('@loom/agent-sdk')" : "await import('@loom/agent-sdk')"
-        const code = `const sdk = ${load}; for (const fn of ['createAgentSession','resumeAgentSession','createSessionManager','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','listSkills','AgentSdkError']) { if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn); }`
-        execFileSync(process.execPath, [...(format === 'esm' ? ['--input-type=module'] : []), '-e', code], {
+        const code = `
+          (async () => {
+            const sdk = ${load};
+            for (const fn of ['createAgentSession','resumeAgentSession','createSessionManager','getContainerMountSpecs','listSessions','getSessionMessages','hasPersistedSession','deletePersistedSession','listSkills','AgentSdkError']) {
+              if (typeof sdk[fn] !== 'function') throw new Error('Invalid public export: ' + fn);
+            }
+            const catalog = await sdk.listSkills({ skillsDirs: [process.argv[1]] });
+            if (catalog.skills[0]?.name !== 'fixture-skill') throw new Error('The packaged skill catalog worker failed');
+          })().catch(error => { console.error(error); process.exitCode = 1 });
+        `
+        execFileSync(process.execPath, [...(format === 'esm' ? ['--input-type=module'] : []), '-e', code, skillsDir], {
           cwd: dir, env, stdio: 'pipe', timeout: 10000,
         })
         const bundle = readFileSync(join(packageDir, 'dist', format, 'index.js'), 'utf8')
@@ -69,11 +86,12 @@ describe('self-contained delivery package', () => {
       }
       for (const relDts of ['dist/esm/index.d.ts', 'dist/cjs/index.d.ts']) {
         const dts = readFileSync(join(packageDir, relDts), 'utf8')
-        expect(dts).not.toMatch(/\bconfigDir\b|\bruntimePath\b|\bripgrepPath\b|\bInternalSdkDeps\b/)
+        expect(dts).not.toMatch(/\bconfigDir\b|\bruntimePath\b|\bripgrepPath\b|\bInternalSdkDeps\b|\bContainerRuntimeAdapter\b|\bproxyToken\b|\bHostLlmProxy\b/)
         expect(dts).toContain('listSessions')
         expect(dts).toContain('getSessionMessages')
         expect(dts).toContain('resumeAgentSession')
         expect(dts).toContain('createSessionManager')
+        expect(dts).toContain('getContainerMountSpecs')
         expect(dts).toContain('listSkills')
       }
       const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
@@ -121,8 +139,14 @@ describe('self-contained delivery package', () => {
         }
       }
       for (const target of DELIVERY_TARGETS) {
-        const executable = readFileSync(join(packageDir, 'bin', target, RUNTIME_TARGETS[target].runtime))
+        const cfg = RUNTIME_TARGETS[target]
+        const executable = readFileSync(join(packageDir, 'bin', target, cfg.runtime))
         expect(assertNoEmbeddedSourceMaps(executable, target.split('-')[0])).toBeGreaterThan(0)
+        if (CONTAINER_BRIDGE_TARGETS.includes(target) && 'bridge' in cfg && cfg.bridge) {
+          const bridgePath = join(packageDir, 'bin', target, cfg.bridge)
+          expect(statSync(bridgePath).mode & 0o777).toBe(0o755)
+          expect(assertNoEmbeddedSourceMaps(readFileSync(bridgePath), target.split('-')[0])).toBeGreaterThan(0)
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -173,9 +197,9 @@ describe('Electron example settings', () => {
     const path = join(dir, 'settings.json')
     try {
       writeFileSync(path, '{}', { mode: 0o644 })
-      saveSettingsFile(path, { apiKey: 'audit-test-secret' })
+      saveSettingsFile(path, { apiKey: 'audit-test-secret', maxContextTokens: 128_000 })
       expect(statSync(path).mode & 0o777).toBe(0o600)
-      expect(loadSettings(path)).toEqual({ apiKey: 'audit-test-secret' })
+      expect(loadSettings(path)).toEqual({ apiKey: 'audit-test-secret', maxContextTokens: 128_000 })
       expect(readdirSync(dir)).toEqual(['settings.json'])
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -186,7 +210,9 @@ describe('Electron example settings', () => {
     const dir = mkdtempSync(join(tmpdir(), 'loom-settings-'))
     try {
       const path = join(dir, 'settings.json')
-      writeFileSync(path, JSON.stringify({ apiKey: {}, model: 'model', workspaceRoot: 42, extra: 'value' }))
+      writeFileSync(path, JSON.stringify({
+        apiKey: {}, model: 'model', workspaceRoot: 42, maxContextTokens: '128000', extra: 'value',
+      }))
       expect(loadSettings(path)).toEqual({ model: 'model' })
     } finally {
       rmSync(dir, { recursive: true, force: true })

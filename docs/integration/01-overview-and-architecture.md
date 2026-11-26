@@ -6,6 +6,8 @@
 
 SDK 采用「薄 Node.js 控制层 + 本地独占 Agent Runtime 子进程」架构。每个 `AgentSession` 在创建时按需派生一个独占的 `loom-runtime` 原生子进程和一个内部线程（`thread`），不构建跨会话共享进程池、全局调度队列或后台常驻守护进程。
 
+下图展示宿主模式。Docker 模式下同一会话接口经 Bridge 驱动容器内 Runtime，模型请求默认经宿主代理。见 [12 Docker 工作区接入](12-docker-workspaces.md)。
+
 ```mermaid
 flowchart TB
   subgraph RendererProc["渲染进程 (Chromium Renderer / Webview)"]
@@ -45,7 +47,7 @@ flowchart TB
 
 - **控制协议私有化**：SDK 与 `loom-runtime` 之间通过本地 `stdin`/`stdout` 行分隔 JSON（NDJSON JSON-RPC 2.0，协议版本 `v1`）通信。接入方只使用公开 SDK 方法与类型化 `AgentEvent`，不直接启动 `loom-runtime` CLI 或调用私有 RPC。
 - **单会话单在途任务**：一个 `AgentSession` 同时只能运行一个 Run，多个并发对话必须通过创建多个独立 `AgentSession` 实现，崩溃与取消作用域天然隔离在各自子进程内。
-- **跨进程无共享内存**：模型配置（含 `apiKey`）通过初始化管道传入 Runtime 内存，子进程环境变量经过剥离净化，不会污染宿主自身的 `process.env`。
+- **跨进程环境隔离**：宿主模式将模型配置通过初始化管道传入 Runtime 内存。Docker 默认代理模式由宿主持有真实凭证。子进程环境与宿主的 `process.env` 分开管理。
 
 ## 2. 责任矩阵与首版边界
 
@@ -68,16 +70,16 @@ flowchart TB
 
 | 文件或目录 | 说明 |
 |---|---|
-| loom-agent-sdk-0.4.0.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
+| loom-agent-sdk-0.4.9.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
 | INTEGRATION.md | 主对接入口文档 |
-| integration/ | 按模块拆分的 11 份完整技术文档 |
+| integration/ | 按模块拆分的 12 份完整技术文档 |
 | SHA256SUMS | 交付 tarball 的 SHA-256 摘要文件 |
 
 包内预置二进制与平台特性对比：
 
 | 平台标识 | 包内路径 | 可执行文件 | 构建与签名特征 | 进程回收与工具差异 |
 |---|---|---|---|---|
-| linux-x64 | bin/linux-x64 | loom-runtime、rg | bun-linux-x64-baseline（不强制 AVX2）+ 静态 ELF rg，权限 0755 | 目标部署平台；使用 POSIX 独立进程组（detached）+ fd 3 存活管道；支持完整 8 基础工具 + 按需 Skill 工具 |
+| linux-x64 | bin/linux-x64 | loom-runtime、rg、loom-bridge | bun-linux-x64-baseline（不强制 AVX2）+ 静态 ELF rg，权限 0755 | 目标部署平台，含 Linux x64 Docker 用 Bridge。Runtime 通过 fd 3 感知宿主退出，并通过进程组守卫回收命令 |
 | win32-x64 | bin/win32-x64 | loom-runtime.exe、rg.exe | bun-windows-x64-baseline，未加 Authenticode 签名 | 开发联调平台；经 stdin EOF 触发退出，超时调用 taskkill.exe /PID ... /T /F；暂禁用 Bash 工具，支持其余 7 基础工具 + 按需 Skill 工具；强制本地路径安全校验 |
 | darwin-arm64 | bin/darwin-arm64 | loom-runtime、rg | bun-darwin-arm64，最低 macOS 13，本地临时签名（ad-hoc codesign） | 开发联调平台；POSIX 进程组 + fd 3 存活管道；支持完整 8 基础工具 + 按需 Skill 工具 |
 
@@ -101,13 +103,13 @@ shasum -a 256 -c SHA256SUMS
 
 ```powershell
 # Windows PowerShell 验证后人工比对 SHA256SUMS 内容
-Get-FileHash .\loom-agent-sdk-0.4.0.tgz -Algorithm SHA256
+Get-FileHash .\loom-agent-sdk-0.4.9.tgz -Algorithm SHA256
 ```
 
 校验通过后在业务项目中安装：
 
 ```bash
-npm install ./loom-agent-sdk-0.4.0.tgz
+npm install ./loom-agent-sdk-0.4.9.tgz
 ```
 
 ### 4.2 ESM 与 CommonJS 导入

@@ -1,10 +1,12 @@
-# Loom Agent SDK 0.4.0 开发与对接文档
+# Loom Agent SDK 0.4.9 开发与对接文档
 
-`@loom/agent-sdk` 是面向 Electron 主进程与 Node.js（>= 20.0.0）宿主的本机 Agent SDK。宿主通过公开 API 创建并持有会话，SDK 为每个会话启动独占的本机 Runtime 子进程，由 Runtime 直连 Anthropic Messages 兼容模型端点并执行受控工具（含按 `skillsDirs` 按需启用的只读 `Skill` 工具）；同时提供免 Runtime 的只读历史会话管理、本地技能枚举（`listSkills`）与可选多账户隔离能力。
+`@loom/agent-sdk` 面向 Electron 主进程与 Node.js（>= 20.0.0）宿主。宿主通过公开 API 持有会话，Runtime 可运行在宿主或已启动的本机 Linux Docker 容器内。SDK 支持 Anthropic Messages 兼容端点、受控工具与按需启用的只读技能、历史查询和多账户隔离。
 
-本文档是接入总览与快速入口，完整技术规范已按专题拆分为 11 份独立文档。公开 TypeScript 接口以包内 `dist/esm/index.d.ts`（或 `dist/cjs/index.d.ts`）为准。
+本文档是接入总览与快速入口，技术规范分为 12 个专题。公开 TypeScript 接口以包内 `dist/esm/index.d.ts`（或 `dist/cjs/index.d.ts`）为准。
 
 ## 1. 整体架构与阅读导航
+
+下图展示宿主模式。容器的挂载、代理网络和会话接线见 [12 Docker 工作区接入](integration/12-docker-workspaces.md)。
 
 ```mermaid
 flowchart LR
@@ -44,6 +46,7 @@ flowchart LR
 | 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 22 个 AgentErrorCode 分组速查、isRetryableErrorCode、错误双通道、凭证与 stderrTail 脱敏与常见故障排查 |
 | 10 Electron 与验收 | [Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md) | 主进程/Preload 安全接线、历史与多账户 IPC 通道、渲染层恢复与上线验收清单 |
 | 11 历史与账户隔离 | [会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) | listSessions、getSessionMessages 游标分页、resume_only、userId 隔离与实时流合并 |
+| 12 Docker 工作区 | [Docker 工作区接入](integration/12-docker-workspaces.md) | Linux x64 Bridge、挂载和版本预检、容器会话与历史、宿主代理、产物映射、Electron/TB3 接入与回退 |
 
 ### 按角色推荐阅读路径
 
@@ -51,17 +54,18 @@ flowchart LR
 - **前端渲染与人机交互**：[05 事件与消息格式](integration/05-events-and-message-formats.md) → [03 会话生命周期与状态机](integration/03-lifecycle-and-state-machine.md) → [07 人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) → [04 输入与结果](integration/04-inputs-outputs-and-results.md)
 - **安全与权限评审**：[06 内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) → [08 本机行业资料目录集成](integration/08-domain-knowledge.md) → [11 会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) → [10 Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md)
 - **桌面工程打包与运维排错**：[01 架构、平台与交付打包](integration/01-overview-and-architecture.md) → [09 错误码参考与排错指南](integration/09-errors-and-troubleshooting.md) → [10 Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md)
+- **容器内编译与仿真**：[12 Docker 工作区接入](integration/12-docker-workspaces.md) → [10 Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md)
 
 ## 2. 交付文件与导入方式
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.4.0.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明及三平台 Runtime 与 ripgrep |
+| loom-agent-sdk-0.4.9.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
-| integration/ | 11 份按模块拆分的完整专题文档目录 |
+| integration/ | 12 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.0.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.9.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts
@@ -69,6 +73,8 @@ import {
   createAgentSession,
   resumeAgentSession,
   createSessionManager,
+  checkDockerWorkspace,
+  getContainerMountSpecs,
   listSessions,
   getSessionMessages,
   hasPersistedSession,
@@ -85,6 +91,8 @@ const {
   createAgentSession,
   resumeAgentSession,
   createSessionManager,
+  checkDockerWorkspace,
+  getContainerMountSpecs,
   listSessions,
   getSessionMessages,
   hasPersistedSession,
@@ -100,7 +108,7 @@ const {
 
 ## 3. 5 分钟快速开始
 
-以下 Node.js / Electron 主进程示例演示「启动会话 → 发送消息 → 接收流式与交互事件 → 正常退出回收」最小闭环：
+以下 Node.js / Electron 主进程示例使用宿主模式，演示启动会话、发送消息、接收流式与交互事件和退出回收。容器示例见 [12 Docker 工作区接入](integration/12-docker-workspaces.md)。
 
 ```ts
 import { mkdirSync } from 'node:fs'

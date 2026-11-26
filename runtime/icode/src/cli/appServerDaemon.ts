@@ -29,10 +29,12 @@ import {
 } from '../services/conversationFork/snapshot.js'
 import { ConversationResourceError } from '../services/conversationFork/resources.js'
 import {
+  consumeDirectProviderToolExecution,
   deleteDirectProviderThreadState,
   DirectProviderModelConfigSchema,
   getDirectProviderThreadState,
   isDirectProviderMode,
+  resolveDirectProviderArtifactVerification,
   setDirectProviderThreadState,
   type DirectProviderModelConfig,
   type DirectProviderPersistenceMode,
@@ -47,6 +49,7 @@ import {
 } from './sessionJournal.js'
 import { SessionRecoveryError } from './threadRecovery.js'
 import {
+  APP_SERVER_METHODS as SDK_APP_SERVER_METHODS,
   SDK_SERVER_CAPABILITY_JOURNAL,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SKILLS,
@@ -428,10 +431,21 @@ export async function runAppServerDispatch(
           }
           const instructions = typeof req.params?.instructions === 'string' ? req.params.instructions : undefined
           const domainKnowledgeDir = typeof req.params?.domainKnowledgeDir === 'string' ? req.params.domainKnowledgeDir : undefined
+          const domainKnowledgeMode =
+            req.params?.domainKnowledgeMode === 'strict'
+              ? 'strict'
+              : req.params?.domainKnowledgeMode === 'hybrid'
+                ? 'hybrid'
+                : undefined
           const skillsDirs = Array.isArray(req.params?.skillsDirs)
             ? req.params.skillsDirs.filter((d): d is string => typeof d === 'string')
             : undefined
+          const effectiveWorkspaceRoot =
+            typeof req.params?.workspaceRoot === 'string' && req.params.workspaceRoot
+              ? req.params.workspaceRoot
+              : cwd
           const outputDir = typeof req.params?.outputDir === 'string' ? req.params.outputDir : undefined
+          const verifySubmittedFiles = req.params?.verifySubmittedFiles === true
           const disablePersistence = typeof req.params?.disablePersistence === 'boolean' ? req.params.disablePersistence : isDirectProviderMode()
           const persistenceMode = (typeof req.params?.persistenceMode === 'string'
             ? req.params.persistenceMode
@@ -568,9 +582,10 @@ export async function runAppServerDispatch(
                 setDirectProviderThreadState({
                   threadId,
                   sessionId,
-                  workspaceRoot: cwd,
+                  workspaceRoot: effectiveWorkspaceRoot,
                   outputDir,
                   domainKnowledgeDir,
+                  domainKnowledgeMode,
                   skillsDirs,
                   persistenceMode,
                   projectKey,
@@ -578,6 +593,7 @@ export async function runAppServerDispatch(
                   lockFile,
                   artifactsDir,
                   disablePersistence,
+                  verifySubmittedFilesEnabled: verifySubmittedFiles,
                   allowedTools,
                   modelConfig: rawModelConfig,
                   emit: (ev) => {
@@ -616,12 +632,13 @@ export async function runAppServerDispatch(
                   accountKey,
                   sessionId,
                   threadId,
-                  workspaceRoot: cwd,
+                  workspaceRoot: effectiveWorkspaceRoot,
                   projectKey,
                   journalFile,
                   lockFile,
                   artifactsDir,
                   persistenceMode,
+                  workspaceBinding: req.params?.workspaceBinding as OpenJournalOptions['workspaceBinding'],
                 })
                 openedLogId = opened.logId
                 runtimeRef.logId = opened.logId
@@ -940,6 +957,12 @@ export async function runAppServerDispatch(
                   pendingResultEvent = typedEv as typeof pendingResultEvent
                   continue
                 }
+                if (directMode && typedEv.type === 'tool_result') {
+                  const execMeta = consumeDirectProviderToolExecution(threadId, typedEv.toolUseId)
+                  if (execMeta !== undefined) {
+                    typedEv.execution = execMeta
+                  }
+                }
                 if (isDirectPersisted && typedEv.type === 'assistant_text') {
                   const persistRes = options.onRecordAssistantMessage?.(threadId, runId, typedEv.messageId, typedEv.text)
                   if (persistRes && !persistRes.ok) {
@@ -1126,6 +1149,7 @@ export async function runAppServerDispatch(
               sdkHomeDir: process.env.LOOM_AGENT_SDK_HOME,
               accountKey: typeof req.params?.accountKey === 'string' ? req.params.accountKey : undefined,
               sessionId: String(req.params?.sessionId ?? ''),
+              workspaceBinding: req.params?.workspaceBinding as Parameters<typeof deletePersistedSessionUnderLock>[0]['workspaceBinding'],
             })
             if (id !== undefined) io.write({ id, result })
           } catch (err) {
@@ -1176,6 +1200,17 @@ export async function runAppServerDispatch(
           }
           const accepted = options.onPermissionRespond?.(threadId, requestId, decision, updatedInput, updatedPermissions)
           const result: AppServerV1.OkResult = { ok: accepted !== false }
+          if (id !== undefined) io.write({ id, result })
+          break
+        }
+
+        case SDK_APP_SERVER_METHODS.artifactVerifyRespond: {
+          const threadId = String(req.params?.threadId ?? '')
+          const requestId = String(req.params?.requestId ?? '')
+          const ok = req.params?.ok === true
+          const error = typeof req.params?.error === 'string' ? req.params.error : undefined
+          const accepted = resolveDirectProviderArtifactVerification(threadId, requestId, ok, error)
+          const result: AppServerV1.OkResult = { ok: accepted }
           if (id !== undefined) io.write({ id, result })
           break
         }

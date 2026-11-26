@@ -32,6 +32,7 @@ import {
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
+import { isDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   API_PDF_MAX_PAGES,
   PDF_TARGET_RAW_SIZE,
@@ -61,6 +62,7 @@ import {
 import { isLlmTunnelUnavailableApiError } from '../llmTunnel/unavailableError.js'
 import { contentHasBlock, isImageBlock } from '../../utils/mediaBlocks.js'
 import { shouldProcessRateLimits } from '../rateLimitMocking.js' // Used for /mock-limits command
+import { DirectProviderTimeoutError } from './directProviderTiming.js'
 import { extractConnectionErrorDetails, formatAPIError } from './errorUtils.js'
 import {
   isStreamRepetitionApiError,
@@ -68,6 +70,13 @@ import {
 } from './repetitionGuard.js'
 
 export const API_ERROR_MESSAGE_PREFIX = 'API Error'
+
+export class DirectProviderStreamInterruptedError extends Error {
+  constructor(message = 'Stream ended before receiving message_stop (incomplete response)', cause?: unknown) {
+    super(message, { cause })
+    this.name = 'DirectProviderStreamInterruptedError'
+  }
+}
 
 export function startsWithApiErrorPrefix(text: string): boolean {
   return (
@@ -578,6 +587,26 @@ export function getAssistantMessageFromError(
     messagesForAPI?: (UserMessage | AssistantMessage)[]
   },
 ): AssistantMessage {
+  if (error instanceof DirectProviderTimeoutError) {
+    return createAssistantAPIErrorMessage({ content: error.message, error: 'unknown' })
+  }
+
+  if (error instanceof DirectProviderStreamInterruptedError) {
+    return createAssistantAPIErrorMessage({
+      content: error.message,
+      apiError: 'stream_interrupted',
+      error: 'unknown',
+    })
+  }
+
+  if (isDirectProviderMode() && error instanceof APIError && error.status === 413) {
+    return createAssistantAPIErrorMessage({
+      content: getRequestTooLargeErrorMessage(),
+      apiError: 'context_length_exceeded',
+      error: 'invalid_request',
+    })
+  }
+
   if (isStreamRepetitionApiError(error)) {
     return createAssistantAPIErrorMessage({
       content: STREAM_REPETITION_ERROR_MESSAGE,

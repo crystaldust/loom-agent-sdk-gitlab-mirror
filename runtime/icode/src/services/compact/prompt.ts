@@ -1,5 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { PartialCompactDirection } from '../../types/message.js'
+import { COMPACT_LANGUAGE_PRESERVATION_INSTRUCTION } from '../api/directProviderRequest.js'
 
 // Dead code elimination: conditional import for proactive mode
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -266,10 +267,12 @@ Here's an example of how your output should be structured:
 Please provide your summary following this structure, ensuring precision and thoroughness in your response.
 `
 
+// LOOM PATCH: Preserve primary conversation language in compaction summaries to avoid post-compact drift to English.
 const NO_TOOLS_TRAILER =
   '\n\nREMINDER: Do NOT call any tools. Respond with plain text only — ' +
   'an <analysis> block followed by a <summary> block. ' +
-  'Tool calls will be rejected and you will fail the task.'
+  'Tool calls will be rejected and you will fail the task. ' +
+  COMPACT_LANGUAGE_PRESERVATION_INSTRUCTION
 
 export function getPartialCompactPrompt(
   customInstructions?: string,

@@ -438,9 +438,13 @@ export function getMcpServerScopeFromToolName(
   // Look up server config
   const serverConfig = getMcpConfigByName(mcpInfo.serverName)
 
-  // Fallback: loom.aicoda.tech servers have normalized names starting with "claude_ai_"
-  // but aren't in getMcpConfigByName (they're fetched async separately)
-  if (!serverConfig && mcpInfo.serverName.startsWith('claude_ai_')) {
+  // LOOM PATCH: Gate legacy hosted MCP prefix fallback behind USER_TYPE === 'ant'
+  // so external SDK builds do not embed claude_ai_ naming literals.
+  if (
+    process.env.USER_TYPE === 'ant' &&
+    !serverConfig &&
+    mcpInfo.serverName.startsWith('claude_ai_')
+  ) {
     return 'claudeai'
   }
 

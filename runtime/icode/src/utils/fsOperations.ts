@@ -12,6 +12,7 @@ import {
 } from 'fs/promises'
 import { homedir } from 'os'
 import * as nodePath from 'path'
+import { normalizeFilesystemPath } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import { slowLogging } from './slowOperations.js'
 
@@ -290,9 +291,9 @@ export function getPathsForPermissionCheck(inputPath: string): string[] {
   // but we normalize here as defense in depth for permission checking
   let path = inputPath
   if (path === '~') {
-    path = homedir().normalize('NFC')
+    path = normalizeFilesystemPath(homedir())
   } else if (path.startsWith('~/')) {
-    path = nodePath.join(homedir().normalize('NFC'), path.slice(2))
+    path = nodePath.join(normalizeFilesystemPath(homedir()), path.slice(2))
   }
 
   const pathSet = new Set<string>()
@@ -522,7 +523,7 @@ export const NodeFsOperations: FsOperations = {
 
   realpathSync(path: string) {
     using _ = slowLogging`fs.realpathSync(${path})`
-    return fs.realpathSync(path).normalize('NFC')
+    return normalizeFilesystemPath(fs.realpathSync(path))
   },
 
   mkdirSync(dirPath, options) {

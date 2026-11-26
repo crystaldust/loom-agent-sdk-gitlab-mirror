@@ -38,7 +38,18 @@ export type ServerEvent =
   | { type: 'partial_assistant_text'; messageId: string; blockIndex: number; delta: string; accumulated: string }
   | { type: 'partial_assistant_thinking'; messageId: string; blockIndex: number; delta: string; accumulated: string }
   | { type: 'tool_use'; toolUseId: string; name: string; input: Record<string, unknown>; parentToolUseId?: string }
-  | { type: 'tool_result'; toolUseId: string; result: string; isError: boolean }
+  | {
+      type: 'tool_result'
+      toolUseId: string
+      result: string
+      isError: boolean
+      execution?: {
+        exitCode?: number | null
+        signal?: string | null
+        timedOut?: boolean
+        cancelled?: boolean
+      }
+    }
   | {
       type: 'tool_progress'
       toolUseId: string
@@ -181,7 +192,7 @@ export type ServerEvent =
     }
   | {
       type: 'run_recovery'
-      kind: 'max_output_tokens'
+      kind: 'max_output_tokens' | 'empty_response'
       attempt: number
       maxAttempts: number
     }
@@ -1583,6 +1594,7 @@ function normalizeApiErrorAssistant(
   } else if (
     lower.includes('message_stop') ||
     lower.includes('incomplete response') ||
+    lower.includes('empty response') ||
     lower.includes('stream ended') ||
     lower.includes('econnreset') ||
     lower.includes('premature close')

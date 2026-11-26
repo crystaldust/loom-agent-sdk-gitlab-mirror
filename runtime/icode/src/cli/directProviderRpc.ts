@@ -14,10 +14,11 @@ import {
   type SdkStoragePaths,
   validateSessionIdInput,
 } from '../../../../src/internalDeps.js'
-import { isProtectedSdkPath } from './directProviderState.js'
+import { isPathInsideRealRoot, isProtectedSdkPath } from './directProviderState.js'
 import {
   APP_SERVER_METHODS,
   APP_SERVER_PROTOCOL_VERSION,
+  ArtifactVerifyRespondParamsSchema,
   InitializeParamsSchema,
   JsonRpcRequestSchema,
   PermissionRespondParamsSchema,
@@ -36,6 +37,7 @@ const PARAM_SCHEMAS = {
   [APP_SERVER_METHODS.turnSend]: TurnSendParamsSchema,
   [APP_SERVER_METHODS.turnInterrupt]: TurnInterruptParamsSchema,
   [APP_SERVER_METHODS.permissionRespond]: PermissionRespondParamsSchema,
+  [APP_SERVER_METHODS.artifactVerifyRespond]: ArtifactVerifyRespondParamsSchema,
   [APP_SERVER_METHODS.sessionDelete]: SessionDeleteParamsSchema,
 } as const
 
@@ -159,7 +161,7 @@ export function validateDirectProviderRpc(
       }
     }
 
-    for (const field of ['cwd', 'outputDir', 'domainKnowledgeDir'] as const) {
+    for (const field of ['cwd', 'workspaceRoot', 'outputDir', 'domainKnowledgeDir'] as const) {
       if (params[field] === undefined) continue
       try {
         const path = params[field] as string
@@ -170,6 +172,13 @@ export function validateDirectProviderRpc(
       } catch {
         return { ok: false, code: field === 'domainKnowledgeDir' ? 'domain_knowledge_unavailable' : 'invalid_params',
           message: `Configured ${field} directory is unavailable or inaccessible` }
+      }
+    }
+    if (params.workspaceRoot !== undefined && !isPathInsideRealRoot(params.cwd as string, params.workspaceRoot as string)) {
+      return {
+        ok: false,
+        code: 'invalid_params',
+        message: 'Configured working directory (cwd) must stay inside workspaceRoot',
       }
     }
 

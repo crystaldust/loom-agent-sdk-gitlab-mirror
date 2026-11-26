@@ -47,6 +47,7 @@ import type {
 } from './types/message.js'
 import { logError } from './utils/log.js'
 import {
+  API_ERROR_MESSAGE_PREFIX,
   PROMPT_TOO_LONG_ERROR_MESSAGE,
   isMultimodalBaseModelUnsupportedMessage,
   isPromptTooLongMessage,
@@ -100,6 +101,7 @@ import {
 import { ESCALATED_MAX_TOKENS } from './utils/context.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from './services/analytics/growthbook.js'
 import { SLEEP_TOOL_NAME } from './tools/SleepTool/prompt.js'
+import { SUBMIT_RESULT_TOOL_NAME } from './tools/SubmitResultTool/SubmitResultTool.js'
 import { executePostSamplingHooks } from './utils/hooks/postSamplingHooks.js'
 import { executeStopFailureHooks } from './utils/hooks.js'
 import type { QuerySource } from './constants/querySource.js'
@@ -153,6 +155,7 @@ import { createBudgetTracker, checkTokenBudget } from './query/tokenBudget.js'
 import { count } from './utils/array.js'
 import { currentThreadId } from './bootstrap/threadContext.js'
 import { getDirectProviderThreadState, isDirectProviderMode } from './cli/directProviderState.js'
+import { buildEmptyResponseRecoveryPrompt } from './services/api/directProviderRequest.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const snipModule = feature('HISTORY_SNIP')
@@ -246,6 +249,41 @@ export function buildBlockedToolResultMessage(
  * rules, ye will be punished with an entire day of debugging and hair pulling.
  */
 const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3
+const MAX_EMPTY_RESPONSE_RECOVERY_LIMIT = 1
+
+function hasVisibleAssistantText(messages: readonly AssistantMessage[]): boolean {
+  return messages.some(
+    msg =>
+      !msg.isApiErrorMessage &&
+      Array.isArray(msg.message?.content) &&
+      msg.message.content.some(
+        block =>
+          block.type === 'text' &&
+          typeof block.text === 'string' &&
+          block.text.trim().length > 0,
+      ),
+  )
+}
+
+function hasOnlyThinkingAssistantBlocks(messages: readonly AssistantMessage[]): boolean {
+  let sawThinking = false
+  for (const msg of messages) {
+    if (!Array.isArray(msg.message?.content)) continue
+    for (const block of msg.message.content) {
+      if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+        sawThinking = true
+      } else if (
+        (block.type === 'text' &&
+          typeof block.text === 'string' &&
+          block.text.trim().length > 0) ||
+        block.type === 'tool_use'
+      ) {
+        return false
+      }
+    }
+  }
+  return sawThinking
+}
 
 /**
  * Is this a max_output_tokens error message? If so, the streaming loop should
@@ -381,6 +419,10 @@ async function* queryLoop(
   // trigger point. Loop-local (not on State) to avoid touching the 7 continue
   // sites.
   let taskBudgetRemaining: number | undefined = undefined
+  // Direct-provider empty-response recovery tracking (loop-local, bounded across the whole run).
+  let emptyResponseRecoveryCount = 0
+  let lastToolBatchSubmittedValidResult = false
+  let executedToolsInRun = false
 
   // Snapshot immutable env/statsig/session state once at entry. See QueryConfig
   // for what's included and why feature() gates are intentionally excluded.
@@ -808,12 +850,14 @@ async function* queryLoop(
 
     let attemptWithFallback = true
     let withheldMultimodalBaseFallback = false
+    let streamStopReason: string | null = null
 
     queryCheckpoint('query_api_loop_start')
     try {
       while (attemptWithFallback) {
         attemptWithFallback = false
         withheldMultimodalBaseFallback = false
+        streamStopReason = null
         try {
           let streamingFallbackOccured = false
           let hasEmittedSemanticOutput = false
@@ -967,10 +1011,16 @@ async function* queryLoop(
               streamingFallbackOccured = false
             }
             if (message.type === 'stream_event') {
-              const streamEv = message.event as { type?: string; message?: { id?: string } } | undefined
+              const streamEv = message.event as {
+                type?: string
+                message?: { id?: string }
+                delta?: { stop_reason?: unknown }
+              } | undefined
               const evType = streamEv?.type
               if (evType === 'message_start' && typeof streamEv?.message?.id === 'string' && streamEv.message.id) {
                 activeStreamUpstreamId = streamEv.message.id
+              } else if (evType === 'message_delta' && typeof streamEv?.delta?.stop_reason === 'string') {
+                streamStopReason = streamEv.delta.stop_reason
               } else if (evType === 'message_stop') {
                 activeStreamUpstreamId = undefined
               }
@@ -1594,6 +1644,76 @@ async function* queryLoop(
       // error → hook blocking → retry → error → …
       if (lastMessage?.isApiErrorMessage) {
         void executeStopFailureHooks(lastMessage, toolUseContext)
+        return { reason: 'completed' }
+      }
+
+      // LOOM PATCH: Direct-provider empty-response guard & bounded self-recovery.
+      // When the model ends the turn (needsFollowUp === false) without emitting any
+      // visible non-whitespace text block (0 content blocks, empty/whitespace text,
+      // or thinking-only), recover once with a meta prompt and fail closed as
+      // stream_interrupted if still empty — unless the immediately preceding tool
+      // batch was exclusively a valid submit_result submission.
+      if (
+        isDirectProviderMode() &&
+        !toolUseContext.abortController.signal.aborted &&
+        !hasVisibleAssistantText(assistantMessages) &&
+        !lastToolBatchSubmittedValidResult
+      ) {
+        for (const msg of assistantMessages) {
+          yield {
+            type: 'tombstone' as const,
+            message: msg,
+            discardReason: 'stream_retry',
+          } as unknown as Message
+        }
+        const dpState = getDirectProviderThreadState(currentThreadId())
+        if (emptyResponseRecoveryCount < MAX_EMPTY_RESPONSE_RECOVERY_LIMIT) {
+          emptyResponseRecoveryCount += 1
+          dpState?.emit?.({
+            type: 'run_recovery',
+            kind: 'empty_response',
+            attempt: emptyResponseRecoveryCount,
+            maxAttempts: MAX_EMPTY_RESPONSE_RECOVERY_LIMIT,
+          })
+          const recoveryPrompt = buildEmptyResponseRecoveryPrompt(executedToolsInRun)
+          const recoveryMessage = createUserMessage({
+            content: recoveryPrompt,
+            isMeta: true,
+          })
+          lastToolBatchSubmittedValidResult = false
+          const next: State = {
+            messages: [...messagesForQuery, recoveryMessage],
+            toolUseContext,
+            autoCompactTracking: tracking,
+            maxOutputTokensRecoveryCount,
+            hasAttemptedReactiveCompact,
+            hasAttemptedMultimodalBaseFallback,
+            maxOutputTokensOverride: undefined,
+            pendingToolUseSummary: undefined,
+            stopHookActive: undefined,
+            turnCount,
+            transition: {
+              reason: 'empty_response_recovery',
+              attempt: emptyResponseRecoveryCount,
+            } as unknown as Continue,
+          }
+          state = next
+          continue
+        }
+        const stopDiag = streamStopReason ?? lastMessage?.message?.stop_reason ?? 'none'
+        const shapeDiag =
+          assistantMessages.length === 0
+            ? 'no_content_blocks'
+            : hasOnlyThinkingAssistantBlocks(assistantMessages)
+              ? 'thinking_only'
+              : 'blank_text'
+        const emptyErrorMessage = createAssistantAPIErrorMessage({
+          content: `${API_ERROR_MESSAGE_PREFIX}: Model ended the turn with an empty response after recovery retry (stop_reason=${stopDiag}, shape=${shapeDiag}).`,
+          apiError: 'stream_interrupted',
+          error: 'unknown',
+        })
+        yield emptyErrorMessage
+        void executeStopFailureHooks(emptyErrorMessage, toolUseContext)
         return { reason: 'completed' }
       }
 
@@ -2267,6 +2387,20 @@ async function* queryLoop(
     }
 
     queryCheckpoint('query_recursive_call')
+    executedToolsInRun = true
+    lastToolBatchSubmittedValidResult =
+      isDirectProviderMode() &&
+      allowedToolUseBlocks.length > 0 &&
+      allowedToolUseBlocks.every(b => b.name === SUBMIT_RESULT_TOOL_NAME) &&
+      !getDirectProviderThreadState(currentThreadId())?.unresolvedSubmitError &&
+      toolResults.every(
+        r =>
+          r.type === 'user' &&
+          Array.isArray(r.message.content) &&
+          r.message.content.every(
+            b => b.type !== 'tool_result' || !b.is_error,
+          ),
+      )
     const next: State = {
       messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
       toolUseContext: toolUseContextWithQueryTracking,

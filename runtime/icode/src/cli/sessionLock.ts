@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, win32 } from 'node:path'
 import { getWindowsLocalPathIssue } from '../../../../src/windowsLocalPath.js'
 import { SessionRecoveryError } from './threadRecovery.js'
 
@@ -134,7 +134,7 @@ async function loadWin32LockFfi(): Promise<Win32LockFfi> {
     GetFileType: { args: ['u64'], returns: 'u32' },
     GetFileInformationByHandle: { args: ['u64', 'ptr'], returns: 'i32' },
     LockFileEx: { args: ['u64', 'u32', 'u32', 'u32', 'u32', 'ptr'], returns: 'i32' },
-    UnlockFileEx: { args: ['u64', 'u32', 'u32', 'u32', 'u32', 'ptr'], returns: 'i32' },
+    UnlockFileEx: { args: ['u64', 'u32', 'u32', 'u32', 'ptr'], returns: 'i32' },
   })
   cachedWin32Ffi = kernel.symbols as unknown as Win32LockFfi
   return cachedWin32Ffi
@@ -181,11 +181,16 @@ function ensureSafeLockTarget(lockFile: string): void {
 }
 
 export async function acquireSessionLock(lockFile: string): Promise<SessionLockHandle | null> {
-  ensureSafeLockTarget(lockFile)
+  const localLockFile = process.platform === 'win32' ? win32.normalize(lockFile) : lockFile
+  if (process.platform === 'win32' && !/^[A-Za-z]:\\/.test(localLockFile)) {
+    throw new SessionRecoveryError(`Windows session lock requires an absolute local drive path: ${lockFile}`)
+  }
+  ensureSafeLockTarget(localLockFile)
 
   if (process.platform === 'win32') {
     const k = await loadWin32LockFfi()
-    const pathBuf = Buffer.from(`${lockFile}\0`, 'utf16le')
+    // Apply extended-length syntax only to the checked local drive path, at the FFI boundary.
+    const pathBuf = Buffer.from(`${win32.toNamespacedPath(localLockFile)}\0`, 'utf16le')
     const handle = k.CreateFileW(
       pathBuf,
       WIN32_GENERIC_READ_WRITE,

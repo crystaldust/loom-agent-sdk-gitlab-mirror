@@ -162,7 +162,7 @@ export async function buildSystemInitMessage(inputs: SystemInitInputs): Promise<
       }),
     apiKeySource: getAnthropicApiKeyWithSource().source as ApiKeySource,
     betas: getSdkBetas(),
-    claude_code_version: MACRO.VERSION,
+    loom_runtime_version: MACRO.VERSION,
     output_style: outputStyle,
     // default 项在 OUTPUT_STYLE_CONFIG 里是 null（无 description/source），
     // 这里显式补描述让 wire payload 自描述，避免下游靠 name==='default' 兜底；

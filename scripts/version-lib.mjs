@@ -202,7 +202,7 @@ export function syncVersionFiles(rootDir, targetVersion, options = {}) {
   return { version, modified }
 }
 
-export function updateElectronLockIntegrity(rootDir, targetVersion, tgzPath, options = {}) {
+export function updateElectronLockIntegrity(rootDir, targetVersion, tgzPath) {
   const version = parseSemver(targetVersion).raw
   const expectedResolved = `file:../../dist/delivery/${tarballNameForVersion(version)}`
   const electronLockRel = 'examples/electron/package-lock.json'
@@ -215,9 +215,6 @@ export function updateElectronLockIntegrity(rootDir, targetVersion, tgzPath, opt
     throw new Error(
       `Cannot update integrity in ${electronLockRel}: expected @loom/agent-sdk@${version} (${expectedResolved}), found ${sdkEntry?.version ?? 'missing'} (${sdkEntry?.resolved ?? 'missing'}).`,
     )
-  }
-  if (options.onlyIfMissing && typeof sdkEntry.integrity === 'string' && sdkEntry.integrity.length > 0) {
-    return false
   }
   const integrity = `sha512-${createHash('sha512').update(readFileSync(tgzPath)).digest('base64')}`
   const modified = []

@@ -1,4 +1,4 @@
-import type { AgentErrorCode } from './types.js'
+import type { AgentErrorCode, RuntimeTimeoutDetails } from './types.js'
 
 const SDK_ERROR_CODES: Record<AgentErrorCode, true> = {
   invalid_config: true,
@@ -40,8 +40,9 @@ export class AgentSdkError extends Error {
   readonly code: AgentErrorCode
   readonly retryable: boolean
   override readonly cause?: unknown
+  readonly timeout?: RuntimeTimeoutDetails
 
-  constructor(code: AgentErrorCode, message: string, cause?: unknown) {
+  constructor(code: AgentErrorCode, message: string, cause?: unknown, timeout?: RuntimeTimeoutDetails) {
     super(message)
     this.name = 'AgentSdkError'
     this.code = code
@@ -49,6 +50,7 @@ export class AgentSdkError extends Error {
     if (cause !== undefined) {
       this.cause = cause
     }
+    if (timeout !== undefined) this.timeout = timeout
   }
 }
 
@@ -174,6 +176,7 @@ function matchStreamInterruptedMessage(msg: string): boolean {
   return (
     msg.includes('message_stop') ||
     msg.includes('incomplete response') ||
+    msg.includes('empty response') ||
     msg.includes('stream ended') ||
     msg.includes('econnreset') ||
     msg.includes('premature close') ||

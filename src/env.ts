@@ -7,6 +7,9 @@ const NEUTRALIZED_EXACT_KEYS = [
   'DEBUG',
   'DEBUG_SDK',
   'API_TIMEOUT_MS',
+  'API_STREAM_TTFB_TIMEOUT_MS',
+  'BASH_DEFAULT_TIMEOUT_MS',
+  'BASH_MAX_TIMEOUT_MS',
   'HTTPS_PROXY',
   'HTTP_PROXY',
   'ALL_PROXY',
@@ -26,18 +29,27 @@ const NEUTRALIZED_EXACT_KEYS = [
   'MAX_THINKING_TOKENS',
 ]
 
+export function isNeutralizedRuntimeEnvKey(key: string): boolean {
+  const upper = key.toUpperCase()
+  return (
+    NEUTRALIZED_PREFIXES.some((prefix) => upper.startsWith(prefix)) ||
+    NEUTRALIZED_EXACT_KEYS.includes(key) ||
+    NEUTRALIZED_EXACT_KEYS.includes(upper)
+  )
+}
+
 export function normalizeBaseUrl(raw: string): string {
   const trimmed = raw.trim()
   let parsed: URL
   try {
     parsed = new URL(trimmed)
   } catch {
-    throw new Error(`Invalid model.baseUrl: ${trimmed}`)
+    throw new Error('Invalid model.baseUrl')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`model.baseUrl must use http or https: ${trimmed}`)
+    throw new Error('model.baseUrl must use http or https')
   }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (parsed.username || parsed.password || trimmed.includes('?') || trimmed.includes('#')) {
     throw new Error('model.baseUrl must not contain credentials, query parameters, or a fragment')
   }
   const normalizedPath = parsed.pathname.replace(/\/+$/, '')
@@ -165,11 +177,17 @@ export function buildMaintenanceRuntimeEnv(options: {
 function containsModelCredential(value: string, apiKey: string): boolean {
   if (!apiKey) return false
   if (apiKey.length >= 8) return value.includes(apiKey)
-  // Short fixture keys must not remove unrelated PATH components. Match them
-  // as tokens, while still removing wrappers such as Bearer headers or JSON.
+  // Short fixture keys must not remove unrelated PATH components (POSIX `/` or Windows `\`).
+  // Match them as tokens, while still removing wrappers such as Bearer headers or escaped JSON.
   const tokenChar = /[A-Za-z0-9_./+\-]/
+  const windowsPathPrefixChar = /[A-Za-z0-9_.:)\\-]/
   for (let at = value.indexOf(apiKey); at !== -1; at = value.indexOf(apiKey, at + apiKey.length)) {
-    if (!tokenChar.test(value[at - 1] ?? '') && !tokenChar.test(value[at + apiKey.length] ?? '')) return true
+    const prev = value[at - 1] ?? ''
+    const next = value[at + apiKey.length] ?? ''
+    const prevIsWindowsPathSep = prev === '\\' && at >= 2 && windowsPathPrefixChar.test(value[at - 2] ?? '')
+    const prevIsToken = tokenChar.test(prev) || prevIsWindowsPathSep
+    const nextIsToken = tokenChar.test(next)
+    if (!prevIsToken && !nextIsToken) return true
   }
   return false
 }

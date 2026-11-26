@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
   existsSync,
@@ -8,13 +9,12 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createSessionManager, type AgentEvent, type SessionOptions } from '../../src/index.js'
+import { createSessionManager, type AgentEvent, type AgentSession, type SessionOptions } from '../../src/index.js'
 import { AppServerClient } from '../../src/appServerClient.js'
 import { buildIsolatedRuntimeEnv } from '../../src/env.js'
 import {
@@ -27,15 +27,8 @@ import {
 } from '../../src/internalDeps.js'
 import { deletePersistedSessionState, SessionOwner } from '../../src/sessionOwner.js'
 import { hasPersistedSessionState, listPersistedSessions, readSessionMessages } from '../../src/sessionStore.js'
-
-const RUNTIME_BINARY = process.platform === 'win32' ? 'loom-runtime.exe' : 'loom-runtime'
-const HOST_RUNTIME = join(
-  process.cwd(),
-  'dist',
-  'runtime',
-  `${process.platform}-${process.arch}`,
-  RUNTIME_BINARY,
-)
+import { createDirectoryLink } from '../helpers/directoryLink.js'
+import { HOST_RUNTIME } from '../helpers/hostRuntime.js'
 
 const createdDirs: string[] = []
 const activeServers: Array<ReturnType<typeof createServer>> = []
@@ -183,11 +176,127 @@ afterEach(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
   while (createdDirs.length > 0) {
-    rmSync(createdDirs.pop()!, { recursive: true, force: true })
+    rmSync(createdDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 
-describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with real compiled Runtime', () => {
+describe('Cross-process session recovery with real compiled Runtime', () => {
+  it('keeps a live session for missing or busy resume targets and hands off the same journal lock', async () => {
+    const homeDir = makeTempDir('e2e-manager-resume-targets-')
+    const deps = { homeDir, runtimePath: HOST_RUNTIME }
+    const { baseUrl } = await startMockServer((_body, res) => sendSseText(res, 'Session remains usable.'))
+    const options = {
+      workspaceRoot: homeDir,
+      sessionId: 'current-session',
+      model: {
+        protocol: 'anthropic-messages' as const, baseUrl,
+        model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64000, maxOutputTokens: 8192,
+      },
+      onEvent: () => {},
+    }
+    const create = SessionOwner.create.bind(SessionOwner)
+    const resume = SessionOwner.resume.bind(SessionOwner)
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', homeDir)
+    const createSpy = vi.spyOn(SessionOwner, 'create').mockImplementation((requested) => create(requested, deps))
+    const resumeSpy = vi.spyOn(SessionOwner, 'resume').mockImplementation((requested, overrides) => resume(requested, { ...deps, ...overrides }))
+    const manager = createSessionManager()
+    let busy: SessionOwner | undefined
+    try {
+      const current = await manager.replaceSession(options)
+      expect((await current.run({ text: 'Create the first history entry.' })).status).toBe('completed')
+      await expect(manager.resumeSession({ ...options, sessionId: 'missing-session' })).rejects.toMatchObject({ code: 'session_not_found' })
+      expect(manager.getSession()).toBe(current)
+
+      busy = await create({ ...options, sessionId: 'busy-session' }, deps)
+      await expect(manager.resumeSession({ ...options, sessionId: 'busy-session' })).rejects.toMatchObject({ code: 'session_busy' })
+      expect(manager.getSession()).toBe(current)
+      expect((await current.run({ text: 'Continue after both rejected switches.' })).status).toBe('completed')
+
+      const sdkPaths = deriveSdkStoragePaths(homeDir)
+      const journal = getSessionJournalPath(sdkPaths, computeProjectKey(homeDir), options.sessionId)
+      const originalJournal = readFileSync(journal)
+      writeFileSync(journal, Buffer.concat([originalJournal, Buffer.from('\n')]))
+      await expect(manager.resumeSession(options)).rejects.toMatchObject({ code: 'session_recovery_failed' })
+      expect(manager.getSession() === current).toBe(true)
+      writeFileSync(journal, originalJournal)
+
+      const restored = await manager.resumeSession(options)
+      expect(restored.session).not.toBe(current)
+      expect(current.getState().lifecycle).toBe('closed')
+      expect(restored.turns).toHaveLength(2)
+      expect(manager.getSession()).toBe(restored.session)
+    } finally {
+      try {
+        await Promise.all([manager.dispose(), busy?.dispose()])
+      } finally {
+        createSpy.mockRestore()
+        resumeSpy.mockRestore()
+        vi.unstubAllEnvs()
+      }
+    }
+  })
+
+  it('publishes the resumed session ready event after returning the new session to both listeners', async () => {
+    const homeDir = makeTempDir('e2e-manager-resume-ready-')
+    const deps = { homeDir, runtimePath: HOST_RUNTIME }
+    const { baseUrl } = await startMockServer((_body, res) => sendSseText(res, 'Resumed.'))
+    const options = {
+      workspaceRoot: homeDir,
+      sessionId: 'restore-target',
+      model: {
+        protocol: 'anthropic-messages' as const, baseUrl,
+        model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64000, maxOutputTokens: 8192,
+      },
+      onEvent: () => {},
+    }
+    const create = SessionOwner.create.bind(SessionOwner)
+    const resume = SessionOwner.resume.bind(SessionOwner)
+    const createSpy = vi.spyOn(SessionOwner, 'create').mockImplementation((requested) => create(requested, deps))
+    const resumeSpy = vi.spyOn(SessionOwner, 'resume').mockImplementation((requested, overrides) => resume(requested, { ...deps, ...overrides }))
+    const manager = createSessionManager()
+    try {
+      await manager.replaceSession(options)
+      const current = await manager.replaceSession({ ...options, sessionId: 'current-session' })
+      const dispose = current.dispose.bind(current)
+      vi.spyOn(current, 'dispose').mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        await dispose()
+      })
+
+      let restored: AgentSession | undefined
+      const atReady: { returned?: string; current?: string }[] = []
+      const onEvent = vi.fn((event: AgentEvent) => {
+        if (event.type === 'session.state' && event.state === 'ready') {
+          atReady.push({
+            returned: restored?.getState().sessionInstanceId,
+            current: manager.getSession()?.getState().sessionInstanceId,
+          })
+        }
+      })
+      const request = { ...options, onEvent }
+      restored = (await manager.resumeSession(request)).session
+      const subscriber = vi.fn()
+      restored.subscribe(subscriber)
+      const replacement = vi.fn()
+      request.onEvent = replacement
+
+      expect((await restored.run({ text: 'Continue immediately after restoring.' })).status).toBe('completed')
+      const instanceId = restored.getState().sessionInstanceId
+      expect(atReady).toEqual([{ returned: instanceId, current: instanceId }])
+      const readyEvent = expect.objectContaining({ type: 'session.state', state: 'ready' })
+      expect(onEvent.mock.calls[0]?.[0]).toEqual(readyEvent)
+      expect(subscriber.mock.calls[0]?.[0]).toEqual(readyEvent)
+      expect(replacement).not.toHaveBeenCalled()
+    } finally {
+      try {
+        await manager.dispose()
+      } finally {
+        createSpy.mockRestore()
+        resumeSpy.mockRestore()
+      }
+    }
+  })
+
   it('reaps the real Runtime and releases its persisted lock when a manager shuts down during startup', async () => {
     const homeDir = makeTempDir('e2e-manager-shutdown-')
     const deps = { homeDir, runtimePath: HOST_RUNTIME }
@@ -200,15 +309,15 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       },
       onEvent: () => {},
     }
-    let announcePid!: (pid: number | undefined) => void
-    const childStarted = new Promise<number | undefined>((resolve) => { announcePid = resolve })
+    let announceChild!: (proc: ChildProcess | undefined) => void
+    const childStarted = new Promise<ChildProcess | undefined>((resolve) => { announceChild = resolve })
     let finishStartup!: () => void
     const startupGate = new Promise<void>((resolve) => { finishStartup = resolve })
     const create = SessionOwner.create.bind(SessionOwner)
     const start = vi.spyOn(SessionOwner, 'create').mockImplementationOnce(async (requested) => {
       const owner = await create(requested, deps)
-      const proc = (owner as unknown as { client: { proc?: { pid?: number } } }).client.proc
-      announcePid(proc?.pid)
+      const proc = (owner as unknown as { client: { proc?: ChildProcess } }).client.proc
+      announceChild(proc)
       await startupGate
       return owner
     })
@@ -216,13 +325,14 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const opening = manager.replaceSession(options)
     const handledOpening = opening.catch(() => undefined)
     try {
-      const pid = await Promise.race([childStarted, opening.then(() => undefined)])
-      expect(pid).toBeGreaterThan(0)
+      const proc = await Promise.race([childStarted, opening.then(() => undefined)])
+      expect(proc?.pid).toBeGreaterThan(0)
       const closing = manager.dispose()
       finishStartup()
       await expect(opening).rejects.toMatchObject({ code: 'session_closed' })
       await closing
-      expect(() => process.kill(pid!, 0)).toThrow(/ESRCH/)
+      expect(proc).toMatchObject({ exitCode: 0, signalCode: null })
+      expect(() => process.kill(proc!.pid!, 0)).toThrow(/ESRCH/)
       const { session } = await SessionOwner.resume({ ...options, sessionId: options.sessionId! }, deps)
       await session.dispose()
     } finally {
@@ -489,7 +599,9 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
   it('rolls back cancelled and failed turns without polluting either live follow-up turns or persisted checkpoints', async () => {
     const root = makeTempDir('e2e-rec-rollback-')
     const homeDir = join(root, 'home')
+    const outsideFile = join(makeTempDir('e2e-rec-cancel-approval-'), 'note.txt')
     mkdirSync(homeDir, { recursive: true })
+    writeFileSync(outsideFile, 'Outside the workspace')
 
     const outboundTurnBodies: Array<Record<string, unknown>> = []
     let mode = 'turn1'
@@ -501,7 +613,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
         return
       }
       if (mode === 'turn2-cancel') {
-        sendSseToolUse(res, [{ id: 'tu_bash_cancel', name: 'Bash', input: { command: 'echo should-cancel' } }])
+        sendSseToolUse(res, [{ id: 'tu_cancel_approval', name: 'Read', input: { file_path: outsideFile } }])
         return
       }
       if (mode === 'turn3-after-cancel') {
@@ -553,7 +665,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const turn3Payload = JSON.stringify(outboundTurnBodies[2]!.messages)
     expect(turn3Payload).toContain('TURN_1_BASELINE_PROMPT')
     expect(turn3Payload).not.toContain('TURN_2_CANCELLED_PROMPT')
-    expect(turn3Payload).not.toContain('tu_bash_cancel')
+    expect(turn3Payload).not.toContain('tu_cancel_approval')
     expect(turn3Payload).toContain('TURN_3_CLEAN_PROMPT')
 
     mode = 'turn4-http500'
@@ -740,7 +852,8 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const homeDir = makeTempDir('e2e-rec-home-')
     const sdkPaths = deriveSdkStoragePaths(realpathCanonical(homeDir))
     const persistedArtDir = getSessionArtifactsPath(sdkPaths, 'artifact-conv')
-    const outsideSecret = join(makeTempDir('e2e-rec-secret-'), 'secret.txt')
+    const outsideDir = makeTempDir('e2e-rec-secret-')
+    const outsideSecret = join(outsideDir, 'secret.txt')
     writeFileSync(outsideSecret, 'TOP_SECRET_ARTIFACT_ESCAPE')
 
     const bigFile = join(root, 'big.log')
@@ -833,13 +946,13 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
         sendSseToolUse(res, [{
           id: 'tu_read_symlink_escape',
           name: 'Read',
-          input: { file_path: join(persistedArtDir, 'tool-results', 'escape.txt') },
+          input: { file_path: join(persistedArtDir, 'tool-results', 'escape', 'secret.txt') },
         }])
         return
       }
       if (stage === 'after-symlink-guard') {
         expect(serialized).not.toContain('TOP_SECRET_ARTIFACT_ESCAPE')
-        if (serialized.includes('Symlink escapes') || serialized.includes('Access denied')) {
+        if (serialized.includes('Symlink escapes') || serialized.includes('Access denied') || serialized.includes('symbolic links or junctions')) {
           sawSymlinkDenial = true
         }
         stage = 'done'
@@ -867,12 +980,14 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     await disabledSession.send({ text: largeUserText })
     await waitForEvent(disabledEvents, (e) => e.type === 'run.completed')
     expect(disabledEvents.some((e) => e.type === 'interaction.requested')).toBe(false)
-    expect(offloadedToolPath).toContain(join('agent-sdk', 'tmp', `thread-${disabledSession.sessionId}.artifacts`))
-    expect(offloadedInputPath).toContain(join('agent-sdk', 'tmp', `thread-${disabledSession.sessionId}.artifacts`))
+    const ephemeralRoot = dirname(dirname(offloadedToolPath))
+    expect(dirname(ephemeralRoot)).toBe(sdkPaths.tmpDir)
+    expect(basename(ephemeralRoot)).toMatch(new RegExp(`^thread-${disabledSession.sessionId}-[0-9a-f]{12}\\.artifacts$`))
+    expect(dirname(dirname(offloadedInputPath))).toBe(ephemeralRoot)
     expect(existsSync(offloadedToolPath)).toBe(true)
     expect(existsSync(offloadedInputPath)).toBe(true)
     await disabledSession.dispose()
-    expect(existsSync(join(sdkPaths.tmpDir, `thread-${disabledSession.sessionId}.artifacts`))).toBe(false)
+    expect(existsSync(ephemeralRoot)).toBe(false)
     expect(existsSync(sdkPaths.sdkProjectsDir)).toBe(false)
 
     // Now test persisted mode redirecting tool-results & user-inputs to .loom/agent-sdk/artifacts/<sessionId>/
@@ -905,7 +1020,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const chat = await readSessionMessages({ sessionId: 'artifact-conv' }, { homeDir })
     expect(chat.turns[0]!.messages[0]!.text).toBe(largeUserText)
 
-    symlinkSync(outsideSecret, join(persistedArtDir, 'tool-results', 'escape.txt'))
+    createDirectoryLink(outsideDir, join(persistedArtDir, 'tool-results', 'escape'))
 
     stage = 'read-offloaded-after-restart'
     const persistedEvents2: AgentEvent[] = []
@@ -942,8 +1057,10 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const homeDir = makeTempDir('e2e-rec-rfs-home-')
     const fileA = join(root, 'target.txt')
     const fileB = join(root, 'rollback-read.txt')
+    const outsideFile = join(homeDir, 'approval.txt')
     writeFileSync(fileA, 'FILE_A_BASELINE_CONTENT')
     writeFileSync(fileB, 'FILE_B_FRESH_READ_CONTENT_555')
+    writeFileSync(outsideFile, 'Outside the workspace')
 
     const outboundBodies: Array<Record<string, unknown>> = []
     let stage = 't1'
@@ -962,13 +1079,13 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
         return
       }
       if (stage === 't2-cancel-after-read-b') {
-        stage = 't2-bash-pause'
+        stage = 't2-pause-for-approval'
         sendSseToolUse(res, [{ id: 'tu_read_b_1', name: 'Read', input: { file_path: fileB } }])
         return
       }
-      if (stage === 't2-bash-pause') {
+      if (stage === 't2-pause-for-approval') {
         expect(serialized).toContain('FILE_B_FRESH_READ_CONTENT_555')
-        sendSseToolUse(res, [{ id: 'tu_bash_pause', name: 'Bash', input: { command: 'echo pause-for-cancel' } }])
+        sendSseToolUse(res, [{ id: 'tu_pause_approval', name: 'Read', input: { file_path: outsideFile } }])
         return
       }
       if (stage === 't3-reread-b') {
@@ -1488,21 +1605,24 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       onEvent: (ev) => events.push(ev),
     }, { homeDir, runtimePath: HOST_RUNTIME })
 
-    mkdirSync(artifactsDir, { recursive: true })
-    symlinkSync(outsideDir, symlinkToolResults)
+    try {
+      mkdirSync(artifactsDir, { recursive: true })
+      createDirectoryLink(outsideDir, symlinkToolResults)
 
-    const r1 = await session.send({ text: 'Run security & empty id test' })
-    const done1 = await waitForEvent(events, (e) => e.type === 'run.completed' && e.runId === r1.runId, 20000)
-    expect(done1.type === 'run.completed' && done1.result.status).toBe('completed')
-    const msgs1 = events.filter((e): e is Extract<AgentEvent, { type: 'message.completed' }> =>
-      e.type === 'message.completed' && e.runId === r1.runId)
-    expect(msgs1.filter((m) => m.text === 'Empty upstream id answer.')).toHaveLength(1)
+      const r1 = await session.send({ text: 'Run security & empty id test' })
+      const done1 = await waitForEvent(events, (e) => e.type === 'run.completed' && e.runId === r1.runId, 20000)
+      expect(done1.type === 'run.completed' && done1.result.status).toBe('completed')
+      const msgs1 = events.filter((e): e is Extract<AgentEvent, { type: 'message.completed' }> =>
+        e.type === 'message.completed' && e.runId === r1.runId)
+      expect(msgs1.filter((m) => m.text === 'Empty upstream id answer.')).toHaveLength(1)
 
-    const r2 = await session.send({ text: 'Trigger HTTP 500' })
-    const done2 = await waitForEvent(events, (e) => e.type === 'run.completed' && e.runId === r2.runId, 20000)
-    expect(done2.type === 'run.completed' && done2.result.status).toBe('failed')
-    expect(done2.type === 'run.completed' && done2.result.error?.code).toBe('model_request_error')
-    await session.dispose()
+      const r2 = await session.send({ text: 'Trigger HTTP 500' })
+      const done2 = await waitForEvent(events, (e) => e.type === 'run.completed' && e.runId === r2.runId, 20000)
+      expect(done2.type === 'run.completed' && done2.result.status).toBe('failed')
+      expect(done2.type === 'run.completed' && done2.result.error?.code).toBe('model_request_error')
+    } finally {
+      await session.dispose()
+    }
   }, 45000)
 
   it('isolates concurrent persisted & disabled sessions by userId on the real Runtime, keeps runtime/ shared, and blocks cross-account Read/Grep', async () => {
@@ -1593,7 +1713,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const aliceEvents: AgentEvent[] = []
     const bobEvents: AgentEvent[] = []
 
-    const [sDefault, sAlice, sBob] = await Promise.all([
+    const starting = [
       SessionOwner.create(
         { workspaceRoot: workspace, model, sessionId: sharedSid, persistence: 'create_or_resume', onEvent: (e) => defaultEvents.push(e) },
         deps,
@@ -1606,27 +1726,36 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
         { workspaceRoot: workspace, model, sessionId: sharedSid, userId: 'bob@corp.com', persistence: 'create_or_resume', onEvent: (e) => bobEvents.push(e) },
         deps,
       ),
-    ])
+    ] as const
 
-    // Concurrent same-user + same-sessionId is still rejected with session_busy
-    await expect(
-      SessionOwner.create(
-        { workspaceRoot: workspace, model, sessionId: sharedSid, userId: 'alice@corp.com', persistence: 'create_or_resume', onEvent: () => {} },
-        deps,
-      ),
-    ).rejects.toMatchObject({ code: 'session_busy' })
+    try {
+      const [sDefault, sAlice, sBob] = await Promise.all(starting)
+      // Concurrent same-user + same-sessionId is still rejected with session_busy
+      await expect(
+        SessionOwner.create(
+          { workspaceRoot: workspace, model, sessionId: sharedSid, userId: 'alice@corp.com', persistence: 'create_or_resume', onEvent: () => {} },
+          deps,
+        ).then((unexpected) => unexpected.dispose()),
+      ).rejects.toMatchObject({ code: 'session_busy' })
 
-    const [rD, rA, rB] = await Promise.all([
-      sDefault.send({ text: 'Ask from default' }),
-      sAlice.send({ text: 'Ask from Alice' }),
-      sBob.send({ text: 'Ask from Bob' }),
-    ])
-    await Promise.all([
-      waitForEvent(defaultEvents, (e) => e.type === 'run.completed' && e.runId === rD.runId, 20000),
-      waitForEvent(aliceEvents, (e) => e.type === 'run.completed' && e.runId === rA.runId, 20000),
-      waitForEvent(bobEvents, (e) => e.type === 'run.completed' && e.runId === rB.runId, 20000),
-    ])
-    await Promise.all([sDefault.dispose(), sAlice.dispose(), sBob.dispose()])
+      const [rD, rA, rB] = await Promise.all([
+        sDefault.send({ text: 'Ask from default' }),
+        sAlice.send({ text: 'Ask from Alice' }),
+        sBob.send({ text: 'Ask from Bob' }),
+      ])
+      await Promise.all([
+        waitForEvent(defaultEvents, (e) => e.type === 'run.completed' && e.runId === rD.runId, 20000),
+        waitForEvent(aliceEvents, (e) => e.type === 'run.completed' && e.runId === rA.runId, 20000),
+        waitForEvent(bobEvents, (e) => e.type === 'run.completed' && e.runId === rB.runId, 20000),
+      ])
+    } finally {
+      const started = await Promise.allSettled(starting)
+      const stopped = await Promise.allSettled(started.flatMap((session) =>
+        session.status === 'fulfilled' ? [session.value.dispose()] : [],
+      ))
+      const failure = stopped.find((session) => session.status === 'rejected')
+      if (failure) throw failure.reason
+    }
 
     // Verify shared runtime config dir (no per-account runtime/ folder) and no session trace logs under runtime/
     expect(existsSync(defaultPaths.runtimeConfigDir)).toBe(true)
@@ -1638,7 +1767,7 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
     const bobUiDir = join(bobPaths.artifactsRootDir, sharedSid, 'user-inputs')
     mkdirSync(bobUiDir, { recursive: true })
     writeFileSync(join(bobUiDir, 'secret-bob-dk.md'), 'BOB_DOMAIN_LEAK_TOKEN')
-    symlinkSync(bobPaths.sdkStateDir, join(homeDir, '.loom', 'bob-dk-link'))
+    createDirectoryLink(bobPaths.sdkStateDir, join(homeDir, '.loom', 'bob-dk-link'))
 
     // Verify isolated listing and history per account
     expect((await listPersistedSessions({}, deps)).sessions.map((s) => s.sessionId)).toEqual([sharedSid])
@@ -1666,20 +1795,23 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       },
       deps,
     )
-    expect(aliceResumed.getState().persistence).toEqual({
-      mode: 'resume_only',
-      restored: true,
-      restoredMessageCount: 2,
-      locked: false,
-    })
-    const auditRun = await aliceResumed.send({ text: 'Alice cross-account audit' })
-    const auditDone = await waitForEvent(
-      resumeAliceEvents,
-      (e) => e.type === 'run.completed' && e.runId === auditRun.runId,
-      20000,
-    )
-    expect(auditDone.type === 'run.completed' && auditDone.result.status).toBe('completed')
-    await aliceResumed.dispose()
+    try {
+      expect(aliceResumed.getState().persistence).toEqual({
+        mode: 'resume_only',
+        restored: true,
+        restoredMessageCount: 2,
+        locked: false,
+      })
+      const auditRun = await aliceResumed.send({ text: 'Alice cross-account audit' })
+      const auditDone = await waitForEvent(
+        resumeAliceEvents,
+        (e) => e.type === 'run.completed' && e.runId === auditRun.runId,
+        20000,
+      )
+      expect(auditDone.type === 'run.completed' && auditDone.result.status).toBe('completed')
+    } finally {
+      await aliceResumed.dispose()
+    }
 
     // Scoped disabled mode with userId also works cleanly without polluting Alice's persisted sessions
     const disabledEvents: AgentEvent[] = []
@@ -1687,10 +1819,13 @@ describe.skipIf(!existsSync(HOST_RUNTIME))('Cross-process session recovery with 
       { workspaceRoot: workspace, model, userId: 'alice@corp.com', persistence: 'disabled', onEvent: (e) => disabledEvents.push(e) },
       deps,
     )
-    const dRun = await aliceDisabled.send({ text: 'Verify Alice disabled' })
-    const dDone = await waitForEvent(disabledEvents, (e) => e.type === 'run.completed' && e.runId === dRun.runId, 20000)
-    expect(dDone.type === 'run.completed' && dDone.result.status).toBe('completed')
-    await aliceDisabled.dispose()
+    try {
+      const dRun = await aliceDisabled.send({ text: 'Verify Alice disabled' })
+      const dDone = await waitForEvent(disabledEvents, (e) => e.type === 'run.completed' && e.runId === dRun.runId, 20000)
+      expect(dDone.type === 'run.completed' && dDone.result.status).toBe('completed')
+    } finally {
+      await aliceDisabled.dispose()
+    }
 
     // Scoped delete removes only the targeted user's session & preserves default and Bob
     expect(await deletePersistedSessionState({ sessionId: sharedSid, userId: 'alice@corp.com' }, deps)).toBe(true)

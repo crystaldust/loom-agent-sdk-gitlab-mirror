@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Loom Agent SDK — Electron 对话示例</title>
+  <link rel="stylesheet" href="diagram-renderer.css" />
   <style>
     :root {
       color-scheme: light;
@@ -49,6 +50,49 @@
       width: 100vw;
       overflow: hidden;
     }
+
+    .app-shell[hidden] { display: none; }
+
+    .project-create-view {
+      height: 100vh;
+      overflow: auto;
+      background: var(--sidebar-bg);
+      padding: 24px;
+    }
+
+    .project-create-panel {
+      width: min(100%, 520px);
+      margin: 0 auto;
+    }
+
+    .project-create-panel h1 { margin: 24px 0 6px; font-size: 24px; }
+    .project-create-panel p { margin: 0 0 18px; color: var(--text-secondary); }
+
+    .project-create-form {
+      display: grid;
+      gap: 16px;
+      padding: 20px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+    }
+
+    .host-action-dialog {
+      width: min(440px, calc(100vw - 32px));
+      padding: 24px;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-md);
+      overflow-wrap: anywhere;
+    }
+
+    .host-action-dialog::backdrop { background: rgb(15 23 42 / 0.32); }
+    .host-action-dialog h2 { margin: 0 0 12px; font-size: 18px; }
+    .host-action-dialog dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; font-size: 14px; }
+    .host-action-dialog dt { font-weight: 600; }
+    .host-action-dialog dd { margin: 0; }
+    .host-action-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
     /* ── Left Sidebar ── */
     .sidebar {
@@ -627,12 +671,36 @@
       border-bottom-left-radius: 4px;
     }
 
+    .chat-actions {
+      align-self: flex-start;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .msg-time {
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .msg.assistant .msg-time { color: var(--text-secondary); }
+
     .msg-copy {
       position: relative;
       display: block;
       width: 28px;
       height: 28px;
-      margin: 3px 0 0 auto;
+      flex: none;
+      margin: 0;
       padding: 0;
       border: 0;
       border-radius: 6px;
@@ -707,6 +775,45 @@
       max-width: 90%;
       padding: 6px 12px;
       border-radius: 10px;
+    }
+
+    .msg.tool-card {
+      width: min(620px, 90%);
+      padding: 9px 12px;
+    }
+
+    .tool-header,
+    .tool-timings {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 14px;
+    }
+
+    .tool-name {
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .tool-timings > span { white-space: nowrap; }
+
+    .tool-start,
+    .tool-end,
+    .tool-duration {
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tool-summary { margin-top: 4px; }
+
+    .tool-output {
+      max-height: 100px;
+      overflow: auto;
+      margin: 6px 0 0;
+      padding-top: 5px;
+      border-top: 1px solid var(--border);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
 
     .card {
@@ -807,7 +914,7 @@
   </style>
 </head>
 <body>
-  <div class="app-shell">
+  <div id="appShell" class="app-shell">
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Loom Agent Demo</span>
@@ -860,8 +967,15 @@
         <div class="settings-fields">
           <label class="field">Base URL<input id="baseUrlInput" type="text" /></label>
           <label class="field">Model<input id="modelInput" type="text" /></label>
+          <label class="field">上下文长度（tokens）
+            <input id="maxContextTokensInput" type="number" min="1" step="1" aria-describedby="maxContextTokensHint" />
+            <span id="maxContextTokensHint">留空使用默认值。启动或继续会话时生效。</span>
+          </label>
           <label class="field">API Key<input id="apiKeyInput" type="password" placeholder="填写 API Key" /></label>
-          <label class="field">工作区目录<input id="workspaceInput" type="text" /></label>
+          <label class="field">工作区目录
+            <input id="workspaceInput" type="text" />
+            <span id="workspaceTarget" hidden></span>
+          </label>
           <div class="permission-options">
             <label class="field">权限模式
               <select id="permissionModeInput" aria-describedby="permissionModeHint permissionModeWarning">
@@ -872,7 +986,7 @@
             <p id="permissionModeHint" class="skill-feedback">仅在下一次启动或继续会话时生效。</p>
             <p id="permissionModeWarning" class="skill-feedback permission-warning" hidden>目录外的常规文件操作和 Bash 可直接执行。请仅在受控环境中使用。</p>
           </div>
-          <label class="field">行业资料目录 (可选)<input id="dkInput" type="text" /></label>
+          <label class="field">领域知识目录<input id="dkInput" type="text" placeholder="留空使用默认平台知识" /></label>
           <div class="skill-settings">
             <label class="field">只读技能目录（可选）
               <textarea id="skillsDirsInput" rows="2" placeholder="每行一个目录，同名技能优先使用靠前的目录"></textarea>
@@ -923,6 +1037,57 @@
     </section>
   </div>
 
+  <main id="projectCreateView" class="project-create-view" aria-labelledby="projectCreateTitle" hidden>
+    <div class="project-create-panel">
+      <button id="backToChatBtn" type="button" class="btn-secondary btn-sm" data-back-to-chat>← 返回对话</button>
+      <h1 id="projectCreateTitle">新建项目</h1>
+      <p>此表单用于演示从对话进入项目创建页。</p>
+      <form id="projectCreateForm" class="project-create-form">
+        <label class="field" for="projectNameInput">项目名称
+          <input id="projectNameInput" name="name" type="text" required />
+        </label>
+        <label class="field" for="projectDescriptionInput">项目描述（可选）
+          <textarea id="projectDescriptionInput" name="description" rows="3"></textarea>
+        </label>
+        <label class="field">项目类型
+          <select name="type"><option value="local">本地</option><option value="collaborative">协作</option></select>
+        </label>
+        <label class="field">负责人（可选）<input name="owner" type="text" /></label>
+        <label class="field">仿真应用名（可选）<input name="appName" type="text" /></label>
+        <div><button type="submit" class="btn-primary">确认表单</button></div>
+        <div id="projectCreateStatus" class="skill-feedback" role="status"></div>
+      </form>
+    </div>
+  </main>
+
+  <main id="projectEnterView" class="project-create-view" aria-labelledby="projectEnterTitle" hidden>
+    <div class="project-create-panel">
+      <button id="backFromProjectBtn" type="button" class="btn-secondary btn-sm" data-back-to-chat>← 返回对话</button>
+      <h1 id="projectEnterTitle" tabindex="-1">进入项目</h1>
+      <p id="projectEnterStatus" role="status"></p>
+      <div id="projectChoices" class="chat-actions"></div>
+    </div>
+  </main>
+
+  <dialog id="hostActionDialog" class="host-action-dialog" aria-labelledby="hostActionTitle" aria-describedby="hostActionStatus">
+    <h2 id="hostActionTitle"></h2>
+    <p id="hostActionStatus" role="status"></p>
+    <dl id="hostActionDetails"></dl>
+    <div id="hostActionChoices" class="chat-actions"></div>
+    <footer>
+      <form method="dialog"><button type="submit" class="btn-secondary" autofocus>关闭</button></form>
+      <button id="hostActionConfirmBtn" type="button" class="btn-primary" hidden>确认（演示）</button>
+    </footer>
+  </dialog>
+
+  <dialog id="diagramDialog" class="diagram-dialog" aria-labelledby="diagramTitle">
+    <header class="diagram-header">
+      <h2 id="diagramTitle">应用设计</h2>
+      <button id="closeDiagramBtn" class="btn-secondary btn-sm" autofocus>关闭</button>
+    </header>
+    <div id="diagramPanel"></div>
+  </dialog>
+  <script src="diagram-renderer.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

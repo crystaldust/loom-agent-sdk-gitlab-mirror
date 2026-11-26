@@ -4,12 +4,14 @@ export const RUNTIME_TARGETS = {
     vendorDir: 'x64-linux',
     runtime: 'loom-runtime',
     ripgrep: 'rg',
+    bridge: 'loom-bridge',
   },
   'linux-arm64': {
     bunTarget: 'bun-linux-arm64',
     vendorDir: 'arm64-linux',
     runtime: 'loom-runtime',
     ripgrep: 'rg',
+    bridge: 'loom-bridge',
   },
   'darwin-arm64': {
     bunTarget: 'bun-darwin-arm64',
@@ -24,6 +26,8 @@ export const RUNTIME_TARGETS = {
     ripgrep: 'rg.exe',
   },
 }
+
+export const CONTAINER_BRIDGE_TARGETS = ['linux-x64']
 
 export const DELIVERY_TARGETS = ['linux-x64', 'win32-x64', 'darwin-arm64']
 
@@ -48,4 +52,5 @@ export const REQUIRED_INTEGRATION_DOCS = [
   '09-errors-and-troubleshooting.md',
   '10-electron-ipc-and-deployment.md',
   '11-session-history-and-isolation.md',
+  '12-docker-workspaces.md',
 ]

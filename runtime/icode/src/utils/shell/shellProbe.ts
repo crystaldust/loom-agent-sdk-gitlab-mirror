@@ -28,16 +28,27 @@ export type GitBashCandidateCollection = {
 
 export type ShellProbeDeps = {
   now(): number
-  run(file: string, args: string[], timeoutMs: number): Promise<boolean>
+  run(
+    file: string,
+    args: string[],
+    timeoutMs: number,
+    abortSignal?: AbortSignal,
+  ): Promise<boolean>
 }
 
 export const SHELL_PROBE_BUDGET_MS = 3_000
 
 const defaultProbeDeps: ShellProbeDeps = {
   now: () => Date.now(),
-  run: async (file, args, timeoutMs) =>
-    (await execFileNoThrow(file, args, { timeout: timeoutMs, useCwd: false }))
-      .code === 0,
+  run: async (file, args, timeoutMs, abortSignal) =>
+    (
+      await execFileNoThrow(file, args, {
+        timeout: timeoutMs,
+        useCwd: false,
+        stdin: 'ignore',
+        abortSignal,
+      })
+    ).code === 0,
 }
 
 export async function firstUsableShellCandidate(
@@ -52,14 +63,40 @@ export async function firstUsableShellCandidate(
     const args =
       candidate.provider === 'bash'
         ? ['--version']
-        : ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Write-Output ok']
+        : [
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-InputFormat',
+            'None',
+            '-Command',
+            'Write-Output ok',
+          ]
 
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const probePromise: Promise<'usable' | 'unusable'> = Promise.resolve()
+      .then(() => deps.run(candidate.path, args, remaining, controller.signal))
+      .then(ok => (ok ? 'usable' : 'unusable'))
+      .catch(error => {
+        logForDebugging(
+          `Shell candidate probe failed for ${candidate.provider} (${candidate.source}): ${errorMessage(error)}`,
+        )
+        return 'unusable'
+      })
+    const timedOut = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => {
+        controller.abort()
+        resolve('timeout')
+      }, remaining)
+      timer.unref?.()
+    })
     try {
-      if (await deps.run(candidate.path, args, remaining)) return candidate
-    } catch (error) {
-      logForDebugging(
-        `Shell candidate probe failed for ${candidate.provider} (${candidate.source}): ${errorMessage(error)}`,
-      )
+      const outcome = await Promise.race([probePromise, timedOut])
+      if (outcome === 'usable') return candidate
+      if (outcome === 'timeout') return null
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 

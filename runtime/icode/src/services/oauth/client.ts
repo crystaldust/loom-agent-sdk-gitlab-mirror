@@ -368,16 +368,16 @@ export async function fetchProfileInfo(accessToken: string): Promise<{
   // Reuse the logic from fetchSubscriptionType
   let subscriptionType: SubscriptionType | null = null
   switch (orgType) {
-    case 'claude_max':
+    case 'loom_max':
       subscriptionType = 'max'
       break
-    case 'claude_pro':
+    case 'loom_pro':
       subscriptionType = 'pro'
       break
-    case 'claude_enterprise':
+    case 'loom_enterprise':
       subscriptionType = 'enterprise'
       break
-    case 'claude_team':
+    case 'loom_team':
       subscriptionType = 'team'
       break
     default:

@@ -32,6 +32,10 @@ bundleDeclarations(DIST_ESM)
 bundleDeclarations(DIST_CJS)
 
 // 2. Bundle and minify SDK code and validation dependencies into each entrypoint.
+const skillCatalogWorkerSource = execFileSync('bun', [
+  'build', './src/skillCatalogWorker.ts', '--target=node', '--format=cjs', '--minify', '--sourcemap=none',
+], { cwd: ROOT, encoding: 'utf8' })
+
 execFileSync(
   'bun',
   [
@@ -43,6 +47,8 @@ execFileSync(
     '__LOOM_SDK_DIRNAME__=undefined',
     '--define',
     `__LOOM_SDK_VERSION__=${JSON.stringify(SDK_VERSION)}`,
+    '--define',
+    `__LOOM_SKILL_CATALOG_WORKER_SOURCE__=${JSON.stringify(skillCatalogWorkerSource)}`,
     '--minify',
     '--sourcemap=none',
     '--outfile',
@@ -66,6 +72,8 @@ execFileSync(
     'import.meta.url=""',
     '--define',
     `__LOOM_SDK_VERSION__=${JSON.stringify(SDK_VERSION)}`,
+    '--define',
+    `__LOOM_SKILL_CATALOG_WORKER_SOURCE__=${JSON.stringify(skillCatalogWorkerSource)}`,
     '--outfile',
     join(DIST_CJS, 'index.js'),
   ],

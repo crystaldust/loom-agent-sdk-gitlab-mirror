@@ -4,7 +4,7 @@ import { lstatSync } from 'fs'
 import ignore from 'ignore'
 import memoize from 'lodash-es/memoize.js'
 import { homedir, tmpdir } from 'os'
-import { dirname, join, normalize, posix, sep } from 'path'
+import { dirname, join, normalize, posix, resolve, sep } from 'path'
 import { hasAutoMemPathOverride, isAutoMemPath } from 'src/memdir/paths.js'
 import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
 import {
@@ -29,7 +29,7 @@ import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../services/anal
 import type { AnyObject, Tool, ToolPermissionContext } from '../../Tool.js'
 import { FILE_READ_TOOL_NAME } from '../../tools/FileReadTool/prompt.js'
 import { getCwd } from '../cwd.js'
-import { getClaudeConfigHomeDir } from '../envUtils.js'
+import { getClaudeConfigHomeDir, normalizeFilesystemPath } from '../envUtils.js'
 import {
   getFsImplementation,
   getPathsForPermissionCheck,
@@ -914,7 +914,7 @@ function patternWithRoot(
     // Patterns starting with ~/ resolve relative to homedir
     return {
       relativePattern: pattern.slice(1),
-      root: homedir().normalize('NFC'),
+      root: normalizeFilesystemPath(homedir()),
     }
   } else if (pattern.startsWith(DIR_SEP)) {
     // Patterns starting with / resolve relative to the directory where settings are stored (without .claude/)
@@ -1377,14 +1377,15 @@ export function checkReadPermissionForTool(
     }
   }
 
-  // 6.5 Direct-provider read-only domainKnowledgeDir & outputDir checks (realpath-enforced)
+  // 6.5 Direct-provider workspaceRoot & outputDir checks (realpath-enforced)
   if (isDirectProviderMode()) {
     const dpState = getDirectProviderThreadState(currentThreadId())
-    if (dpState?.realOutputDir) {
-      const allInsideOutput = pathsToCheck.every((p) =>
-        isPathInsideRealRoot(p, dpState.realOutputDir!),
+    if (dpState) {
+      const allInsideAllowed = pathsToCheck.every((p) =>
+        isPathInsideRealRoot(p, dpState.realWorkspaceRoot) ||
+        (dpState.realOutputDir !== undefined && isPathInsideRealRoot(p, dpState.realOutputDir)),
       )
-      if (allInsideOutput) {
+      if (allInsideAllowed) {
         return {
           behavior: 'allow',
           updatedInput: input,
@@ -1630,10 +1631,13 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
   )
   if (isDirectProviderMode()) {
     const dpState = getDirectProviderThreadState(currentThreadId())
+    const isInWorkspaceRoot =
+      dpState !== undefined &&
+      pathsToCheck.every((p) => isPathInsideRealRoot(p, dpState.realWorkspaceRoot))
     const isInOutputDir =
       dpState?.realOutputDir !== undefined &&
       pathsToCheck.every((p) => isPathInsideRealRoot(p, dpState.realOutputDir!))
-    if (isInWorkingDir || isInOutputDir) {
+    if (isInWorkingDir || isInWorkspaceRoot || isInOutputDir) {
       return {
         behavior: 'allow',
         updatedInput: input,

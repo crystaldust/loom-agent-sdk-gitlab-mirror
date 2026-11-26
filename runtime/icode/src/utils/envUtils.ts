@@ -1,14 +1,20 @@
 import memoize from 'lodash-es/memoize.js'
 import { homedir } from 'os'
 import { join } from 'path'
+import { isDirectProviderMode } from './directProviderMode.js'
+
+export function normalizeFilesystemPath(path: string): string {
+  // Preserve the actual name in SDK mode. Filesystems can distinguish NFC and NFD spellings.
+  return isDirectProviderMode() ? path : path.normalize('NFC')
+}
 
 // Memoized: 150+ callers, many on hot paths. Keyed off LOOM_CONFIG_DIR so
 // tests that change the env var get a fresh value without explicit cache.clear.
 export const getClaudeConfigHomeDir = memoize(
   (): string => {
-    return (
+    return normalizeFilesystemPath(
       process.env.LOOM_CONFIG_DIR ?? join(homedir(), '.loom')
-    ).normalize('NFC')
+    )
   },
   () => process.env.LOOM_CONFIG_DIR,
 )
@@ -183,17 +189,9 @@ export function isInProtectedNamespace(): boolean {
  * Order matters: more specific prefixes must come before less specific ones
  * (e.g., 'claude-opus-4-1' before 'claude-opus-4').
  */
-const VERTEX_REGION_OVERRIDES: ReadonlyArray<[string, string]> = [
-  ['claude-haiku-4-5', 'VERTEX_REGION_CLAUDE_HAIKU_4_5'],
-  ['claude-3-5-haiku', 'VERTEX_REGION_CLAUDE_3_5_HAIKU'],
-  ['claude-3-5-sonnet', 'VERTEX_REGION_CLAUDE_3_5_SONNET'],
-  ['claude-3-7-sonnet', 'VERTEX_REGION_CLAUDE_3_7_SONNET'],
-  ['claude-opus-4-1', 'VERTEX_REGION_CLAUDE_4_1_OPUS'],
-  ['claude-opus-4', 'VERTEX_REGION_CLAUDE_4_0_OPUS'],
-  ['claude-sonnet-4-6', 'VERTEX_REGION_CLAUDE_4_6_SONNET'],
-  ['claude-sonnet-4-5', 'VERTEX_REGION_CLAUDE_4_5_SONNET'],
-  ['claude-sonnet-4', 'VERTEX_REGION_CLAUDE_4_0_SONNET'],
-]
+// LOOM PATCH: Vertex cloud provider is removed from external SDK builds;
+// keep override table empty so no VERTEX_REGION_CLAUDE_* identifiers remain.
+const VERTEX_REGION_OVERRIDES: ReadonlyArray<[string, string]> = []
 
 /**
  * Get the Vertex AI region for a specific model.

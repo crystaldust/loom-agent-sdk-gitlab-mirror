@@ -23,6 +23,7 @@
   const settingsFeedback = document.getElementById('settingsFeedback')
   const baseUrlInput = document.getElementById('baseUrlInput')
   const modelInput = document.getElementById('modelInput')
+  const maxContextTokensInput = document.getElementById('maxContextTokensInput')
   const apiKeyInput = document.getElementById('apiKeyInput')
   const workspaceInput = document.getElementById('workspaceInput')
   const permissionModeInput = document.getElementById('permissionModeInput')
@@ -43,16 +44,47 @@
   const skillSelect = document.getElementById('skillSelect')
   const skillArgsInput = document.getElementById('skillArgsInput')
   const activeSkillStatus = document.getElementById('activeSkillStatus')
+  const appShell = document.getElementById('appShell')
+  const projectCreateView = document.getElementById('projectCreateView')
+  const projectCreateForm = document.getElementById('projectCreateForm')
+  const projectNameInput = document.getElementById('projectNameInput')
+  const projectCreateStatus = document.getElementById('projectCreateStatus')
+  const projectEnterView = document.getElementById('projectEnterView')
+  const projectEnterTitle = document.getElementById('projectEnterTitle')
+  const projectEnterStatus = document.getElementById('projectEnterStatus')
+  const projectChoices = document.getElementById('projectChoices')
+  const hostActionDialog = document.getElementById('hostActionDialog')
+  const hostActionTitle = document.getElementById('hostActionTitle')
+  const hostActionStatus = document.getElementById('hostActionStatus')
+  const hostActionDetails = document.getElementById('hostActionDetails')
+  const hostActionChoices = document.getElementById('hostActionChoices')
+  const hostActionConfirm = document.getElementById('hostActionConfirmBtn')
+
+  const hostActionLabels = Object.freeze({
+    'host-action.create-project': '新建项目',
+    'host-action.enter-project': '进入项目',
+    'host-action.delete-project': '删除项目',
+    'host-action.import-module': '导入模组',
+    'host-action.delete-module': '删除模组',
+    'host-action.import-skill': '导入技能',
+    'host-action.delete-skill': '删除技能',
+    'host-action.create-skill': '创建技能',
+    'host-action.edit-skill': '编辑技能',
+  })
 
   const HISTORY_LIST_PAGE_SIZE = 8
   const PREVIEW_TURN_PAGE_SIZE = 2
+  const IME_CONFIRM_GRACE_MS = 100
   const messageNodes = new Map()
   let sessionReady = false
   let running = false
   let switchingSession = false
+  let startupRequestId = null
+  let startupIsSlow = false
   let historyListOpSeq = 0
   let previewOpSeq = 0
   let composingPrompt = false
+  let lastCompositionEndAt = 0
   let statusHintText = ''
   let activeSessionId = null
   let activeSessionInstanceId = null
@@ -65,9 +97,49 @@
   let cachedHistoryItems = []
   let demoSkillsDir = ''
   let activeSkills
+  let projectActionTrigger = null
+  let chatScrollTop = 0
+  let projectLookupSequence = 0
+  let hostActionPreviewSequence = 0
+
+  hostActionConfirm.addEventListener('click', () => {
+    hostActionStatus.textContent = '已确认演示流程。'
+    hostActionConfirm.disabled = true
+    hostActionDialog.querySelector('[autofocus]').focus()
+  })
+
+  projectCreateForm.addEventListener('input', () => {
+    projectNameInput.setCustomValidity('')
+    projectCreateStatus.textContent = ''
+  })
+  projectCreateForm.addEventListener('submit', event => {
+    event.preventDefault()
+    projectNameInput.setCustomValidity(projectNameInput.value.trim() ? '' : '请填写项目名称')
+    if (projectCreateForm.reportValidity()) projectCreateStatus.textContent = '表单校验通过。示例未接入项目存储。'
+  })
+  for (const button of document.querySelectorAll('[data-back-to-chat]')) {
+    button.addEventListener('click', () => {
+      projectLookupSequence++
+      projectCreateForm.reset()
+      projectNameInput.setCustomValidity('')
+      projectCreateStatus.textContent = ''
+      projectCreateView.hidden = true
+      projectEnterView.hidden = true
+      appShell.hidden = false
+      messagesEl.scrollTop = chatScrollTop
+      const focusTarget = projectActionTrigger?.isConnected ? projectActionTrigger : promptInput
+      focusTarget.focus({ preventScroll: true })
+      projectActionTrigger = null
+    })
+  }
 
   function getSkillsDirs() {
     return skillsDirsInput.value.split(/\r?\n/).map(dir => dir.trim()).filter(Boolean)
+  }
+
+  function getMaxContextTokens() {
+    if (!maxContextTokensInput.validity.valid) throw new Error('上下文长度必须为正整数')
+    return maxContextTokensInput.value === '' ? null : maxContextTokensInput.valueAsNumber
   }
 
   function skillCatalogMessage(status) {
@@ -103,6 +175,146 @@
     if (!skills?.length) return
     const invocations = skills.map(skill => `${skill.name}（${skill.trigger === 'explicit' ? '显式' : '模型调用'}）`)
     appendMessage(`skills-${runId}`, 'system', `已调用技能：${invocations.join('、')}`)
+  }
+
+  function renderAppDesign(result, skillRestrictions) {
+    if (result.status !== 'completed' || !result.invokedSkills?.some(skill => skill.name === window.appDiagram?.skillName)) return false
+    if (appendDesignCard(messagesEl, result.runId, { data: result.data, skillRestrictions })) scrollToBottom()
+    return true
+  }
+
+  function isHostActionData(data) {
+    return typeof data?.kind === 'string' && (data.kind.startsWith('host-action.') || data.kind === 'ui-actions')
+  }
+
+  async function showProjectLookup(locator) {
+    const sequence = ++projectLookupSequence
+    projectEnterTitle.textContent = '进入项目'
+    projectEnterStatus.textContent = '正在查找项目…'
+    projectChoices.replaceChildren()
+    try {
+      const result = await window.agentChat.resolveProject(locator, currentUserId())
+      if (sequence !== projectLookupSequence) return
+      if (result.status === 'resolved') {
+        projectEnterTitle.textContent = result.target.name
+        projectEnterStatus.textContent = `需求分析 · ${result.target.area} · ${result.target.id}`
+      } else if (result.status === 'ambiguous') {
+        projectEnterStatus.textContent = '找到多个同名项目，请选择。'
+        for (const project of result.targets) {
+          const choice = document.createElement('button')
+          choice.type = 'button'
+          choice.className = 'btn-secondary'
+          choice.textContent = `${project.name} · ${project.area} · ${project.id}`
+          choice.addEventListener('click', () => {
+            projectEnterTitle.focus()
+            void showProjectLookup({ projectId: project.id, projectName: project.name })
+          })
+          projectChoices.append(choice)
+        }
+      } else {
+        projectEnterStatus.textContent = result.status === 'conflict'
+          ? '项目编号与名称不一致，请核对后重试。'
+          : '当前账号未找到该项目。'
+      }
+    } catch {
+      if (sequence === projectLookupSequence) projectEnterStatus.textContent = '查找项目失败，请返回对话后重试。'
+    }
+  }
+
+  async function showHostActionPreview(action) {
+    const sequence = ++hostActionPreviewSequence
+    hostActionDetails.replaceChildren()
+    hostActionChoices.replaceChildren()
+    hostActionConfirm.hidden = true
+    hostActionStatus.textContent = '正在读取动作信息…'
+    try {
+      const preview = await window.agentChat.previewHostAction(action, currentUserId())
+      if (!hostActionDialog.open || sequence !== hostActionPreviewSequence) return
+      if (preview.status === 'blocked') {
+        hostActionStatus.textContent = preview.message
+      } else if (preview.status === 'choose') {
+        hostActionStatus.textContent = '找到多个同名对象，请选择。'
+        for (const option of preview.choices) {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.className = 'btn-secondary'
+          button.textContent = option.label
+          button.addEventListener('click', () => {
+            hostActionDialog.querySelector('[autofocus]').focus()
+            void showHostActionPreview(option.action)
+          })
+          hostActionChoices.append(button)
+        }
+      } else {
+        for (const [label, value] of preview.details) {
+          const term = document.createElement('dt')
+          term.textContent = label
+          const definition = document.createElement('dd')
+          definition.textContent = value
+          hostActionDetails.append(term, definition)
+        }
+        hostActionStatus.textContent = '此弹窗仅演示宿主操作。'
+        hostActionConfirm.textContent = preview.destructive ? '确认删除（演示）' : '确认（演示）'
+        hostActionConfirm.className = preview.destructive ? 'btn-danger' : 'btn-primary'
+        hostActionConfirm.disabled = false
+        hostActionConfirm.hidden = false
+      }
+    } catch {
+      if (hostActionDialog.open && sequence === hostActionPreviewSequence) hostActionStatus.textContent = '读取动作失败，请重试。'
+    }
+  }
+
+  function appendHostActions(container, runId, result) {
+    if (!result) return false
+    const id = `ui-action-${runId}`
+    if (messageNodes.has(id)) return false
+    const group = document.createElement('div')
+    group.id = id
+    group.className = 'chat-actions'
+    for (const action of result.kind === 'host-action.batch' ? result.actions : [result]) {
+      const isCreate = action.kind === 'host-action.create-project'
+      const isEnter = action.kind === 'host-action.enter-project'
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'btn-outline btn-sm chat-action'
+      button.textContent = hostActionLabels[action.kind]
+      button.addEventListener('click', () => {
+        if (!isCreate && !isEnter) {
+          hostActionTitle.textContent = hostActionLabels[action.kind]
+          hostActionDialog.showModal()
+          void showHostActionPreview(action)
+          return
+        }
+        projectActionTrigger = button
+        chatScrollTop = messagesEl.scrollTop
+        appShell.hidden = true
+        if (isCreate) {
+          for (const [field, value] of Object.entries(action.payload)) {
+            projectCreateForm.elements.namedItem(field).value = value
+          }
+          projectCreateView.hidden = false
+          projectNameInput.focus()
+        } else {
+          projectEnterView.hidden = false
+          projectEnterTitle.focus()
+          void showProjectLookup(action.payload)
+        }
+      })
+      group.append(button)
+    }
+    messageNodes.set(id, group)
+    container.append(group)
+    return true
+  }
+
+  function appendDesignCard(container, runId, { data, skillRestrictions }) {
+    const id = `design-${runId}`
+    if (messageNodes.has(id)) return false
+    const card = window.appDiagram.resultCard(data, skillRestrictions)
+    card.id = id
+    messageNodes.set(id, card)
+    container.append(card)
+    return true
   }
   let cachedHistoryNextCursor = null
 
@@ -212,6 +424,7 @@
         if (messageNodes.has(msg.messageId)) continue
         const node = createMessageNode(msg.role)
         messageTextNode(node).textContent = msg.text
+        setMessageTime(node, msg.timestamp)
         messageNodes.set(msg.messageId, node)
         fragment.appendChild(node)
         appended += 1
@@ -228,6 +441,8 @@
           appended += 1
         }
       }
+      if (turn.diagram && appendDesignCard(fragment, turn.runId, turn.diagram)) appended += 1
+      if (appendHostActions(fragment, turn.runId, turn.hostActions)) appended += 1
     }
     return { fragment, appended }
   }
@@ -356,8 +571,9 @@
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, nextCursor, userId, initialSkills }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, streamingTimestamps, skillRestrictions, nextCursor, userId, initialSkills }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
+    if (instanceChanged) window.appDiagram?.close()
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
@@ -382,13 +598,27 @@
         updateControls()
         return
       }
-      for (const item of history) appendMessage(item.id, item.role, item.text)
+      for (const item of history) {
+        if (item.toolActivity) renderToolActivity(item.toolActivity)
+        else if (item.diagram) appendDesignCard(messagesEl, item.runId, item.diagram)
+        else if (item.hostActions) appendHostActions(messagesEl, item.runId, item.hostActions)
+        else appendMessage(item.id, item.role, item.text, item.timestamp)
+      }
       if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
       const lastResult = sessionState?.lastResult
-      if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
+      if (lastResult) {
+        if (!isHostActionData(lastResult.data)) renderAppDesign(lastResult, skillRestrictions)
+        renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
+      }
       if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
-      for (const message of run?.assistantMessages ?? []) appendMessage(message.messageId, 'assistant', message.text)
-      for (const tool of run?.activeTools ?? []) renderActiveTool(tool.toolUseId, tool.toolName, tool.progressPreview)
+      for (const message of run?.assistantMessages ?? []) {
+        appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
+      }
+      for (const tool of run?.activeTools ?? []) {
+        const id = `tool-${JSON.stringify([run.runId, tool.toolUseId])}`
+        const activity = history.find(item => item.id === id)?.toolActivity
+        renderToolActivity(activity ?? { id, toolName: tool.toolName, status: 'running' }, tool.progressPreview)
+      }
       for (const interaction of run?.pendingInteractions ?? []) appendInteractionCard(interaction)
       if (run) renderInvokedSkills(run.runId, run.invokedSkills)
       if (sessionState) {
@@ -438,6 +668,11 @@
 
     const body = document.createElement('div')
     body.className = 'msg-text'
+    const footer = document.createElement('div')
+    footer.className = 'msg-meta'
+    const time = document.createElement('time')
+    time.className = 'msg-time'
+    time.hidden = true
     const copy = document.createElement('button')
     copy.type = 'button'
     copy.className = 'msg-copy'
@@ -462,11 +697,25 @@
         copy.setAttribute('aria-label', copyLabel)
       }, 1600)
     }
-    node.append(body, copy)
+    footer.append(time, copy)
+    node.append(body, footer)
     return node
   }
 
-  function appendMessage(id, role, text) {
+  const messageTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  })
+
+  function setMessageTime(node, timestamp) {
+    const time = node.querySelector('.msg-time')
+    if (!time || !Number.isFinite(timestamp)) return
+    time.dateTime = new Date(timestamp).toISOString()
+    time.textContent = messageTimeFormat.format(timestamp)
+    time.hidden = false
+  }
+
+  function appendMessage(id, role, text, timestamp) {
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
@@ -475,17 +724,72 @@
       messageNodes.set(id, node)
     }
     messageTextNode(node).textContent = text
+    if (timestamp !== undefined) setMessageTime(node, timestamp)
     scrollToBottom()
     return node
   }
 
-  function renderActiveTool(toolUseId, toolName, progressPreview = '') {
-    const node = appendMessage(
-      `tool-${toolUseId}`,
-      'system',
-      `执行工具: ${toolName}${progressPreview ? `\n${progressPreview}` : ''}`,
-    )
-    node.dataset.progressPreview = progressPreview
+  const toolTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23',
+  })
+  const toolStatusLabels = { running: '执行中', succeeded: '成功', failed: '失败', interrupted: '未收到结束事件' }
+
+  function createToolCard() {
+    const node = createMessageNode('system')
+    node.classList.add('tool-card')
+    const header = document.createElement('div')
+    header.className = 'tool-header'
+    const name = document.createElement('strong')
+    name.className = 'tool-name'
+    const status = document.createElement('span')
+    status.className = 'tool-status'
+    header.append(name, status)
+
+    const timings = document.createElement('div')
+    timings.className = 'tool-timings'
+    for (const [key, label, tag] of [['start', '开始', 'time'], ['end', '结束', 'time'], ['duration', '耗时', 'span']]) {
+      const field = document.createElement('span')
+      const value = document.createElement(tag)
+      value.className = `tool-${key}`
+      field.append(`${label} `, value)
+      timings.appendChild(field)
+    }
+    const summary = document.createElement('div')
+    summary.className = 'tool-summary'
+    const output = document.createElement('pre')
+    output.className = 'tool-output'
+    node.append(header, timings, summary, output)
+    return node
+  }
+
+  function renderToolActivity(activity, progressPreview = '') {
+    const { id, toolName, summary, startedAt, finishedAt, durationMs, status } = activity
+    removeEmptyState()
+    let node = messageNodes.get(id)
+    if (!node) {
+      node = createToolCard()
+      messagesEl.appendChild(node)
+      messageNodes.set(id, node)
+    }
+    node.dataset.toolStatus = status
+    node.querySelector('.tool-name').textContent = toolName
+    node.querySelector('.tool-status').textContent = toolStatusLabels[status]
+    for (const [selector, timestamp] of [['.tool-start', startedAt], ['.tool-end', finishedAt]]) {
+      const time = node.querySelector(selector)
+      time.textContent = timestamp === undefined ? '—' : toolTimeFormat.format(timestamp)
+      if (timestamp !== undefined) time.dateTime = new Date(timestamp).toISOString()
+    }
+    const duration = durationMs === undefined ? '—' : durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(2)} 秒`
+    node.querySelector('.tool-duration').textContent = duration
+
+    const detail = node.querySelector('.tool-summary')
+    detail.textContent = summary ?? ''
+    detail.hidden = !summary
+    const output = node.querySelector('.tool-output')
+    output.textContent = progressPreview
+    output.hidden = !progressPreview
+    output.scrollTop = output.scrollHeight
+    scrollToBottom()
   }
 
   function appendInteractionCard(interaction) {
@@ -732,7 +1036,7 @@
         statusHintText = ''
         if (!previewState) {
           if (ev.status === 'started' && ev.userMessage) {
-            appendMessage(ev.userMessage.messageId, 'user', ev.userMessage.text)
+            appendMessage(ev.userMessage.messageId, 'user', ev.userMessage.text, ev.timestamp)
           }
           setStatus(`正在回复 (${ev.status}) · run #${ev.runId.slice(0, 8)}`, 'running')
         }
@@ -740,13 +1044,14 @@
         break
       case 'message.delta': {
         if (previewState) break
-        const existing = messageTextNode(messageNodes.get(ev.messageId))?.textContent ?? ''
-        appendMessage(ev.messageId, 'assistant', existing + ev.delta)
+        const node = messageNodes.get(ev.messageId)
+        const existing = messageTextNode(node)?.textContent ?? ''
+        appendMessage(ev.messageId, 'assistant', existing + ev.delta, node ? undefined : ev.timestamp)
         break
       }
       case 'message.completed':
         if (previewState) break
-        appendMessage(ev.messageId, 'assistant', ev.text)
+        appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp)
         break
       case 'message.discarded':
         if (previewState) break
@@ -759,29 +1064,22 @@
         }
         break
       case 'tool.started':
-        if (previewState) break
-        renderActiveTool(ev.toolUseId, ev.toolName)
+      case 'tool.completed':
+        if (!previewState && ev.toolActivities) renderToolActivity(ev.toolActivities[0])
         break
       case 'tool.progress': {
-        if (previewState) break
-        const previous = messageNodes.get(`tool-${ev.toolUseId}`)?.dataset.progressPreview ?? ''
-        renderActiveTool(ev.toolUseId, ev.toolName, (previous + ev.outputDelta).slice(-1000))
+        if (previewState || !ev.toolActivities) break
+        const [activity] = ev.toolActivities
+        const previous = messageNodes.get(activity.id)?.querySelector('.tool-output')?.textContent ?? ''
+        renderToolActivity(activity, (previous + ev.outputDelta).slice(-1000))
         break
       }
-      case 'tool.completed':
-        if (previewState) break
-        appendMessage(
-          `tool-${ev.toolUseId}`,
-          'system',
-          `工具完成: ${ev.toolName} (${ev.isError ? '失败' : '成功'})`,
-        )
-        break
       case 'context.domain_knowledge':
         if (previewState) break
         appendMessage(
           `dk-${ev.runId}`,
           'system',
-          `行业资料: ${ev.knowledge.status}, 文件数=${ev.knowledge.totalMarkdownFiles}`,
+          `领域知识  ${ev.knowledge.status} · ${ev.knowledge.totalMarkdownFiles} 个文件`,
         )
         break
       case 'context.skills':
@@ -807,6 +1105,7 @@
         running = false
         statusHintText = ''
         if (!previewState) {
+          for (const activity of ev.toolActivities ?? []) renderToolActivity(activity)
           setStatus(
             `当前会话 #${activeSessionId ? activeSessionId.slice(0, 8) : ''}${activeUserId !== null ? ` (${activeUserId})` : ''} · 上轮: ${ev.result.status}`,
             ev.result.status === 'completed' ? 'ready' : 'error',
@@ -815,9 +1114,12 @@
             appendMessage(
               `status-${ev.runId}`,
               'system',
-              `执行未完成 (${ev.result.status}): ${ev.result.error?.code ?? ''} ${ev.result.error?.message ?? ''}`,
+              ev.executionBudgetMessage
+                ?? `执行未完成 (${ev.result.status}): ${ev.result.error?.code ?? ''} ${ev.result.error?.message ?? ''}`,
             )
-          } else if (ev.result.data !== undefined || ev.result.files.length > 0) {
+          } else if (isHostActionData(ev.result.data)) {
+            if (appendHostActions(messagesEl, ev.runId, ev.hostActions)) scrollToBottom()
+          } else if (!renderAppDesign(ev.result, ev.skillRestrictions) && (ev.result.data !== undefined || ev.result.files.length > 0)) {
             appendMessage(
               `res-${ev.runId}`,
               'system',
@@ -835,6 +1137,21 @@
   window.agentChat.onEvent((ev) => {
     if (bufferedEvents) bufferedEvents.push(ev)
     else applyLiveEvent(ev)
+  })
+  window.agentChat.onStartupProgress((event) => {
+    if (event.requestId !== startupRequestId) return
+    if (event.status === 'slow') startupIsSlow = true
+    if (!startupIsSlow || event.status === 'completed') return
+    const message = {
+      spawn: '正在启动 Runtime…',
+      initialize: '正在等待 Runtime 握手…',
+      thread_start: '正在创建会话…',
+      restore: '正在读取存档并恢复会话…',
+      ready: '正在完成会话切换…',
+    }[event.phase]
+    if (!message) return
+    setSettingsFeedback(message)
+    setStatus(message, 'idle')
   })
 
   toggleCfgBtn.onclick = () => setDrawerOpen(true)
@@ -890,6 +1207,7 @@
       const saved = await window.agentChat.saveSettings({
         baseUrl: baseUrlInput.value,
         model: modelInput.value,
+        maxContextTokens: getMaxContextTokens(),
         apiKey: apiKeyInput.value,
         workspaceRoot: workspaceInput.value,
         domainKnowledgeDir: dkInput.value,
@@ -917,6 +1235,8 @@
     const persistence = resuming ? 'resume_only' : ephemeralCheckbox?.checked ? 'disabled' : 'create_or_resume'
     const permissionMode = permissionModeInput.value
     switchingSession = true
+    startupRequestId = crypto.randomUUID()
+    startupIsSlow = false
     const events = bufferSessionEvents()
     updateControls()
     statusHintText = ''
@@ -927,14 +1247,16 @@
       const view = await window.agentChat.configure({
         baseUrl: baseUrlInput.value,
         model: modelInput.value,
+        maxContextTokens: getMaxContextTokens(),
         apiKey: apiKeyInput.value,
         workspaceRoot: workspaceInput.value,
-        domainKnowledgeDir: dkInput.value || undefined,
+        domainKnowledgeDir: dkInput.value,
         skillsDirs: getSkillsDirs(),
         sessionId,
         userId,
         permissionMode,
         persistence,
+        startupRequestId,
       })
       if (view.savedApiKeyMask) {
         apiKeyInput.value = ''
@@ -977,6 +1299,8 @@
       setStatus(message, 'error')
       renderSidebarHistory()
     } finally {
+      startupRequestId = null
+      startupIsSlow = false
       finishSessionSync(events)
     }
   }
@@ -1304,14 +1628,31 @@
       appendMessage(`cancel-err-${Date.now()}`, 'system', `停止失败: ${err.message || err}`)
     }
   }
-  promptInput.addEventListener('compositionstart', () => { composingPrompt = true })
-  promptInput.addEventListener('compositionend', () => { composingPrompt = false })
-  promptInput.addEventListener('blur', () => { composingPrompt = false })
+  promptInput.addEventListener('compositionstart', () => {
+    composingPrompt = true
+    lastCompositionEndAt = 0
+  })
+  promptInput.addEventListener('compositionend', () => {
+    composingPrompt = false
+    lastCompositionEndAt = performance.now()
+  })
+  promptInput.addEventListener('blur', () => {
+    composingPrompt = false
+    lastCompositionEndAt = 0
+  })
   promptInput.addEventListener('keydown', (e) => {
     if (composingPrompt || e.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter' && !e.shiftKey) {
+      // macOS Chromium/Electron may fire compositionend right before the confirming Enter keydown (keyCode 13).
+      if (lastCompositionEndAt > 0 && performance.now() - lastCompositionEndAt < IME_CONFIRM_GRACE_MS) {
+        lastCompositionEndAt = 0
+        return
+      }
+      lastCompositionEndAt = 0
       e.preventDefault()
       void doSend()
+    } else {
+      lastCompositionEndAt = 0
     }
   })
 
@@ -1321,10 +1662,21 @@
   window.agentChat.bootstrap().then((boot) => {
     baseUrlInput.value = boot.defaults.baseUrl
     modelInput.value = boot.defaults.model
+    maxContextTokensInput.placeholder = String(boot.defaults.maxContextTokens)
+    maxContextTokensInput.value = boot.defaults.savedMaxContextTokens ?? ''
     workspaceInput.value = boot.defaults.workspaceRoot
+    workspaceInput.readOnly = Boolean(boot.defaults.dockerContainer)
     dkInput.value = boot.defaults.domainKnowledgeDir
     skillsDirsInput.value = boot.defaults.skillsDirs.join('\n')
     demoSkillsDir = boot.defaults.demoSkillsDir
+    demoSkillsBtn.hidden = !demoSkillsDir
+
+    const workspaceTarget = document.getElementById('workspaceTarget')
+    workspaceTarget.hidden = !boot.defaults.dockerContainer
+    if (boot.defaults.dockerContainer) {
+      workspaceTarget.textContent = `Docker 容器 ${boot.defaults.dockerContainer}`
+      dkInput.placeholder = '容器内绝对路径，留空不加载'
+    }
 
     if (modeBadge) {
       modeBadge.textContent = boot.defaults.mockMode ? 'Mock 模式' : '真实模型'

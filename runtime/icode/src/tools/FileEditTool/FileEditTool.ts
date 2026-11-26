@@ -539,7 +539,7 @@ export const FileEditTool = buildTool({
 
     // 7. Log events (memory file write; event name kept for continuity)
     if (isTopLevelMemoryFilePath(absoluteFilePath)) {
-      logEvent('tengu_write_claudemd', {})
+      logEvent('tengu_write_memory_md', {})
     }
     countLinesChanged(patch)
 

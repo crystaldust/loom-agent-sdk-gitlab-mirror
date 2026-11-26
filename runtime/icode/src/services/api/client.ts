@@ -41,6 +41,7 @@ import {
   DEFAULT_API_TIMEOUT_MS,
   getExplicitApiTimeoutMs,
 } from './streamGuards.js'
+import { applyDirectProviderThinkingMode } from './directProviderRequest.js'
 
 /**
  * Environment variables for different client types:
@@ -87,14 +88,23 @@ function createStderrLogger(): ClientOptions['logger'] {
   return {
     error: (msg, ...args) =>
       // biome-ignore lint/suspicious/noConsole:: intentional console output -- SDK logger must use console
-      console.error('[Anthropic SDK ERROR]', msg, ...args),
+      console.error('[Loom Model Client ERROR]', msg, ...args),
     // biome-ignore lint/suspicious/noConsole:: intentional console output -- SDK logger must use console
-    warn: (msg, ...args) => console.error('[Anthropic SDK WARN]', msg, ...args),
+    warn: (msg, ...args) => console.error('[Loom Model Client WARN]', msg, ...args),
     // biome-ignore lint/suspicious/noConsole:: intentional console output -- SDK logger must use console
-    info: (msg, ...args) => console.error('[Anthropic SDK INFO]', msg, ...args),
+    info: (msg, ...args) => console.error('[Loom Model Client INFO]', msg, ...args),
     debug: (msg, ...args) =>
       // biome-ignore lint/suspicious/noConsole:: intentional console output -- SDK logger must use console
-      console.error('[Anthropic SDK DEBUG]', msg, ...args),
+      console.error('[Loom Model Client DEBUG]', msg, ...args),
+  }
+}
+
+class DirectProviderAnthropic extends Anthropic {
+  protected override async prepareOptions(
+    options: Parameters<Anthropic['buildRequest']>[0],
+  ): Promise<void> {
+    await super.prepareOptions(options)
+    applyDirectProviderThinkingMode(this.baseURL, options)
   }
 }
 
@@ -155,7 +165,7 @@ export async function getAnthropicClient({
     if (!directCfg) throw new Error('Direct-provider model configuration is unavailable for this thread')
     const resolvedKey = directCfg.apiKey
     const resolvedFetchDirect = buildFetch(fetchOverride, source)
-    return new Anthropic({
+    return new DirectProviderAnthropic({
       apiKey: resolvedKey,
       ...(resolvedKey ? { authToken: resolvedKey } : {}),
       baseURL: directCfg.baseUrl,
@@ -164,7 +174,7 @@ export async function getAnthropicClient({
         ...customHeaders,
       },
       maxRetries,
-      timeout: directCfg?.requestTimeoutMs ?? getExplicitApiTimeoutMs() ?? DEFAULT_API_TIMEOUT_MS,
+      timeout: directCfg.timeouts?.responseHeadersMs ?? directCfg.requestTimeoutMs ?? getExplicitApiTimeoutMs() ?? DEFAULT_API_TIMEOUT_MS,
       dangerouslyAllowBrowser: true,
       fetchOptions: getProxyFetchOptions({
         forAnthropicAPI: true,
@@ -197,7 +207,13 @@ export async function getAnthropicClient({
       fetch: resolvedFetch,
     }),
   }
-  if (isEnvTruthy(process.env.LOOM_USE_BEDROCK)) {
+  // LOOM PATCH: External SDK builds only use direct Anthropic-compatible endpoints.
+  // Gate 3P cloud provider branches behind USER_TYPE === 'ant' so unused external
+  // @anthropic-ai/{bedrock,foundry,vertex}-sdk dynamic imports are dead-code-eliminated.
+  if (
+    process.env.USER_TYPE === 'ant' &&
+    isEnvTruthy(process.env.LOOM_USE_BEDROCK)
+  ) {
     const { AnthropicBedrock } = await import('@anthropic-ai/bedrock-sdk')
     // Use region override for small fast model if specified
     const awsRegion =
@@ -235,7 +251,10 @@ export async function getAnthropicClient({
     // we have always been lying about the return type - this doesn't support batching or models
     return new AnthropicBedrock(bedrockArgs) as unknown as Anthropic
   }
-  if (isEnvTruthy(process.env.LOOM_USE_FOUNDRY)) {
+  if (
+    process.env.USER_TYPE === 'ant' &&
+    isEnvTruthy(process.env.LOOM_USE_FOUNDRY)
+  ) {
     const { AnthropicFoundry } = await import('@anthropic-ai/foundry-sdk')
     // Determine Azure AD token provider based on configuration
     // SDK reads LOOM_API_FOUNDRY_API_KEY by default
@@ -265,7 +284,10 @@ export async function getAnthropicClient({
     // we have always been lying about the return type - this doesn't support batching or models
     return new AnthropicFoundry(foundryArgs) as unknown as Anthropic
   }
-  if (isEnvTruthy(process.env.LOOM_USE_VERTEX)) {
+  if (
+    process.env.USER_TYPE === 'ant' &&
+    isEnvTruthy(process.env.LOOM_USE_VERTEX)
+  ) {
     // Refresh GCP credentials if gcpAuthRefresh is configured and credentials are expired
     // This is similar to how we handle AWS credential refresh for Bedrock
     if (!isEnvTruthy(process.env.LOOM_SKIP_VERTEX_AUTH)) {

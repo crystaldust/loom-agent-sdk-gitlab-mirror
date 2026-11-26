@@ -12,11 +12,8 @@
 // that sandbox network restrictions require explicit user permission rules.
 
 export const PREAPPROVED_HOSTS = new Set([
-  // Anthropic
-  'platform.claude.com',
-  'code.claude.com',
+  // Protocol & Skills
   'modelcontextprotocol.io',
-  'github.com/anthropics',
   'agentskills.io',
 
   // Top Programming Languages
