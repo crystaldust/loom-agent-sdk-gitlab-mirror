@@ -42,6 +42,8 @@ npm --prefix examples/electron run docker:check -- /path/to/docker-profile.json 
 
 Electron Docker 接入、TB3 镜像挂载和无界面仿真步骤见 [TB3 Docker 快速上手](examples/electron/docs/tb3-docker-quickstart.md)。
 
+Electron Demo 用 esbuild 在本地打包聊天和绘图脚本。聊天冒烟覆盖回复流式原文、完成和重载后的 Markdown 展示，以及复制原文。
+
 每次成功打包都按生成的归档更新 Electron 示例锁文件的完整性摘要，包括显式允许的本地同版本重打包。示例的 `npm ci` 会校验这个摘要。
 
 `pack_example.sh` 在仓库根目录生成 `loom-electron-demo-YYYYMMDD-HHMM.tgz`，同名归档已存在时退出。它按 Git 跟踪清单读取 `examples/electron/` 当前工作区的文件，打包新文件前先用 `git add` 将其纳入清单。归档保留根目录的 `host-actions.md`、`scene-instructions.md`、`domainKnowledge/`、`skills/` 和示例文档，发布前检查两份宿主资源及领域知识目录中的 `README.md`、`cethik_skills_cascade.json`。如果布局参考图 `cethik-skills-cascade.png` 在本机存在，脚本也会收入归档。客户使用单独交付的 SDK `.tgz` 按 [Electron 示例 README](examples/electron/README.md#安装与刷新交付包) 安装。

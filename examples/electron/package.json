@@ -6,7 +6,7 @@
   "main": "dist/main.js",
   "scripts": {
     "build:ts": "tsc -p tsconfig.json",
-    "build": "npm run build:ts && esbuild diagram-renderer.tsx --bundle --minify --platform=browser --outfile=dist/diagram-renderer.js && node -e \"const fs=require('fs');fs.copyFileSync('index.html','dist/index.html');fs.copyFileSync('renderer.js','dist/renderer.js')\"",
+    "build": "npm run build:ts && esbuild diagram-renderer.tsx renderer.js --bundle --minify --platform=browser --outdir=dist && node -e \"require('fs').copyFileSync('index.html','dist/index.html')\"",
     "start": "npm run build && node start-electron.cjs",
     "start:docker": "npm run start -- --docker",
     "docker:init": "node docker-tools.cjs init",
@@ -21,6 +21,8 @@
     "@xyflow/react": "^13.0.0",
     "elkjs": "^0.12.1",
     "html-to-image": "1.11.11",
+    "micromark": "^4.0.3",
+    "micromark-extension-gfm": "^3.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tar-stream": "^3.3.0",

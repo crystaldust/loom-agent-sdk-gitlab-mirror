@@ -129,8 +129,8 @@ let quitCode = 0
 const diagramSmokeMode = process.argv.includes('--smoke-diagram')
 const smokeMode = diagramSmokeMode || process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
 const smokeReloadPrompt = 'Reload an active Electron turn'
-const smokePartialText = 'The assistant is streaming before reload. '
-const smokeFullText = smokePartialText + 'Both questions should survive.'
+const smokePartialText = '## Reload check\n\nThe assistant is **stream'
+const smokeFullText = smokePartialText + 'ing before reload.**\n\n| Status |\n| --- |\n| Ready |'
 const smokeThinkingPrompt = '读取工作区文件并验证模型思考。'
 const smokeThinkingPartial = '我先读取工作区文件。'
 const smokeThinkingFull = smokeThinkingPartial + '然后核对返回内容。'
@@ -1370,8 +1370,11 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   const countText = (selector: string, text: string) =>
     `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).filter(node => node.textContent === ${JSON.stringify(text)}).length`
   const singleUser = countText('#messages .msg.user .msg-text', smokeReloadPrompt) + ' === 1'
-  const partialAssistant = countText('#messages .msg.assistant .msg-text', smokePartialText) + ' === 1'
-  const fullAssistant = countText('#messages .msg.assistant .msg-text', smokeFullText) + ' === 1'
+  const partialAssistant = countText('#messages .msg.assistant .msg-text:not(.markdown)', smokePartialText) + ' === 1'
+  const fullAssistant = `Array.from(document.querySelectorAll('#messages .msg.assistant .msg-text.markdown'))
+    .filter(node => node.querySelector('h2')?.textContent === 'Reload check'
+      && node.querySelector('strong')?.textContent === 'streaming before reload.'
+      && node.querySelector('tbody td')?.textContent === 'Ready').length === 1`
   const running = '!document.getElementById("cancelBtn").disabled'
   const pendingTwo = 'document.querySelectorAll("#messages [data-interaction-id]").length === 2'
   const messageTimesVisible = `(() => {
@@ -1434,6 +1437,21 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
         && node.querySelector('time.tool-start[datetime]') && node.querySelector('time.tool-end[datetime]')
         && /[0-9]/.test(node.querySelector('.tool-duration')?.textContent)).length === 2`
     await waitForSmokeUi(window, [singleUser, fullAssistant, messageTimesVisible, twoCompletedTools, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history and tool timings visible after reload')
+
+    const writeClipboard = clipboard.writeText
+    let copiedReply: string | undefined
+    clipboard.writeText = (text) => { copiedReply = text }
+    try {
+      await window.webContents.executeJavaScript(`
+        [...document.querySelectorAll('#messages .msg.assistant')]
+          .find(node => node.querySelector('h2')?.textContent === 'Reload check')
+          .querySelector('.msg-copy').click()
+      `)
+      await waitForSmokeUi(window, 'Boolean(document.querySelector(".msg-copy[data-state=copied]"))', 'Markdown reply copied')
+      if (copiedReply !== smokeFullText) throw new Error('Copying the rendered reply lost its original Markdown')
+    } finally {
+      clipboard.writeText = writeClipboard
+    }
 
     const replacement = await configureSession(options, false)
     if (replacement.sessionState.sessionInstanceId === first.sessionState.sessionInstanceId) {

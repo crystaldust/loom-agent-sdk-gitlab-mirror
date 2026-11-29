@@ -673,6 +673,38 @@
       border-bottom-left-radius: 4px;
     }
 
+    .msg-text.markdown { white-space: normal; }
+    .msg-text.markdown > :first-child { margin-top: 0; }
+    .msg-text.markdown > :last-child { margin-bottom: 0; }
+    .msg-text.markdown :is(p, ul, ol, blockquote, pre, table) { margin-block: 0.6em; }
+    .msg-text.markdown :is(h1, h2, h3, h4, h5, h6) { margin-block: 0.8em 0.4em; line-height: 1.35; }
+    .msg-text.markdown h1 { font-size: 1.5em; }
+    .msg-text.markdown h2 { font-size: 1.25em; }
+    .msg-text.markdown :is(h3, h4, h5, h6) { font-size: 1.1em; }
+    .msg-text.markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+    .msg-text.markdown blockquote {
+      margin-inline: 0;
+      padding-inline-start: 0.85em;
+      border-inline-start: 3px solid var(--border-strong);
+      color: var(--text-secondary);
+    }
+    .msg-text.markdown pre {
+      overflow-x: auto;
+      padding: 8px 10px;
+      background: var(--surface-muted);
+      border-radius: 6px;
+      white-space: pre;
+      word-break: normal;
+    }
+    .msg-text.markdown :not(pre) > code {
+      background: var(--surface-muted);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .msg-text.markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
+    .msg-text.markdown :is(th, td) { padding: 4px 8px; border: 1px solid var(--border-strong); }
+    .msg-text.markdown th { background: var(--surface-muted); }
+
     .chat-actions {
       align-self: flex-start;
       display: flex;

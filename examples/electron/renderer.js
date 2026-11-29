@@ -1,4 +1,7 @@
-(() => {
+import { micromark } from 'micromark'
+import { gfm, gfmHtml } from 'micromark-extension-gfm'
+
+;(() => {
   const modeBadge = document.getElementById('modeBadge')
   const newSessionBtn = document.getElementById('newSessionBtn')
   const userSelect = document.getElementById('userSelect')
@@ -89,6 +92,9 @@
   const IME_CONFIRM_GRACE_MS = 100
   const messageNodes = new Map()
   const thinkingRuns = new Map()
+  const rawMessageText = new WeakMap()
+  const markdownExtensions = [gfm()]
+  let markdownFootnoteSequence = 0
   const runningBashCards = new Map()
   let bashCardTicker
   let sessionReady = false
@@ -457,7 +463,7 @@
       for (const msg of turn.messages || []) {
         if (messageNodes.has(msg.messageId)) continue
         const node = createMessageNode(msg.role)
-        messageTextNode(node).textContent = msg.text
+        setMessageText(node, msg.text, true)
         setMessageTime(node, msg.timestamp)
         messageNodes.set(msg.messageId, node)
         fragment.appendChild(node)
@@ -643,7 +649,7 @@
             timestamp: item.timestamp, finishedAt: item.thinkingFinishedAt,
           })
         }
-        else appendMessage(item.id, item.role, item.text, item.timestamp)
+        else appendMessage(item.id, item.role, item.text, item.timestamp, true)
       }
       for (const runId of thinkingRuns.keys()) {
         if (runId !== run?.runId) finishThinkingRun(runId)
@@ -653,7 +659,10 @@
       if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
       if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
       for (const message of run?.assistantMessages ?? []) {
-        appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
+        // The active-run snapshot can contain messages already completed in history.
+        if (!messageNodes.has(message.messageId)) {
+          appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
+        }
       }
       for (const tool of run?.activeTools ?? []) {
         const id = `tool-${JSON.stringify([run.runId, tool.toolUseId])}`
@@ -703,6 +712,34 @@
     return node?.querySelector('.msg-text') ?? node
   }
 
+  function setMessageText(node, text, completed) {
+    rawMessageText.set(node, text)
+    const body = messageTextNode(node)
+    body.classList.remove('markdown')
+    if (completed && node.classList.contains('assistant')) {
+      const template = document.createElement('template')
+      const footnotePrefix = `markdown-footnote-${++markdownFootnoteSequence}-`
+      try {
+        template.innerHTML = micromark(text, {
+          extensions: markdownExtensions,
+          htmlExtensions: [gfmHtml({ clobberPrefix: footnotePrefix })],
+        }).trimEnd()
+        // Filter generated URLs while the template content is still inert.
+        for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt)
+        for (const link of template.content.querySelectorAll('a[href]')) {
+          const url = link.getAttribute('href')
+          if (!/^https?:\/\//i.test(url) && !url.startsWith('#' + footnotePrefix)) link.removeAttribute('href')
+        }
+        body.replaceChildren(template.content)
+        body.classList.add('markdown')
+        return
+      } catch {
+        // A parsing failure still leaves the original message readable and copyable.
+      }
+    }
+    body.textContent = text
+  }
+
   function createMessageNode(role) {
     const node = document.createElement('div')
     node.className = `msg ${role}`
@@ -724,7 +761,7 @@
     let resetCopyFeedback
     copy.onclick = async () => {
       try {
-        await window.agentChat.copyMessage(body.textContent ?? '')
+        await window.agentChat.copyMessage(rawMessageText.get(node) ?? '')
         copy.dataset.state = 'copied'
         copy.title = '已复制'
       } catch {
@@ -757,7 +794,7 @@
     time.hidden = false
   }
 
-  function appendMessage(id, role, text, timestamp) {
+  function appendMessage(id, role, text, timestamp, completed = false) {
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
@@ -765,7 +802,7 @@
       messagesEl.appendChild(node)
       messageNodes.set(id, node)
     }
-    messageTextNode(node).textContent = text
+    setMessageText(node, text, completed)
     if (timestamp !== undefined) setMessageTime(node, timestamp)
     scrollToBottom()
     return node
@@ -1383,13 +1420,13 @@
       case 'message.delta': {
         if (previewState) break
         const node = messageNodes.get(ev.messageId)
-        const existing = messageTextNode(node)?.textContent ?? ''
+        const existing = rawMessageText.get(node) ?? ''
         appendMessage(ev.messageId, 'assistant', existing + ev.delta, node ? undefined : ev.timestamp)
         break
       }
       case 'message.completed':
         if (previewState) break
-        appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp)
+        appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp, true)
         break
       case 'thinking.delta':
         if (!previewState && ev.delta) renderThinkingBlock(ev.runId, ev.blockId, ev.delta, false, { append: true, timestamp: ev.timestamp })
