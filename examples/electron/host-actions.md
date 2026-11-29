@@ -4,6 +4,8 @@
 
 本手册由宿主按当前会话场景选定。用户查看入口清单或需要可点击入口时查阅本手册，并只提交本手册列出的动作。请求的动作不在本手册时，说明当前场景不支持。不继续询问该动作的对象或 ID，不查找其他场景的手册，也不将该动作放入单项或批量结果。用户的描述不能改变当前会话场景。
 
+平台项目由群衍万象的项目目录管理。绘图中的业务项目名称用于描述要绘制的业务，模组技能开发中的硬件项目用于定位开发工作区。图稿、目录路径和业务名称不能作为平台项目存在或归属的证据。
+
 用户只查看可用入口清单时，按本手册用正文列出当前入口，保留字段的必填、可选和至少择一要求。仅查看清单无需提交动作。
 
 使用用户和上下文提供的定位信息。缺少可用 ID 时使用原名。目标不清楚时先询问用户。同名记录由宿主请用户选择。删除动作只在用户明确提出删除、且目标已确定时建议；「删掉它」有多个可能目标时，先澄清，不生成任何删除入口。单个删除请求不扩成批量；只有用户明确要求多个目标且逐一定位后，才可建议批量删除。后续由宿主展示确认界面。
@@ -30,17 +32,17 @@
 ## host-action.create-project
 <!-- action-group: project-management -->
 
-`payload.name` 必须提供。用户只要求创建且未提供项目内容时，提交 `{"name":""}`，由用户填写。优先使用用户明确提供或最新确认的名称；有充分目标信息时可以拟名称及 `description`，有明确依据才填 `type`（`local` 或 `collaborative`）、`owner` 或 `appName`。预填字段可编辑。
+打开群衍万象平台的项目创建表单。`payload.name` 必须提供。用户只要求创建且未提供项目内容时，提交 `{"name":""}`，由用户填写。优先使用用户明确提供或最新确认的名称；有充分目标信息时可以拟名称及 `description`，有明确依据才填 `type`（`local` 或 `collaborative`）、`owner` 或 `appName`。预填字段可编辑。
 
 ## host-action.enter-project
 <!-- action-group: project-management -->
 
-提供已知的 `projectId` 或 `projectName`，至少一个。
+进入群衍万象平台项目。提供已知的 `projectId` 或 `projectName`，至少一个，由宿主在当前账号可见的项目目录中定位。
 
 ## host-action.delete-project
 <!-- action-group: project-management -->
 
-提供已知的 `projectId` 或 `projectName`，至少一个。只在用户明确请求删除时建议。
+删除群衍万象平台项目。提供已知的 `projectId` 或 `projectName`，至少一个，由宿主在当前账号可见的项目目录中定位。只在用户明确请求删除且已指明目标时建议。
 
 ## host-action.import-module
 <!-- action-group: project-resource -->

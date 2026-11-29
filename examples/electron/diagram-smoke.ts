@@ -710,7 +710,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       if (boot.scene !== 'drawing' || !node('skillControls').hidden) {
         throw new Error('Drawing entry did not use the project profile');
       }
-      node('promptInput').value = ${JSON.stringify(mockDrawingClarificationPrompt)};
+      node('promptInput').value = ${JSON.stringify(`${mockDrawingClarificationPrompt} 这是湖区巡检项目的业务应用，请画业务流程图和系统概要图。`)};
       node('sendBtn').click();
 
       const answer = await waitFor(() => {
@@ -728,7 +728,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       const card = await waitFor(() => node('design-' + activeRun.runId), 'design card in the original run');
       const result = await waitFor(async () => (await window.agentChat.getState()).lastResult, 'completed drawing run');
       if (result.runId !== activeRun.runId || result.status !== 'completed'
-        || result.data?.kind !== 'app-design-result' || result.files?.length !== 0
+        || result.data?.kind !== 'app-design-result' || result.files?.length !== 0 || node('ui-action-' + result.runId)
         || !result.invokedSkills.some(skill => skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'explicit')) {
         throw new Error('The question response did not complete the original drawing run with a reviewed design');
       }
@@ -800,13 +800,33 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
         || node('design-' + deniedTools.runId)) {
         throw new Error('The drawing tool permission probe did not finish with denied tool requests');
       }
-      for (const text of ['列出项目', '删除项目']) {
-        const denied = await window.agentChat.run({ text });
-        if (denied.status !== 'completed' || !denied.text.includes('当前场景不支持项目管理')
-          || denied.data !== undefined || denied.files.length > 0 || node('ui-action-' + denied.runId)
-          || node('design-' + denied.runId)) {
-          throw new Error('Drawing session did not decline project management in plain text: ' + text);
+      const toolsUsed = [];
+      const unsubscribe = window.agentChat.onEvent(event => {
+        if (event.type === 'tool.started') toolsUsed.push(event.toolName);
+      });
+      try {
+        for (const [text, reply] of [
+          ['列出项目', '绘图场景无法管理业务项目'],
+          ['删除这个项目', '绘图场景无法管理业务项目'],
+          ['删除群衍万象里的湖区巡检项目。', '请回到常驻助手'],
+        ]) {
+          const denied = await window.agentChat.run({ text });
+          if (denied.status !== 'completed' || !denied.text.includes(reply) || toolsUsed.length > 0
+            || denied.data !== undefined || denied.files.length > 0 || node('ui-action-' + denied.runId)
+            || node('design-' + denied.runId)) {
+            throw new Error('Drawing session did not decline project management in plain text: ' + text);
+          }
         }
+      } finally {
+        unsubscribe();
+      }
+      const locator = { projectName: '湖区巡检' };
+      const forbidden = await Promise.allSettled([
+        window.agentChat.resolveProject(locator),
+        window.agentChat.previewHostAction({ kind: 'host-action.delete-project', schemaVersion: 1, payload: locator }),
+      ]);
+      if (forbidden.some(result => result.status !== 'rejected')) {
+        throw new Error('Drawing IPC accepted a platform project action');
       }
       return { sessionId: boot.sessionState.sessionId, firstRunId: activeRun.runId, editedRunId: edit.runId };
     })()

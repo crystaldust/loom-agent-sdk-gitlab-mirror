@@ -40,7 +40,7 @@ export async function checkProjectNavigation(window: BrowserWindow, closeSession
       const enter = async (prompt, expected) => {
         const run = await send(prompt);
         const [button] = actions(run);
-        assert(button?.textContent === '进入项目', 'Missing enter action for ' + prompt);
+        assert(button?.textContent === '进入平台项目', 'Missing enter action for ' + prompt);
         button.click();
         await waitFor(() => node('projectEnterStatus').textContent.includes(expected), expected);
       };
@@ -56,7 +56,7 @@ export async function checkProjectNavigation(window: BrowserWindow, closeSession
         && first.lastResult.referenceFiles.length === 0,
         'The session guide did not produce the blank-name create action without a tool read');
       const [createButton] = actions(first);
-      assert(createButton?.textContent === '新建项目' && node('projectCreateView').hidden, 'Create form opened before the click');
+      assert(createButton?.textContent === '新建平台项目' && node('projectCreateView').hidden, 'Create form opened before the click');
       input.value = '对话草稿';
       createButton.click();
       assert(!node('projectCreateView').hidden && node('appShell').hidden && document.activeElement === name, 'Create form did not open');
@@ -157,7 +157,7 @@ export async function checkProjectNavigation(window: BrowserWindow, closeSession
       unsubscribe();
       assert(submitCount === 1 && batch.lastResult.data?.kind === 'host-action.batch' && batch.lastResult.data.actions.length === 2,
         'Two actions did not arrive in one submit_result');
-      assert(actions(batch).map(button => button.textContent).join(',') === '新建项目,进入项目', 'Missing or reordered batch action');
+      assert(actions(batch).map(button => button.textContent).join(',') === '新建平台项目,进入平台项目', 'Missing or reordered batch action');
 
       for (const prompt of ${JSON.stringify([unknownActionPrompt, invalidBatchPrompt, extraActionFieldsPrompt])}) {
         const run = await send(prompt);

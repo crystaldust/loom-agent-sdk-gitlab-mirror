@@ -377,8 +377,12 @@ async function ensureMockSseServer(): Promise<string> {
         )
         const actionPrompt = textPreview.replace(/^<invoked_skill [\s\S]*?<\/invoked_skill>\s*/, '').trim()
         const guide = /<host_action_guide>\n([\s\S]*?)\n<\/host_action_guide>/.exec(systemText)?.[1] ?? ''
-        if (systemText.includes(sceneInstructions.project) && ['列出项目', '删除项目'].includes(actionPrompt)) {
-          sendTextDelta('当前场景不支持项目管理，请回到常驻助手。')
+        const drawingProjectManagement = systemText.includes(sceneInstructions.drawing)
+          && ['列出项目', '删除项目', '删除这个项目'].includes(actionPrompt)
+        const platformProjectManagement = systemText.includes(sceneInstructions.project)
+          && ['列出项目', '删除项目', '删除群衍万象里的湖区巡检项目。'].includes(actionPrompt)
+        if (drawingProjectManagement || platformProjectManagement) {
+          sendTextDelta(drawingProjectManagement ? '绘图场景无法管理业务项目。' : '当前场景不支持平台项目管理，请回到常驻助手。')
           sendEvt('content_block_stop', { index: 0 })
           finish('end_turn')
           return

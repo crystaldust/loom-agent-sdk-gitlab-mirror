@@ -73,9 +73,9 @@
   const hostActionConfirm = document.getElementById('hostActionConfirmBtn')
 
   const hostActionLabels = Object.freeze({
-    'host-action.create-project': '新建项目',
-    'host-action.enter-project': '进入项目',
-    'host-action.delete-project': '删除项目',
+    'host-action.create-project': '新建平台项目',
+    'host-action.enter-project': '进入平台项目',
+    'host-action.delete-project': '删除平台项目',
     'host-action.import-module': '导入模组',
     'host-action.delete-module': '删除模组',
     'host-action.import-skill': '导入技能',
@@ -137,7 +137,7 @@
   })
   projectCreateForm.addEventListener('submit', event => {
     event.preventDefault()
-    projectNameInput.setCustomValidity(projectNameInput.value.trim() ? '' : '请填写项目名称')
+    projectNameInput.setCustomValidity(projectNameInput.value.trim() ? '' : '请填写平台项目名称')
     if (projectCreateForm.reportValidity()) projectCreateStatus.textContent = '表单校验通过。示例未接入项目存储。'
   })
   for (const button of document.querySelectorAll('[data-back-to-chat]')) {
@@ -206,8 +206,8 @@
 
   async function showProjectLookup(locator) {
     const sequence = ++projectLookupSequence
-    projectEnterTitle.textContent = '进入项目'
-    projectEnterStatus.textContent = '正在查找项目…'
+    projectEnterTitle.textContent = hostActionLabels['host-action.enter-project']
+    projectEnterStatus.textContent = '正在查找平台项目…'
     projectChoices.replaceChildren()
     try {
       const result = await window.agentChat.resolveProject(locator, currentUserId())

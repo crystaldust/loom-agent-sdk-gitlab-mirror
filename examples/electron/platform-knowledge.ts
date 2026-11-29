@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs'
 import { z } from 'zod'
-import { hostActionKinds } from './host-actions'
+import { hostActionKinds, platformProjectActionKinds } from './host-actions'
 
 export type ExampleScene = 'assistant' | 'drawing' | 'hardware-skill-development'
 
@@ -86,6 +86,9 @@ function parseHostActionGuide(source: string) {
     if (actions.has(kind)) throw new Error(`动作手册存在重复章节：${kind}`)
     const group = actionGroups.safeParse(/^<!-- action-group: ([a-z-]+) -->$/.exec(metadata ?? '')?.[1])
     if (!group.success) throw new Error(`动作手册缺少分类或分类未知：${kind}`)
+    if (platformProjectActionKinds.has(kind) !== (group.data === 'project-management')) {
+      throw new Error(`动作手册分类与平台项目管理范围不一致：${kind}`)
+    }
     actions.set(kind, { kind, group: group.data, text: [heading, ...body].join('\n') })
   }
   for (const kind of hostActionKinds) {
