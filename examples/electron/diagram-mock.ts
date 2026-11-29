@@ -296,6 +296,7 @@ const mockCatalogDesign: AppDesign = {
       { id: 'takeoff', source: 'UAV-OBSERVE.composite.stationary-observation', target: 'UAV-OBSERVE.basic.takeoff' },
       { id: 'hover', source: 'UAV-OBSERVE.composite.stationary-observation', target: 'UAV-OBSERVE.basic.hover' },
       { id: 'thermal-sensor', source: 'temperature-measurement', target: 'gap.thermal-sensor' },
+      { id: 'direct-takeoff', source: 'inspection', target: 'UAV-OBSERVE.basic.takeoff' },
     ],
     viewport,
     nodes: [

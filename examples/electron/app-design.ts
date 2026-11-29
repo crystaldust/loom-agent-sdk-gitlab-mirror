@@ -106,8 +106,8 @@ function validateSystemDesign({ nodes, edges }: SystemDesign): Set<string> {
     const parent = skills.get(source)
     const child = skills.get(target)
     if (!parent || !child) throw new Error(`概要图连线 ${id} 引用了不存在的技能`)
-    if (child.data.level !== skillLevels[skillLevels.indexOf(parent.data.level) + 1]) {
-      throw new Error(`概要图连线 ${id} 只能指向直接下一层技能`)
+    if (skillLevels.indexOf(child.data.level) <= skillLevels.indexOf(parent.data.level)) {
+      throw new Error(`概要图连线 ${id} 须从上层技能指向下层依赖技能`)
     }
     if (parent.type === 'output' || child.type === 'input') {
       throw new Error(`概要图连线 ${id} 的端点缺少对应的连接口`)

@@ -37,8 +37,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       composition: { componentSkillIds: skill.componentSkillIds },
     }))]))
   const filename = 'cethik_skills_cascade.json'
-  const catalog = JSON.parse(readFileSync(join(__dirname, '..', 'domainKnowledge', filename), 'utf8'))
-  writeFileSync(join(catalogDirectory, filename), JSON.stringify({ ...catalog, platform: { skillsByLevel } }))
+  writeFileSync(join(catalogDirectory, filename), JSON.stringify({ deviceModels: [], exampleDevices: [], platform: { skillsByLevel } }))
   const savedPngs: string[] = []
   const getPath = app.getPath
   app.getPath = (name) => {
@@ -505,6 +504,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       node('closeDiagramBtn').click();
       button(card, '查看系统概要设计').click();
       await waitFor(() => graphNode('gap.thermal-sensor')?.dataset.status === 'missing');
+      await waitFor(() => panel.querySelector('.react-flow__edge-path[id="direct-takeoff"]'), 'direct business-to-basic dependency');
       if (graphNode('temperature-measurement')?.dataset.status !== 'missing'
         || !graphNode('gap.thermal-sensor').title.includes('红外测温')
         || !graphNode('inspection')?.textContent.includes('能力缺失')) {
@@ -518,9 +518,10 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         throw new Error('React Flow exports must preserve verified modules and leave unassigned nodes without a module');
       }
       const bad = structuredClone(result.data);
-      bad.systemDesign.edges[0].target = 'gap.thermal-sensor';
+      bad.systemDesign.edges[0].source = 'UAV-OBSERVE.composite.stationary-observation';
+      bad.systemDesign.edges[0].target = 'inspection';
       if (window.appDiagram.resultCard(bad).getAttribute('role') !== 'alert') {
-        throw new Error('A system design edge skipping a skill level was accepted');
+        throw new Error('An upward system design dependency was accepted');
       }
       const duplicated = { ...direct, reactFlow: { workflow: direct.workflow, systemDesign: direct.systemDesign } };
       if (window.appDiagram.resultCard(duplicated).getAttribute('role') !== 'alert') {

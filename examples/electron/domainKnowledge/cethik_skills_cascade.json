@@ -1,414 +1,101 @@
 {
   "schemaVersion": "2.0.0",
-  "source": {
-    "fileName": "cethik-skills-cascade.png",
-    "title": "无人设备能力分层",
-    "subtitle": "原图按业务能力、组合能力和基础能力分层展示。"
-  },
-  "levels": [
-    { "id": "business", "label": "业务能力", "abstractionRank": 3, "componentLevel": "composite" },
-    { "id": "composite", "label": "组合能力", "abstractionRank": 2, "componentLevel": "basic" },
-    { "id": "basic", "label": "基础能力", "abstractionRank": 1, "componentLevel": null }
-  ],
-  "compositionSemantics": {
-    "componentSkillIds": "引用同一设备型号中紧邻下一层的技能 ID，表示组成关系。数组顺序用于展示。",
-    "statuses": {
-      "inferred_from_grouping": "原图每张卡片只有一个业务技能。将该卡片的组合技能归到这个业务技能下，关系依据为分组布局。",
-      "unspecified": "原图显示该设备的基础技能清单，但未标出该组合技能具体使用哪些基础技能。componentSkillIds 为 null 表示映射未知。",
-      "simulated_for_catalog": "为模拟型号编制的示例组成关系，实际型号的组成以项目资料为准。"
-    }
-  },
-  "availabilitySemantics": {
-    "scope": "design_catalog",
-    "declaredStatusField": "availability",
-    "values": {
-      "available": {
-        "label": "可用",
-        "meaning": "技能自身可作为设计候选，仍须检查其已知依赖的有效状态。"
-      },
-      "unavailable": {
-        "label": "不可用",
-        "meaning": "技能自身不可选，可在工程规划中作为待核实或待补齐的能力。"
-      }
-    },
-    "propagation": {
-      "dependencyField": "composition.componentSkillIds",
-      "strategy": "any_required_component_unavailable",
-      "evaluationOrder": ["basic", "composite", "business"],
-      "unknownComposition": "use_declared_status",
-      "effectiveStatusRule": "按基础、组合、业务三层自下而上计算。技能自身声明为 unavailable，或任一明确列出的组成技能的有效状态为 unavailable，则该技能的有效状态为 unavailable，否则为 available。不可用只沿依赖关系向上影响直接或间接依赖它的技能，同层其他技能及下层组成项各自计算。",
-      "unknownCompositionRule": "componentSkillIds 为 null 时沿用该技能自身的声明状态，并注明组成关系待核实。仅沿明确列出的技能 ID 传递。",
-      "selectionRule": "每次选型时从声明状态重新计算有效状态，仅选用有效状态为 available 的技能。计算结果不回写到 availability。"
-    },
-    "initialAssignment": {
-      "deviceModels": "设备型号的声明状态用于演示，适用于该型号的技能目录。具体设备的实时状态、权限和故障信息需查业务系统。"
-    },
-    "runtimeStatus": "现场可执行性需核对实际设备状态、能力契约、已部署实现、现场条件和操作权限。"
-  },
-  "layout": {
-    "modelCardOrder": "按 deviceModels 的数组顺序展示型号卡片。",
-    "levelOrder": "每张卡片按 levels 的数组顺序从上到下排布。",
-    "skillOrder": "每层按 skillsByLevel 中对应数组的顺序从左到右排布。",
-    "edgeMode": "仅绘制 componentSkillIds 中明确记录的关系。未知映射的技能按层展示。",
-    "nodeIdentity": "技能 ID 按设备型号命名。同型号的设备按 modelId 引用同一份技能目录。"
-  },
-  "deviceModelSemantics": {
-    "deviceTypes": {
-      "uav": "无人机",
-      "ugv": "机器狗",
-      "usv": "无人船"
-    },
-    "catalog": "设备技能定义在 deviceModels[].skillsByLevel 中。型号 ID 是演示标识。",
-    "exampleDevices": "示例设备实例仅记录 id 与 modelId，通过型号获取技能定义。实例的状态、部署和权限由现场业务系统管理。"
-  },
-  "deviceModels": [
+  "modules": [
     {
-      "id": "UAV-PATROL",
-      "deviceType": "uav",
-      "caption": "巡查型无人机",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UAV-PATROL.business.area-patrol",
-            "label": "区域巡查",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "UAV-PATROL.composite.area-search",
-                "UAV-PATROL.composite.assemble"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UAV-PATROL.composite.area-search",
-            "label": "区域搜索",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-PATROL.basic.takeoff",
-                "UAV-PATROL.basic.return-to-base"
-              ]
-            }
-          },
-          {
-            "id": "UAV-PATROL.composite.assemble",
-            "label": "集结",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-PATROL.basic.land"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UAV-PATROL.basic.takeoff",
-            "label": "起飞",
-            "availability": "available"
-          },
-          {
-            "id": "UAV-PATROL.basic.return-to-base",
-            "label": "返航",
-            "availability": "unavailable"
-          },
-          {
-            "id": "UAV-PATROL.basic.land",
-            "label": "降落",
-            "availability": "available"
-          }
-        ]
-      }
+      "id": "ugv",
+      "name": "UGV",
+      "skills": [
+        {
+          "id": "navigation.follow_waypoints",
+          "name": "沿航点导航",
+          "requires": []
+        },
+        {
+          "id": "navigation.navigate_to_pose",
+          "name": "导航到目标位姿",
+          "requires": []
+        },
+        {
+          "id": "perception.observe_objects",
+          "name": "对象观测",
+          "requires": []
+        },
+        {
+          "id": "ugv.patrol",
+          "name": "地面机器人巡逻",
+          "requires": [
+            "navigation.navigate_to_pose",
+            "navigation.follow_waypoints",
+            "perception.observe_objects"
+          ]
+        }
+      ]
     },
     {
-      "id": "UAV-OBSERVE",
-      "deviceType": "uav",
-      "caption": "观测型无人机",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UAV-OBSERVE.business.aerial-observation",
-            "label": "空中观测",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.composite.stationary-observation",
-                "UAV-OBSERVE.composite.video-feed"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UAV-OBSERVE.composite.stationary-observation",
-            "label": "定点观测",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.basic.takeoff",
-                "UAV-OBSERVE.basic.hover"
-              ]
-            }
-          },
-          {
-            "id": "UAV-OBSERVE.composite.video-feed",
-            "label": "画面回传",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.basic.image-transmission"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UAV-OBSERVE.basic.takeoff",
-            "label": "起飞",
-            "availability": "available"
-          },
-          {
-            "id": "UAV-OBSERVE.basic.hover",
-            "label": "悬停",
-            "availability": "available"
-          },
-          {
-            "id": "UAV-OBSERVE.basic.image-transmission",
-            "label": "图像传输",
-            "availability": "unavailable"
-          }
-        ]
-      }
+      "id": "uav",
+      "name": "UAV",
+      "skills": [
+        {
+          "id": "uav.change_altitude",
+          "name": "调整飞行高度",
+          "requires": []
+        },
+        {
+          "id": "uav.follow_waypoints",
+          "name": "按航点飞行",
+          "requires": []
+        },
+        {
+          "id": "uav.land",
+          "name": "降落",
+          "requires": []
+        },
+        {
+          "id": "perception.observe_objects",
+          "name": "对象观测",
+          "requires": []
+        },
+        {
+          "id": "uav.patrol",
+          "name": "无人机巡逻",
+          "requires": [
+            "uav.takeoff",
+            "uav.land",
+            "uav.change_altitude",
+            "uav.follow_waypoints",
+            "perception.observe_objects"
+          ]
+        },
+        {
+          "id": "uav.takeoff",
+          "name": "起飞",
+          "requires": []
+        }
+      ]
     },
     {
-      "id": "UGV-RESPONSE",
-      "deviceType": "ugv",
-      "caption": "处置型机器狗",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UGV-RESPONSE.business.on-site-response",
-            "label": "现场处置",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "UGV-RESPONSE.composite.waypoint-navigation",
-                "UGV-RESPONSE.composite.payload-toggle"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UGV-RESPONSE.composite.waypoint-navigation",
-            "label": "航点行进",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-RESPONSE.basic.patrol",
-                "UGV-RESPONSE.basic.stand"
-              ]
-            }
-          },
-          {
-            "id": "UGV-RESPONSE.composite.payload-toggle",
-            "label": "负载开关",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-RESPONSE.basic.lie-down"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UGV-RESPONSE.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
-          },
-          {
-            "id": "UGV-RESPONSE.basic.stand",
-            "label": "站立",
-            "availability": "unavailable"
-          },
-          {
-            "id": "UGV-RESPONSE.basic.lie-down",
-            "label": "趴下",
-            "availability": "available"
-          }
-        ]
-      }
-    },
-    {
-      "id": "UGV-INSPECT",
-      "deviceType": "ugv",
-      "caption": "巡检型机器狗",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UGV-INSPECT.business.ground-inspection",
-            "label": "地面巡检",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.composite.patrol-navigation",
-                "UGV-INSPECT.composite.image-capture"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UGV-INSPECT.composite.patrol-navigation",
-            "label": "巡检导航",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.basic.patrol"
-              ]
-            }
-          },
-          {
-            "id": "UGV-INSPECT.composite.image-capture",
-            "label": "图像采集",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.basic.stand",
-                "UGV-INSPECT.basic.take-photo"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UGV-INSPECT.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
-          },
-          {
-            "id": "UGV-INSPECT.basic.stand",
-            "label": "站立",
-            "availability": "available"
-          },
-          {
-            "id": "UGV-INSPECT.basic.take-photo",
-            "label": "拍摄图像",
-            "availability": "available"
-          }
-        ]
-      }
-    },
-    {
-      "id": "USV-RESCUE",
-      "deviceType": "usv",
-      "caption": "救援型无人船",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "USV-RESCUE.business.water-rescue",
-            "label": "水上救援",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "USV-RESCUE.composite.road-network-navigation",
-                "USV-RESCUE.composite.target-detection",
-                "USV-RESCUE.composite.lifesaving-deployment"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "USV-RESCUE.composite.road-network-navigation",
-            "label": "路网导航",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.dock"
-              ]
-            }
-          },
-          {
-            "id": "USV-RESCUE.composite.target-detection",
-            "label": "发现目标",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.patrol"
-              ]
-            }
-          },
-          {
-            "id": "USV-RESCUE.composite.lifesaving-deployment",
-            "label": "救生投放",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.payload-toggle"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "USV-RESCUE.basic.dock",
-            "label": "进坞",
-            "availability": "available"
-          },
-          {
-            "id": "USV-RESCUE.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
-          },
-          {
-            "id": "USV-RESCUE.basic.payload-toggle",
-            "label": "负载开关",
-            "availability": "available"
-          }
-        ]
-      }
-    }
-  ],
-  "exampleDevices": [
-    {
-      "id": "UAV-01",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UAV-02",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UAV-03",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UGV-01",
-      "modelId": "UGV-RESPONSE"
-    },
-    {
-      "id": "USV-01",
-      "modelId": "USV-RESCUE"
+      "id": "tb3",
+      "name": "TurtleBot 3 Waffle",
+      "skills": [
+        {
+          "id": "navigation.compute_path_to_pose",
+          "name": "全局路径规划",
+          "requires": []
+        },
+        {
+          "id": "navigation.follow_path",
+          "name": "路径跟踪",
+          "requires": []
+        },
+        {
+          "id": "navigation.navigate_to_pose",
+          "name": "导航到目标位姿",
+          "requires": [
+            "navigation.compute_path_to_pose",
+            "navigation.follow_path"
+          ]
+        }
+      ]
     }
   ]
 }

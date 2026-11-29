@@ -18,21 +18,28 @@ const catalog = z.object({
   exampleDevices: z.array(z.object({ id: z.string(), modelId: z.string() })),
   platform: z.object({ skillsByLevel }).optional(),
 })
+const moduleCatalog = z.object({
+  modules: z.array(z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    skills: z.array(z.object({
+      id: z.string().min(1), name: z.string().min(1), requires: z.array(z.string().min(1)),
+    })),
+  })),
+})
 
 function restrictionsForGroup(levels: z.infer<typeof skillsByLevel>): Map<string, SkillRestriction> {
   const restrictions = new Map<string, SkillRestriction>()
-  let restrictedComponents = new Set<string>()
   for (const level of ['basic', 'composite', 'business'] as const) {
-    const restrictedAtLevel = new Set<string>()
+    const restrictedAtLevel = new Map<string, SkillRestriction>()
     for (const entry of levels[level]) {
       const unavailable = entry.availability === 'unavailable'
-      const blocked = entry.composition?.componentSkillIds?.some(id => restrictedComponents.has(id))
+      const blocked = entry.composition?.componentSkillIds?.some(id => restrictions.has(id))
       if (unavailable || blocked) {
-        restrictions.set(entry.id, unavailable ? 'unavailable' : 'blocked')
-        restrictedAtLevel.add(entry.id)
+        restrictedAtLevel.set(entry.id, unavailable ? 'unavailable' : 'blocked')
       }
     }
-    restrictedComponents = restrictedAtLevel
+    for (const [id, status] of restrictedAtLevel) restrictions.set(id, status)
   }
   return restrictions
 }
@@ -57,7 +64,14 @@ export function readDiagramSkillRestrictions(directory: string): DiagramSkillRes
         length += read
       }
       if (length > stat.size) throw new Error('Catalog changed while reading')
-      const { deviceModels, exampleDevices, platform } = catalog.parse(JSON.parse(buffer.toString('utf8', 0, length)))
+      const data: unknown = JSON.parse(buffer.toString('utf8', 0, length))
+      const legacy = catalog.safeParse(data)
+      if (!legacy.success) {
+        moduleCatalog.parse(data)
+        // Module catalogs declare dependencies without device availability.
+        return {}
+      }
+      const { deviceModels, exampleDevices, platform } = legacy.data
       const models = new Map(deviceModels.map(model => [model.id, restrictionsForGroup(model.skillsByLevel)]))
       const restrictions = platform ? restrictionsForGroup(platform.skillsByLevel) : new Map<string, SkillRestriction>()
       for (const model of models.values()) {
