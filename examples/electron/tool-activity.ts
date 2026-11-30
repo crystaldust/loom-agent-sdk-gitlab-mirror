@@ -1,6 +1,8 @@
 import type { AgentEvent, SessionStartupProgress } from '@loom/agent-sdk'
 import { appendFile } from 'node:fs/promises'
 
+const TOOL_OUTPUT_PREVIEW_LENGTH = 1000
+
 export interface ToolActivity {
   id: string
   toolName: string
@@ -8,7 +10,9 @@ export interface ToolActivity {
   startedAt?: number
   finishedAt?: number
   durationMs?: number
-  status: 'running' | 'succeeded' | 'failed' | 'interrupted'
+  outputPreview?: string
+  lastOutputAt?: number
+  status: 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'interrupted'
 }
 
 interface TimingRecord {
@@ -65,8 +69,40 @@ function toolSummary(input: Record<string, unknown>, toolName: string, apiKey: s
   return [read('description'), read('file_path') ?? read('path'), read('pattern') ?? read('skill')].filter(Boolean).join(' · ') || undefined
 }
 
+function activityId(runId: string, toolUseId: string): string {
+  return `tool-${JSON.stringify([runId, toolUseId])}`
+}
+
+function mergeBashOutput(live: string, streamedHead: string, terminal: string): string {
+  const visible = live.trimEnd()
+  const final = terminal.trimEnd()
+  if (!visible) return terminal.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH)
+  if (!final || visible.includes(final)) return live
+  if (final.includes(visible)) return terminal.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH)
+
+  // The SDK keeps the beginning of the terminal result. An error can prefix
+  // diagnostics to stdout, while the live card already shows a later tail.
+  const stdoutHead = streamedHead.trimStart()
+  const marker = stdoutHead.slice(0, Math.min(32, final.length))
+  const start = marker ? final.indexOf(marker) : -1
+  if (start >= 0 && stdoutHead.startsWith(final.slice(start))) {
+    const diagnostic = terminal.slice(0, start)
+    return diagnostic + live.slice(diagnostic.length - TOOL_OUTPUT_PREVIEW_LENGTH)
+  }
+
+  const detail = terminal.slice(0, TOOL_OUTPUT_PREVIEW_LENGTH / 2)
+  const separator = live.endsWith('\n') ? '' : '\n'
+  return live.slice(detail.length + separator.length - TOOL_OUTPUT_PREVIEW_LENGTH) + separator + detail
+}
+
 export class ToolActivityTracker {
-  private readonly active = new Map<string, { toolUseId: string; activity: ToolActivity }>()
+  private readonly active = new Map<string, {
+    runId: string
+    toolUseId: string
+    activity: ToolActivity
+    approvalId?: string
+    streamedHead?: string
+  }>()
   private runStartedAt?: number
   private firstTextSeen = false
 
@@ -94,34 +130,73 @@ export class ToolActivityTracker {
         return
       case 'tool.started': {
         const { toolUseId, toolName } = event
-        const id = `tool-${JSON.stringify([runId, toolUseId])}`
+        const id = activityId(runId, toolUseId)
         const activity: ToolActivity = {
           id, toolName, summary: toolSummary(event.input, toolName, this.apiKey), startedAt: timestamp, status: 'running',
         }
-        this.active.set(id, { toolUseId, activity })
+        this.active.set(id, { runId, toolUseId, activity })
         this.append?.({ ...base, type: 'tool.started', toolUseId, toolName, startedAt: timestamp })
         return [activity]
       }
       case 'tool.progress': {
-        const entry = this.active.get(`tool-${JSON.stringify([runId, event.toolUseId])}`)
-        return entry ? [entry.activity] : undefined
+        const entry = this.active.get(activityId(runId, event.toolUseId))
+        if (!entry || !event.outputDelta) return
+        const chunk = this.redact(event.outputDelta)
+        if (entry.activity.toolName === 'Bash' && (entry.streamedHead?.length ?? 0) < TOOL_OUTPUT_PREVIEW_LENGTH) {
+          entry.streamedHead = ((entry.streamedHead ?? '') + chunk).slice(0, TOOL_OUTPUT_PREVIEW_LENGTH)
+        }
+        entry.activity = {
+          ...entry.activity,
+          outputPreview: ((entry.activity.outputPreview ?? '') + chunk).slice(-TOOL_OUTPUT_PREVIEW_LENGTH),
+          lastOutputAt: timestamp,
+        }
+        return [entry.activity]
+      }
+      case 'interaction.requested': {
+        const { interaction } = event
+        if (interaction.kind !== 'approval' || interaction.toolName !== 'Bash') return
+        const entry = this.active.get(activityId(runId, interaction.toolUseId))
+        if (!entry) return
+        entry.approvalId = interaction.interactionId
+        entry.activity = { ...entry.activity, status: 'waiting_approval' }
+        return [entry.activity]
+      }
+      case 'interaction.resolved': {
+        if (event.resolution !== 'responded') return
+        for (const entry of this.active.values()) {
+          if (entry.runId !== runId || entry.approvalId !== event.interactionId) continue
+          delete entry.approvalId
+          entry.activity = { ...entry.activity, status: 'running', startedAt: timestamp }
+          return [entry.activity]
+        }
+        return
       }
       case 'tool.completed': {
-        const { toolUseId, isError } = event
-        const id = `tool-${JSON.stringify([runId, toolUseId])}`
-        const previous = this.active.get(id)?.activity
+        const { toolUseId, isError, execution } = event
+        const id = activityId(runId, toolUseId)
+        const entry = this.active.get(id)
+        const previous = entry?.activity
         this.active.delete(id)
         const toolName = previous?.toolName ?? event.toolName
         const startedAt = previous?.startedAt
         const durationMs = startedAt === undefined ? undefined : Math.max(0, timestamp - startedAt)
-        const status = isError ? 'failed' : 'succeeded'
+        const status = execution?.timedOut ? 'timed_out' : execution?.cancelled ? 'cancelled' : isError ? 'failed' : 'succeeded'
+        const outputPreview = toolName === 'Bash'
+          ? mergeBashOutput(previous?.outputPreview ?? '', entry?.streamedHead ?? '', this.redact(event.outputPreview))
+          : previous?.outputPreview
         this.append?.({ ...base, type: 'tool.completed', toolUseId, toolName, startedAt, finishedAt: timestamp, durationMs, status })
-        return [{ ...previous, id, toolName, finishedAt: timestamp, durationMs, status }]
+        return [{ ...previous, id, toolName, finishedAt: timestamp, durationMs, outputPreview, status }]
       }
       case 'run.completed': {
         const interrupted: ToolActivity[] = []
-        for (const [id, { toolUseId, activity }] of this.active) {
-          interrupted.push({ ...activity, status: 'interrupted' })
+        for (const [id, entry] of this.active) {
+          if (entry.runId !== runId) continue
+          const { toolUseId, activity } = entry
+          const durationMs = activity.startedAt === undefined ? undefined : Math.max(0, timestamp - activity.startedAt)
+          interrupted.push({
+            ...activity, finishedAt: timestamp, durationMs,
+            status: event.result.status === 'cancelled' ? 'cancelled' : 'interrupted',
+          })
           this.append?.({ ...base, type: 'tool.interrupted', toolUseId, toolName: activity.toolName, startedAt: activity.startedAt, status: event.result.status })
           this.active.delete(id)
         }
@@ -134,5 +209,9 @@ export class ToolActivityTracker {
         return interrupted.length ? interrupted : undefined
       }
     }
+  }
+
+  private redact(output: string): string {
+    return this.apiKey ? output.replaceAll(this.apiKey, '[已隐藏]') : output
   }
 }

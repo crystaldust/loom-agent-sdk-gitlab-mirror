@@ -291,7 +291,7 @@ export type ExecutionTarget = HostExecutionTarget | DockerExecutionTarget
 
 | 操作通道 | default 模式行为 | bypassPermissions 模式行为 | 实际强制边界所在层 |
 |---|---|---|---|
-| Edit / Write 结构化文件工具 | workspaceRoot 与 outputDir 内常规文件自动放行；目录外普通路径触发单次 waiting_approval 审批（并非硬禁止） | 目录内外常规路径免审；命中 .git / .bashrc 等敏感路径仍强制触发 safetyCheck 审批 | Runtime 内核权限层强制拒绝写入 domainKnowledgeDir、skillsDirs 与受保护 .loom 目录，并校验 realpath 防符号链接越界 |
+| Edit / Write 结构化文件工具 | workspaceRoot、outputDir、domainKnowledgeDir、skillsDirs 内写入免审批，其他路径逐次审批 | 常规路径免审批，授权目录外的敏感路径仍需审批 | Runtime 校验 realpath 与 SDK 状态保护，实际写入由容器用户及挂载权限决定 |
 | Read / Glob / Grep 结构化检索工具 | workspaceRoot、outputDir、domainKnowledgeDir、skillsDirs 内自动放行；目录外（如 /opt/ros/jazzy）触发单次审批 | 常规只读路径免审直接查阅；受保护 .loom 状态目录仍硬拒绝与静默剔除 | Runtime 内核路径守卫 + 容器内 Linux 文件读权限 |
 | Bash 命令执行 | 每次命令均强制触发单次 waiting_approval 审批 | 跳过常规审批直接执行（静态命中高危路径除外；root 未设 IS_SANDBOX=1 时自动降级回 default） | 由容器执行用户 UID/GID 权限与 Docker 挂载属性强制限制：:ro 挂载卷（/opt/loom、/qywx-bundle、/opt/tb3_nav2）由内核阻断写入；若容器以 root 运行，容器根文件系统可写层（如 /opt/ros/jazzy）无法仅靠文件工具守卫阻断 Bash 修改，需靠非 root 用户运行或容器隔离策略保障 |
 | submit_result 产物导出 | 自动执行容器内校验 + 提交前宿主同步复核 | 同左 | 容器内核实普通文件位于 workspaceRoot 或 outputDir 内 + 宿主核实最深挂载为已声明 rw 绑定挂载且宿主机文件真实对应 |

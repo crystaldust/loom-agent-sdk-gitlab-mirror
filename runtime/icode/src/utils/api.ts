@@ -451,20 +451,17 @@ export function appendSystemContext(
 export function prependUserContext(
   messages: Message[],
   context: { [k: string]: string },
+  turnContext?: { [k: string]: string },
 ): Message[] {
-  if (process.env.NODE_ENV === 'test') {
-    return messages
-  }
-
-  if (Object.entries(context).length === 0) {
+  const entries = process.env.NODE_ENV === 'test' ? [] : Object.entries(context)
+  if (turnContext) entries.push(...Object.entries(turnContext))
+  if (entries.length === 0) {
     return messages
   }
 
   return [
     createUserMessage({
-      content: `<system-reminder>\nAs you answer the user's questions, you can use the following context:\n${Object.entries(
-        context,
-      )
+      content: `<system-reminder>\nAs you answer the user's questions, you can use the following context:\n${entries
         .map(([key, value]) => `# ${key}\n${value}`)
         .join('\n')}
 

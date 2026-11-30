@@ -13,6 +13,7 @@
   const statusDot = document.getElementById('statusDot')
   const statusEl = document.getElementById('sessionStatusText')
   const usageEl = document.getElementById('usageText')
+  const drawingModeBadge = document.getElementById('drawingModeBadge')
   const permissionModeBadge = document.getElementById('permissionModeBadge')
   const toggleCfgBtn = document.getElementById('toggleCfgBtn')
   const connectBtn = document.getElementById('connectBtn')
@@ -26,6 +27,16 @@
   const maxContextTokensInput = document.getElementById('maxContextTokensInput')
   const apiKeyInput = document.getElementById('apiKeyInput')
   const workspaceInput = document.getElementById('workspaceInput')
+  const sessionSceneInput = document.getElementById('sessionSceneInput')
+  const workspaceTarget = document.getElementById('workspaceTarget')
+  const hardwareSetup = document.getElementById('hardwareSetup')
+  const hardwareDockerContextSelect = document.getElementById('hardwareDockerContextSelect')
+  const hardwareDockerContextStatus = document.getElementById('hardwareDockerContextStatus')
+  const refreshHardwareDockerContextsBtn = document.getElementById('refreshHardwareDockerContextsBtn')
+  const importHardwareZipBtn = document.getElementById('importHardwareZipBtn')
+  const prepareHardwareDockerBtn = document.getElementById('prepareHardwareDockerBtn')
+  const hardwareProjectInfo = document.getElementById('hardwareProjectInfo')
+  const hardwareSetupStatus = document.getElementById('hardwareSetupStatus')
   const permissionModeInput = document.getElementById('permissionModeInput')
   const permissionModeWarning = document.getElementById('permissionModeWarning')
   const dkInput = document.getElementById('dkInput')
@@ -76,6 +87,8 @@
   const PREVIEW_TURN_PAGE_SIZE = 2
   const IME_CONFIRM_GRACE_MS = 100
   const messageNodes = new Map()
+  const runningBashCards = new Map()
+  let bashCardTicker
   let sessionReady = false
   let running = false
   let switchingSession = false
@@ -92,11 +105,18 @@
   let bufferedEvents = null
   let announcedSessionInstanceId = null
   let activeUserId = null
+  let activeScene = 'assistant'
   let previewState = null
   let liveHistoryState = null
   let cachedHistoryItems = []
   let demoSkillsDir = ''
   let activeSkills
+  let hardwareImportMode = false
+  let hardwareProject
+  let hardwareDockerContext = ''
+  let loadingDockerContexts = false
+  let dockerContainer
+  let preparingHardware = false
   let projectActionTrigger = null
   let chatScrollTop = 0
   let projectLookupSequence = 0
@@ -175,12 +195,6 @@
     if (!skills?.length) return
     const invocations = skills.map(skill => `${skill.name}（${skill.trigger === 'explicit' ? '显式' : '模型调用'}）`)
     appendMessage(`skills-${runId}`, 'system', `已调用技能：${invocations.join('、')}`)
-  }
-
-  function renderAppDesign(result, skillRestrictions) {
-    if (result.status !== 'completed' || !result.invokedSkills?.some(skill => skill.name === window.appDiagram?.skillName)) return false
-    if (appendDesignCard(messagesEl, result.runId, { data: result.data, skillRestrictions })) scrollToBottom()
-    return true
   }
 
   function isHostActionData(data) {
@@ -310,7 +324,12 @@
   function appendDesignCard(container, runId, { data, skillRestrictions }) {
     const id = `design-${runId}`
     if (messageNodes.has(id)) return false
-    const card = window.appDiagram.resultCard(data, skillRestrictions)
+    const sessionId = previewState ? previewState.sessionId : activeSessionId
+    const userId = previewState ? previewState.userId : activeUserId ?? undefined
+    const loadCurrent = sessionId?.startsWith('drawing-')
+      ? () => window.agentChat.readProjectDesign({ sessionId, userId })
+      : undefined
+    const card = window.appDiagram.resultCard(data, skillRestrictions, loadCurrent)
     card.id = id
     messageNodes.set(id, card)
     container.append(card)
@@ -403,9 +422,15 @@
     if (empty) empty.remove()
   }
 
-  function showEmptyState(title, subtitle) {
-    messagesEl.innerHTML = ''
+  function clearMessages() {
+    messagesEl.replaceChildren()
     messageNodes.clear()
+    runningBashCards.clear()
+    syncBashCardTicker()
+  }
+
+  function showEmptyState(title, subtitle) {
+    clearMessages()
     const box = document.createElement('div')
     box.className = 'empty-state'
     const h = document.createElement('h3')
@@ -571,13 +596,14 @@
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, streamingTimestamps, skillRestrictions, nextCursor, userId, initialSkills }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, streamingTimestamps, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) window.appDiagram?.close()
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
     activeUserId = userId ?? null
+    activeScene = scene ?? 'assistant'
     const run = sessionState?.activeRun
     sessionReady = sessionState?.lifecycle === 'ready'
     renderPermissionMode(sessionReady && isLiveAccountSelected() ? sessionState.permissionMode : undefined)
@@ -590,8 +616,7 @@
 
     if (!keepPreview || !previewState) {
       previewState = null
-      messagesEl.replaceChildren()
-      messageNodes.clear()
+      clearMessages()
       if (sessionState && !isLiveAccountSelected()) {
         showEmptyState('此用户暂无打开的会话', '可以新建会话，或从左侧选择历史。')
         replaySessionEvents(events)
@@ -606,18 +631,16 @@
       }
       if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
       const lastResult = sessionState?.lastResult
-      if (lastResult) {
-        if (!isHostActionData(lastResult.data)) renderAppDesign(lastResult, skillRestrictions)
-        renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
-      }
+      if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
       if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
       for (const message of run?.assistantMessages ?? []) {
         appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
       }
       for (const tool of run?.activeTools ?? []) {
         const id = `tool-${JSON.stringify([run.runId, tool.toolUseId])}`
-        const activity = history.find(item => item.id === id)?.toolActivity
-        renderToolActivity(activity ?? { id, toolName: tool.toolName, status: 'running' }, tool.progressPreview)
+        if (!messageNodes.has(id)) {
+          renderToolActivity({ id, toolName: tool.toolName, status: 'running', outputPreview: tool.progressPreview })
+        }
       }
       for (const interaction of run?.pendingInteractions ?? []) appendInteractionCard(interaction)
       if (run) renderInvokedSkills(run.runId, run.invokedSkills)
@@ -732,7 +755,11 @@
   const toolTimeFormat = new Intl.DateTimeFormat('zh-CN', {
     hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23',
   })
-  const toolStatusLabels = { running: '执行中', succeeded: '成功', failed: '失败', interrupted: '未收到结束事件' }
+  const toolStatusLabels = {
+    running: '执行中', waiting_approval: '待审批', succeeded: '成功', failed: '失败',
+    timed_out: '已超时', cancelled: '已取消', interrupted: '未收到结束事件',
+  }
+  const BASH_SILENCE_MS = 30_000
 
   function createToolCard() {
     const node = createMessageNode('system')
@@ -756,14 +783,43 @@
     }
     const summary = document.createElement('div')
     summary.className = 'tool-summary'
+    const silence = document.createElement('div')
+    silence.className = 'tool-silence'
+    silence.setAttribute('role', 'status')
+    silence.hidden = true
     const output = document.createElement('pre')
     output.className = 'tool-output'
-    node.append(header, timings, summary, output)
+    node.append(header, timings, summary, silence, output)
     return node
   }
 
-  function renderToolActivity(activity, progressPreview = '') {
-    const { id, toolName, summary, startedAt, finishedAt, durationMs, status } = activity
+  function updateBashCardClock({ activity, node }, now) {
+    const { startedAt, lastOutputAt } = activity
+    const seconds = Math.floor(Math.max(0, now - startedAt) / 1000)
+    node.querySelector('.tool-duration').textContent = `${seconds} 秒`
+    const silence = node.querySelector('.tool-silence')
+    const message = now - (lastOutputAt ?? startedAt) < BASH_SILENCE_MS ? '' : lastOutputAt === undefined
+      ? '命令仍在执行，暂未收到输出'
+      : '命令仍在执行，最近 30 秒未收到新输出'
+    if (silence.textContent !== message) silence.textContent = message
+    silence.hidden = !message
+  }
+
+  function syncBashCardTicker() {
+    if (runningBashCards.size === 0) {
+      clearInterval(bashCardTicker)
+      bashCardTicker = undefined
+    } else if (bashCardTicker === undefined) {
+      bashCardTicker = setInterval(() => {
+        const now = Date.now()
+        for (const card of runningBashCards.values()) updateBashCardClock(card, now)
+      }, 1000)
+    }
+  }
+
+  function renderToolActivity(activity) {
+    const { id, toolName, summary, startedAt, finishedAt, durationMs, outputPreview = '', status } = activity
+    const followMessages = messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 24
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
@@ -778,6 +834,7 @@
       const time = node.querySelector(selector)
       time.textContent = timestamp === undefined ? '—' : toolTimeFormat.format(timestamp)
       if (timestamp !== undefined) time.dateTime = new Date(timestamp).toISOString()
+      else time.removeAttribute('datetime')
     }
     const duration = durationMs === undefined ? '—' : durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(2)} 秒`
     node.querySelector('.tool-duration').textContent = duration
@@ -786,10 +843,25 @@
     detail.textContent = summary ?? ''
     detail.hidden = !summary
     const output = node.querySelector('.tool-output')
-    output.textContent = progressPreview
-    output.hidden = !progressPreview
-    output.scrollTop = output.scrollHeight
-    scrollToBottom()
+    if (output.textContent !== outputPreview) {
+      const previousScrollTop = output.scrollTop
+      const followOutput = output.hidden || output.scrollHeight - output.clientHeight - previousScrollTop < 8
+      output.textContent = outputPreview
+      output.hidden = !outputPreview
+      output.scrollTop = followOutput ? output.scrollHeight : previousScrollTop
+    } else {
+      output.hidden = !outputPreview
+    }
+    if (toolName === 'Bash' && status === 'running' && Number.isFinite(startedAt)) {
+      const card = { activity, node }
+      runningBashCards.set(id, card)
+      updateBashCardClock(card, Date.now())
+    } else {
+      runningBashCards.delete(id)
+      node.querySelector('.tool-silence').hidden = true
+    }
+    syncBashCardTicker()
+    if (followMessages) scrollToBottom()
   }
 
   function appendInteractionCard(interaction) {
@@ -967,19 +1039,115 @@
     scrollToBottom()
   }
 
+  function renderHardwareSetup() {
+    hardwareSetup.hidden = !hardwareImportMode
+    hardwareProjectInfo.textContent = hardwareProject
+      ? `${hardwareProject.name} · ${hardwareProject.profile} · ${hardwareProject.image}`
+      : ''
+    const containerLabel = hardwareImportMode ? dockerContainer?.slice(0, 12) : dockerContainer
+    const locations = [
+      containerLabel ? `Docker 容器 ${containerLabel}` : '',
+      hardwareProject ? `Agent 初始目录 ${hardwareProject.workingDirectory}` : '',
+    ].filter(Boolean)
+    workspaceTarget.hidden = !locations.length
+    workspaceTarget.textContent = locations.join(' · ')
+    if (hardwareImportMode) {
+      workspaceInput.value = hardwareProject?.workspaceRoot ?? ''
+      dkInput.value = hardwareProject?.domainKnowledgeDir ?? ''
+      skillsDirsInput.value = hardwareProject?.skillsDirs.join('\n') ?? ''
+      scanSkillsBtn.disabled = !dockerContainer || !hardwareProject?.skillsDirs.length
+      if (dockerContainer) hardwareSetupStatus.textContent = 'Docker 环境已就绪'
+    }
+    updateControls()
+  }
+
+  function hardwareErrorMessage(error) {
+    return String(error?.message || error).replace(/^Error invoking remote method 'hardware:[^']+': (?:Error: )?/, '')
+  }
+
+  async function refreshHardwareDockerContexts() {
+    if (loadingDockerContexts) return
+    loadingDockerContexts = true
+    hardwareDockerContextStatus.textContent = '正在读取 Docker context…'
+    updateControls()
+    try {
+      const { names, current } = await window.agentChat.listHardwareDockerContexts()
+      hardwareDockerContext = names.includes(hardwareDockerContext) ? hardwareDockerContext : current ?? ''
+      hardwareDockerContextSelect.replaceChildren(new Option('请选择 Docker context', ''), ...names.map(name => new Option(name, name)))
+      hardwareDockerContextSelect.value = hardwareDockerContext
+      hardwareDockerContextStatus.textContent = names.length ? '' : '未找到 Docker context'
+    } catch (error) {
+      hardwareDockerContextStatus.textContent = `读取 Docker context 失败。 ${hardwareErrorMessage(error)}`
+    } finally {
+      loadingDockerContexts = false
+      updateControls()
+    }
+  }
+
+  refreshHardwareDockerContextsBtn.onclick = () => { void refreshHardwareDockerContexts() }
+  hardwareDockerContextSelect.onchange = () => {
+    hardwareDockerContext = hardwareDockerContextSelect.value
+    if (hardwareProject && !dockerContainer) hardwareSetupStatus.textContent = '项目已导入。请准备 Docker。'
+    updateControls()
+  }
+
+  async function setupHardware(message, action) {
+    if (preparingHardware) return
+    preparingHardware = true
+    hardwareSetupStatus.textContent = message
+    updateControls()
+    try {
+      await action()
+    } catch (error) {
+      hardwareSetupStatus.textContent = hardwareErrorMessage(error)
+    } finally {
+      preparingHardware = false
+      renderHardwareSetup()
+    }
+  }
+
+  importHardwareZipBtn.onclick = () => {
+    void setupHardware('正在选择并导入 ZIP…', async () => {
+      const imported = await window.agentChat.importHardwareZip()
+      if (imported) hardwareProject = imported
+      hardwareSetupStatus.textContent = imported ? '项目已导入。请确认镜像后准备 Docker。' : ''
+    })
+  }
+
+  prepareHardwareDockerBtn.onclick = () => {
+    void setupHardware('正在启动容器并检查开发环境…', async () => {
+      const ready = await window.agentChat.prepareHardwareDocker(hardwareDockerContext)
+      dockerContainer = ready.containerId
+      hardwareDockerContext = ready.context
+      setStatus('Docker 环境已就绪，可以启动会话', 'idle')
+      void refreshHistoryBar()
+    })
+  }
+
   function updateControls() {
     const liveAccountSelected = isLiveAccountSelected()
+    const sceneVisible = sessionReady && liveAccountSelected && !previewState
+    const drawingActive = sceneVisible && activeScene === 'drawing'
+    const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
     sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
-    skillControls.hidden = !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
-    skillSelect.disabled = sendBtn.disabled || skillSelect.options.length < 2
+    drawingModeBadge.hidden = !drawingActive && !developmentActive
+    drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '项目绘图'
+    skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
+    skillSelect.disabled = drawingActive || sendBtn.disabled || skillSelect.options.length < 2
     skillArgsInput.disabled = skillSelect.disabled
     cancelBtn.disabled = !running
     if (newSessionBtn) newSessionBtn.disabled = switchingSession || running
-    connectBtn.disabled = startFromSettingsBtn.disabled = switchingSession || running
+    connectBtn.disabled = switchingSession || running || preparingHardware
+    startFromSettingsBtn.disabled = connectBtn.disabled || (hardwareImportMode && !dockerContainer)
+    importHardwareZipBtn.disabled = preparingHardware || Boolean(dockerContainer)
+    hardwareDockerContextSelect.disabled = importHardwareZipBtn.disabled || loadingDockerContexts
+    refreshHardwareDockerContextsBtn.disabled = hardwareDockerContextSelect.disabled
+    prepareHardwareDockerBtn.disabled = importHardwareZipBtn.disabled || loadingDockerContexts || !hardwareProject || !hardwareDockerContext
     userSelect.disabled = addUserBtn.disabled = switchingSession || running
     removeUserBtn.disabled = userSelect.disabled || !currentUserId()
     addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
     permissionModeInput.disabled = switchingSession
+    sessionSceneInput.disabled = switchingSession || workspaceInput.readOnly
   }
 
   function applyLiveEvent(ev) {
@@ -1010,6 +1178,9 @@
         updateControls()
       }
       return
+    }
+    if (!previewState) {
+      for (const activity of ev.toolActivities ?? []) renderToolActivity(activity)
     }
     switch (ev.type) {
       case 'session.state':
@@ -1063,17 +1234,6 @@
           }
         }
         break
-      case 'tool.started':
-      case 'tool.completed':
-        if (!previewState && ev.toolActivities) renderToolActivity(ev.toolActivities[0])
-        break
-      case 'tool.progress': {
-        if (previewState || !ev.toolActivities) break
-        const [activity] = ev.toolActivities
-        const previous = messageNodes.get(activity.id)?.querySelector('.tool-output')?.textContent ?? ''
-        renderToolActivity(activity, (previous + ev.outputDelta).slice(-1000))
-        break
-      }
       case 'context.domain_knowledge':
         if (previewState) break
         appendMessage(
@@ -1105,7 +1265,6 @@
         running = false
         statusHintText = ''
         if (!previewState) {
-          for (const activity of ev.toolActivities ?? []) renderToolActivity(activity)
           setStatus(
             `当前会话 #${activeSessionId ? activeSessionId.slice(0, 8) : ''}${activeUserId !== null ? ` (${activeUserId})` : ''} · 上轮: ${ev.result.status}`,
             ev.result.status === 'completed' ? 'ready' : 'error',
@@ -1119,7 +1278,11 @@
             )
           } else if (isHostActionData(ev.result.data)) {
             if (appendHostActions(messagesEl, ev.runId, ev.hostActions)) scrollToBottom()
-          } else if (!renderAppDesign(ev.result, ev.skillRestrictions) && (ev.result.data !== undefined || ev.result.files.length > 0)) {
+          } else if (ev.diagram) {
+            if (appendDesignCard(messagesEl, ev.runId, ev.diagram)) scrollToBottom()
+          } else if (ev.diagramError) {
+            appendMessage(`design-error-${ev.runId}`, 'system', ev.diagramError)
+          } else if (ev.result.data !== undefined || ev.result.files.length > 0) {
             appendMessage(
               `res-${ev.runId}`,
               'system',
@@ -1230,7 +1393,11 @@
   }
 
   async function configureLiveSession(sessionId, userId) {
-    if (switchingSession || running) return
+    if (switchingSession || running || preparingHardware) return
+    if (hardwareImportMode && !dockerContainer) {
+      setDrawerOpen(true)
+      return
+    }
     const resuming = sessionId !== undefined
     const persistence = resuming ? 'resume_only' : ephemeralCheckbox?.checked ? 'disabled' : 'create_or_resume'
     const permissionMode = permissionModeInput.value
@@ -1252,6 +1419,7 @@
         workspaceRoot: workspaceInput.value,
         domainKnowledgeDir: dkInput.value,
         skillsDirs: getSkillsDirs(),
+        scene: resuming ? undefined : sessionSceneInput.value,
         sessionId,
         userId,
         permissionMode,
@@ -1262,6 +1430,7 @@
         apiKeyInput.value = ''
         apiKeyInput.placeholder = '已保存 (' + view.savedApiKeyMask + ')，留空即沿用'
       }
+      if (view.scene === 'drawing') workspaceInput.value = view.workspaceRoot
       const state = view.sessionState
       const shortId = state.sessionId.slice(0, 8)
       const account = userId ?? '默认空间'
@@ -1283,6 +1452,9 @@
             : persistence === 'disabled' ? '本次为临时会话，可直接在下方输入消息。'
               : '账户空间：' + account + ' · 对话将自动持久化到历史列表。',
         )
+      }
+      if (!resuming && hardwareProject?.exampleTask && !promptInput.value.trim()) {
+        promptInput.value = hardwareProject.exampleTask
       }
       void refreshHistoryBar()
       promptInput.focus()
@@ -1485,8 +1657,7 @@
         limitTurns: PREVIEW_TURN_PAGE_SIZE,
       })
       if (previewOp !== previewOpSeq || switchingSession || running || instanceId !== activeSessionInstanceId) return
-      messagesEl.innerHTML = ''
-      messageNodes.clear()
+      clearMessages()
       previewState = {
         sessionId,
         userId: scopeUserId,
@@ -1598,7 +1769,8 @@
     const text = promptInput.value.trim()
     if (!text || sendBtn.disabled) return
     const instanceId = activeSessionInstanceId
-    const skill = skillSelect.value ? { name: skillSelect.value, args: skillArgsInput.value || undefined } : undefined
+    const skill = activeScene !== 'drawing' && skillSelect.value
+      ? { name: skillSelect.value, args: skillArgsInput.value || undefined } : undefined
     promptInput.value = ''
     running = true
     updateControls()
@@ -1665,18 +1837,29 @@
     maxContextTokensInput.placeholder = String(boot.defaults.maxContextTokens)
     maxContextTokensInput.value = boot.defaults.savedMaxContextTokens ?? ''
     workspaceInput.value = boot.defaults.workspaceRoot
-    workspaceInput.readOnly = Boolean(boot.defaults.dockerContainer)
+    hardwareImportMode = Boolean(boot.defaults.hardwareImportMode)
+    hardwareProject = boot.defaults.hardwareProject
+    hardwareDockerContext = boot.defaults.hardwareDockerContext ?? ''
+    dockerContainer = boot.defaults.dockerContainer
+    workspaceInput.readOnly = hardwareImportMode || Boolean(dockerContainer)
+    dkInput.readOnly = skillsDirsInput.readOnly = hardwareImportMode
     dkInput.value = boot.defaults.domainKnowledgeDir
     skillsDirsInput.value = boot.defaults.skillsDirs.join('\n')
     demoSkillsDir = boot.defaults.demoSkillsDir
     demoSkillsBtn.hidden = !demoSkillsDir
 
-    const workspaceTarget = document.getElementById('workspaceTarget')
-    workspaceTarget.hidden = !boot.defaults.dockerContainer
-    if (boot.defaults.dockerContainer) {
-      workspaceTarget.textContent = `Docker 容器 ${boot.defaults.dockerContainer}`
+    renderHardwareSetup()
+    if (hardwareImportMode) void refreshHardwareDockerContexts()
+    if (workspaceInput.readOnly) {
       dkInput.placeholder = '容器内绝对路径，留空不加载'
+      for (const option of sessionSceneInput.options) {
+        option.hidden = option.disabled = option.value !== boot.defaults.scene
+      }
+      document.getElementById('sessionSceneHint').textContent = hardwareImportMode
+        ? '导入项目并准备 Docker 后启动技能开发会话。'
+        : '按 Docker 配置使用容器工作区和技能目录。'
     }
+    sessionSceneInput.value = boot.defaults.scene
 
     if (modeBadge) {
       modeBadge.textContent = boot.defaults.mockMode ? 'Mock 模式' : '真实模型'
@@ -1690,9 +1873,11 @@
     }
 
     const hasReadyKey = boot.defaults.mockMode || boot.defaults.hasSavedApiKey || boot.defaults.hasPresetKey
-    setDrawerOpen(!hasReadyKey && !boot.sessionState)
+    setDrawerOpen((!hasReadyKey || (hardwareImportMode && !dockerContainer)) && !boot.sessionState)
 
-    if (boot.defaults.mockMode) {
+    if (hardwareImportMode && !dockerContainer) {
+      setStatus('请导入硬件项目 ZIP 并准备 Docker', 'idle')
+    } else if (boot.defaults.mockMode) {
       setStatus('Mock 模式就绪：点击「+ 新建会话」或选择左侧历史', 'idle')
     } else if (boot.defaults.hasSavedApiKey || boot.defaults.hasPresetKey) {
       setStatus('已加载模型配置：点击「+ 新建会话」开始，或选择左侧历史', 'idle')

@@ -4,6 +4,7 @@ import { errorMessage } from '../utils/errors.js'
 import { createThreadState, disposeThreadState } from '../bootstrap/state.js'
 import { runInThread, setThreadSessionId, clearThreadSessionId } from '../bootstrap/threadContext.js'
 import { AppServerNormalizer } from './appServerNormalizer.js'
+import { formatInterruptedRequests, retainInterruptedRequest, TurnToolEvidence, type InterruptedRequest } from './interruptedTurnEvidence.js'
 import { validateModeFromEnv, validateServerEvent } from './appServerEventValidation.js'
 import { logResultErrorDiagnostic, logTurnFailureDiagnostic } from './appServerResultDiagnostic.js'
 import { drainSdkEventsForThread } from '../utils/sdkEventQueue.js'
@@ -114,6 +115,7 @@ export type TurnRunner = (input: {
   skill?: string
   skillArgs?: string
   abortController: AbortController
+  interruptedTurnContext?: string
 }) => AsyncIterable<TurnEvent>
 
 interface ActiveTurnState {
@@ -138,6 +140,7 @@ interface ThreadRuntime {
   disablePersistence: boolean
   logId?: string
   journalPersistenceFailed?: boolean
+  interruptedRequests?: InterruptedRequest[]
   /**
    * 本 thread 当前在飞 turn 的 drain promise（每轮 turn/send 重建）。thread/stop 必须 abort 后 await 它再
    * disposeThreadState——否则 turn 收尾期内核 accessor 找不到已删的 thread State 会回落 GLOBAL_STATE 污染全局
@@ -923,6 +926,8 @@ export async function runAppServerDispatch(
             let rawResultErrorText: string | undefined
             let sawCompactBoundary = false
             let persistenceFailureMessage: string | undefined
+            const modelApiKey = getDirectProviderThreadState(threadId)?.modelConfig?.apiKey ?? ''
+            const toolEvidence = directMode ? new TurnToolEvidence(modelApiKey) : undefined
 
             const emitNormalized = (ev: Record<string, unknown>): void => {
               if (rt.normalizer === undefined) return
@@ -957,11 +962,13 @@ export async function runAppServerDispatch(
                   pendingResultEvent = typedEv as typeof pendingResultEvent
                   continue
                 }
+                if (typedEv.type === 'tool_use') toolEvidence?.recordCall(typedEv)
                 if (directMode && typedEv.type === 'tool_result') {
                   const execMeta = consumeDirectProviderToolExecution(threadId, typedEv.toolUseId)
                   if (execMeta !== undefined) {
                     typedEv.execution = execMeta
                   }
+                  toolEvidence?.recordResult(typedEv, ev.type === 'user' ? ev.tool_use_result : undefined)
                 }
                 if (isDirectPersisted && typedEv.type === 'assistant_text') {
                   const persistRes = options.onRecordAssistantMessage?.(threadId, runId, typedEv.messageId, typedEv.text)
@@ -988,7 +995,10 @@ export async function runAppServerDispatch(
                 })
               }
               rt.normalizer.resetForNewTurn(runId)
-              for await (const ev of runTurn({ threadId, text, images, messageId, skill, skillArgs, abortController: rt.abortController })) {
+              for await (const ev of runTurn({
+                threadId, text, images, messageId, skill, skillArgs, abortController: rt.abortController,
+                interruptedTurnContext: rt.interruptedRequests && formatInterruptedRequests(rt.interruptedRequests),
+              })) {
                 flushThreadSdkEvents()
                 logResultErrorDiagnostic(threadId, ev as Record<string, unknown>)
                 emitNormalized(ev as Record<string, unknown>)
@@ -1076,6 +1086,13 @@ export async function runAppServerDispatch(
                 if (finalizeRes?.persistenceFailed || rt.journalPersistenceFailed) {
                   rt.journalPersistenceFailed = true
                   persistenceFailureMessage ??= finalizeRes?.persistenceError ?? 'Session persistence failed'
+                } else if (terminalStatus === 'completed') {
+                  rt.interruptedRequests = undefined
+                } else if (terminalStatus === 'failed' && toolEvidence &&
+                  (terminalErrorCode === 'model_timeout' || terminalErrorCode === 'stream_interrupted')) {
+                  rt.interruptedRequests = retainInterruptedRequest(
+                    rt.interruptedRequests, text, toolEvidence.snapshot(), modelApiKey,
+                  )
                 }
               }
 

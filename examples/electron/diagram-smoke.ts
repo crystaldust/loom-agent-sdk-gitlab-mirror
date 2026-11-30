@@ -1,22 +1,42 @@
-import { app, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { app, clipboard, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { APP_DESIGN_SKILL, skillLevels } from './app-design'
-import { mockAppDesign } from './diagram-mock'
+import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
+import {
+  mockAppDesign, mockAppDesignRevisionPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
+  mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt, mockInvalidAppDesignPrompt,
+} from './diagram-mock'
+
+const legacyAppDesign = {
+  kind: 'app-design',
+  schemaVersion: 1,
+  title: mockAppDesign.title,
+  workflow: {
+    nodes: mockAppDesign.workflow.nodes.map(({ id, data }) => ({ id, ...data })),
+    edges: mockAppDesign.workflow.edges.map(({ label, ...edge }) => ({ ...edge, condition: label })),
+  },
+  systemDesign: {
+    skills: mockAppDesign.systemDesign.nodes.map(({ id, data }) => ({
+      id, ...data, componentSkillIds: mockAppDesign.systemDesign.edges.filter(edge => edge.source === id).map(edge => edge.target),
+    })),
+  },
+}
 
 export async function checkDiagramDemo(window: BrowserWindow, closeSession: () => Promise<void>): Promise<void> {
+  await checkModuleGrouping(window)
   const catalogDirectory = join(app.getPath('userData'), 'diagram-smoke-catalog')
   mkdirSync(catalogDirectory, { recursive: true })
   writeFileSync(join(catalogDirectory, 'README.md'), '# Diagram smoke catalog\n')
-  const skillsByLevel = Object.fromEntries(skillLevels.map(level => [level, mockAppDesign.systemDesign.skills
+  const skillsByLevel = Object.fromEntries(skillLevels.map(level => [level, legacyAppDesign.systemDesign.skills
     .filter(skill => skill.level === level)
     .map(skill => ({
       id: skill.id, availability: skill.id === 'find-team' ? 'unavailable' : 'available',
       composition: { componentSkillIds: skill.componentSkillIds },
     }))]))
-  writeFileSync(join(catalogDirectory, 'cethik_skills_cascade.json'), JSON.stringify({
-    deviceModels: [], exampleDevices: [], platform: { skillsByLevel },
-  }))
+  const filename = 'cethik_skills_cascade.json'
+  const catalog = JSON.parse(readFileSync(join(__dirname, '..', 'domainKnowledge', filename), 'utf8'))
+  writeFileSync(join(catalogDirectory, filename), JSON.stringify({ ...catalog, platform: { skillsByLevel } }))
   const savedPngs: string[] = []
   const getPath = app.getPath
   app.getPath = (name) => {
@@ -36,7 +56,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
     savedPngs.push(filePath)
     return { canceled: false, filePath }
   }
-  const { sessionId, runId } = await window.webContents.executeJavaScript(`
+  const { sessionId, userId, runId, revisedRunId, designPath } = await window.webContents.executeJavaScript(`
     (async () => {
       const workflow = ${JSON.stringify(mockAppDesign.workflow)};
       const skillName = ${JSON.stringify(APP_DESIGN_SKILL)};
@@ -45,7 +65,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       const waitFor = async (check, label) => {
         const deadline = Date.now() + 10000;
         while (!await check()) {
-          if (Date.now() > deadline) throw new Error('Timed out: ' + label + ' ' + (node('diagramPanel').textContent || ''));
+          if (Date.now() > deadline) throw new Error('Timed out: ' + label + ' ' + node('messages').textContent.slice(-500));
           await new Promise(resolve => setTimeout(resolve, 25));
         }
       };
@@ -64,7 +84,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       node('sendBtn').click();
 
       await waitFor(() => findButton(node('messages'), '查看流程图'), 'design result');
-      const toolCard = node('messages').querySelector('[data-tool-status="succeeded"]');
+      const toolCard = [...node('messages').querySelectorAll('[data-tool-status="succeeded"]')]
+        .find(card => card.querySelector('.tool-name')?.textContent === 'submit_result');
       if (toolCard?.querySelector('.tool-name')?.textContent !== 'submit_result'
         || !toolCard.querySelector('.tool-summary')?.textContent.includes('提交成果')
         || !toolCard.querySelector('time.tool-start[datetime]') || !toolCard.querySelector('time.tool-end[datetime]')
@@ -72,8 +93,14 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         throw new Error('Missing operation summary or timestamps on the completed tool card');
       }
       const state = await window.agentChat.getState();
+      const designFile = state.lastResult?.files?.[0];
+      const firstDesign = (await window.agentChat.bootstrap()).history
+        .find(item => item.runId === state.lastResult.runId && item.diagram)?.diagram.data;
       if (!state.lastResult?.invokedSkills.some(skill => skill.name === skillName && skill.trigger === 'explicit')
-        || state.lastResult.data?.kind !== 'app-design') throw new Error('Missing structured result from explicit design skill');
+        || state.lastResult.data !== undefined || state.lastResult.files.length !== 1
+        || designFile?.name !== 'app-design.json' || firstDesign?.schemaVersion !== 2 || 'reactFlow' in firstDesign) {
+        throw new Error('The first design must deliver one v2 file consumed by Electron');
+      }
 
       const modal = node('diagramDialog');
       findButton(node('messages'), '查看流程图').click();
@@ -171,7 +198,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       findButton(modal, '查看绘图数据').click();
       const workflowExport = JSON.parse(await readDiagramData('React Flow JSON'));
       const exportedTask = workflowExport.nodes.find(node => node.id === 'dispatch');
-      if (exportedTask?.data.restriction !== 'blocked' || !exportedTask.style.border.includes('dashed')) {
+      if (exportedTask?.data.restriction !== 'blocked' || !exportedTask.style.border.includes('dashed')
+        || exportedTask.data.skillIds?.[0] !== 'dispatch') {
         throw new Error('Workflow export lost the restricted skill marking');
       }
       if (workflowExport.nodes.length !== workflow.nodes.length || workflowExport.edges.length !== workflow.edges.length
@@ -182,9 +210,9 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
           && edge.sourceHandle === null && edge.targetHandle === null)) {
         throw new Error('Horizontal workflow export lost positions, ports or routes');
       }
-      findButton(modal, 'Agent 原始 JSON').click();
-      if (JSON.stringify(JSON.parse(await readDiagramData('Agent 原始 JSON'))) !== JSON.stringify(state.lastResult.data)) {
-        throw new Error('Agent result was changed before export');
+      findButton(modal, '设计 JSON').click();
+      if (JSON.stringify(JSON.parse(await readDiagramData('设计 JSON'))) !== JSON.stringify(firstDesign)) {
+        throw new Error('The saved design did not retain the native graphs and the original coordinates');
       }
       findButton(modal, 'Playground JSX').click();
       const workflowJsx = await readDiagramData('Playground JSX');
@@ -203,8 +231,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       findButton(modal, '系统概要设计').click();
       findButton(modal, '纵向布局').click();
       await waitFor(() => modal.querySelector('[data-kind="business"]') && modal.querySelector('[data-kind="basic"]')
-        && graphNodes().length === ${mockAppDesign.systemDesign.skills.length}
-        && graphEdges().length === ${mockAppDesign.systemDesign.skills.reduce((count, skill) => count + (skill.componentSkillIds?.length ?? 0), 0)},
+        && graphNodes().length === ${mockAppDesign.systemDesign.nodes.length + 1}
+        && graphEdges().length === ${mockAppDesign.systemDesign.edges.length},
       'skill hierarchy');
       assertRestriction('find-team', 'unavailable', 'solid');
       for (const id of ['pick-team', 'dispatch']) {
@@ -215,14 +243,17 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         throw new Error('Restriction leaked into the unrelated branch');
       }
       const boot = await window.agentChat.bootstrap();
-      if (boot.skillRestrictions?.['find-team'] !== 'unavailable' || boot.skillRestrictions?.dispatch !== 'blocked') {
+      const skillRestrictions = boot.history.find(item => item.runId === state.lastResult.runId && item.diagram)?.diagram.skillRestrictions;
+      if (skillRestrictions?.['find-team'] !== 'unavailable' || skillRestrictions?.dispatch !== 'blocked') {
         throw new Error('Missing skill restrictions in the window reload snapshot');
       }
       findButton(modal, '查看绘图数据').click();
       const overviewExport = JSON.parse(await readDiagramData('React Flow JSON'));
       const exportedSkills = new Map(overviewExport.nodes.map(node => [node.id, node]));
-      if (overviewExport.nodes.length !== ${mockAppDesign.systemDesign.skills.length}
-        || exportedSkills.get('find-team')?.data.restriction !== 'unavailable'
+      const unassignedFrame = overviewExport.nodes.find(node => node.type === 'group' && node.data.label === '');
+      if (overviewExport.nodes.length !== ${mockAppDesign.systemDesign.nodes.length + 1} || !unassignedFrame
+        || exportedSkills.get('find-team')?.parentId !== unassignedFrame.id
+        || exportedSkills.get('find-team')?.data.restriction !== 'unavailable' || exportedSkills.get('find-team').data.level !== 'basic'
         || !exportedSkills.get('pick-team')?.style.border.includes('dashed')
         || exportedSkills.get('repair-intake')?.data.restriction) {
         throw new Error('Overview export lost skill restrictions or applied them to unrelated nodes');
@@ -234,14 +265,14 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         throw new Error('Mermaid overview lost a skill level, dependency or restriction');
       }
       findButton(modal, '返回绘图').click();
-      const workflowWithUnavailableSkill = structuredClone(state.lastResult.data);
-      workflowWithUnavailableSkill.workflow.nodes.find(node => node.id === 'collect').skillIds = ['dispatch', 'find-team'];
-      findButton(window.appDiagram.resultCard(workflowWithUnavailableSkill, boot.skillRestrictions), '查看流程图').click();
+      const workflowWithUnavailableSkill = structuredClone(firstDesign);
+      workflowWithUnavailableSkill.workflow.nodes.find(node => node.id === 'collect').data.skillIds = ['dispatch', 'find-team'];
+      findButton(window.appDiagram.resultCard(workflowWithUnavailableSkill, skillRestrictions), '查看流程图').click();
       await waitFor(workflowReady, 'workflow with an unavailable skill');
       assertRestriction('collect', 'unavailable', 'solid');
       assertRestriction('dispatch', 'blocked', 'dashed');
 
-      const validDesign = structuredClone(state.lastResult.data);
+      const validDesign = structuredClone(firstDesign);
       validDesign.workflow.edges[0].target = 'missing';
       const errorCard = window.appDiagram.resultCard(validDesign);
       if (errorCard.getAttribute('role') !== 'alert' || errorCard.querySelector('button')) {
@@ -249,7 +280,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       }
 
       const branchEnds = ['crowd', 'injury', 'water'];
-      const historicalDesign = { ...state.lastResult.data, workflow: {
+      const historicalDesign = { ...${JSON.stringify(legacyAppDesign)}, workflow: {
         nodes: [
           { id: 'start', kind: 'start', label: '开始巡检' },
           { id: 'incident', kind: 'decision', label: '判断告警类型' },
@@ -269,9 +300,42 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       }
       node('closeDiagramBtn').click();
       if (modal.open) throw new Error('Design dialog did not close');
+
+      const sendDesignFollowUp = async text => {
+        if (select.value) throw new Error('The follow-up must use the default skill selection');
+        const previousRunId = (await window.agentChat.getState()).lastResult.runId;
+        node('promptInput').value = text;
+        node('sendBtn').click();
+        let result;
+        await waitFor(async () => {
+          result = (await window.agentChat.getState()).lastResult;
+          return result && result.runId !== previousRunId && !node('sendBtn').disabled;
+        }, 'follow-up result');
+        if (result.status !== 'completed' || result.data?.kind !== 'app-design' || result.invokedSkills.length !== 0) {
+          throw new Error('Expected a successful app-design submission without a skill invocation');
+        }
+        return result;
+      };
+
+      const revision = await sendDesignFollowUp(${JSON.stringify(mockAppDesignRevisionPrompt)});
+      const revisedCard = node('design-' + revision.runId);
+      if (!revisedCard || !findButton(revisedCard, '查看系统概要设计') || modal.open) {
+        throw new Error('The design revision did not add both view buttons without opening the dialog');
+      }
+      findButton(revisedCard, '查看流程图').click();
+      await waitFor(() => diagramNode('record-result')?.textContent.includes('记录派单结果'), 'revised workflow');
+      node('closeDiagramBtn').click();
+
+      const invalid = await sendDesignFollowUp(${JSON.stringify(mockInvalidAppDesignPrompt)});
+      if (node('design-' + invalid.runId) || !node('messages').textContent.includes('流程边 finish 引用了不存在的节点')
+        || !findButton(revisedCard, '查看流程图')) {
+        throw new Error('An invalid revision must report its cause and leave the last valid design available');
+      }
+
       await window.agentChat.run('第一条普通续聊消息');
       await window.agentChat.run('第二条普通续聊消息');
-      return { sessionId: state.sessionId, runId: state.lastResult.runId };
+      return { sessionId: state.sessionId, userId: boot.userId, runId: state.lastResult.runId,
+        revisedRunId: revision.runId, designPath: designFile.path };
     })()
   `).finally(() => {
     app.getPath = getPath
@@ -299,12 +363,32 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
   }
 
   await closeSession()
+  const workspaceDesign = JSON.parse(readFileSync(designPath, 'utf8'))
+  if (workspaceDesign.schemaVersion !== 2 || workspaceDesign.title !== mockAppDesign.title) {
+    throw new Error('The submitted workspace file does not contain the original v2 design')
+  }
+  const savedWorkspaceTitle = '在工作区手动保存的设计标题'
+  writeFileSync(designPath, JSON.stringify({ ...workspaceDesign, title: savedWorkspaceTitle }))
+  const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
+  const resultFile = join(app.getPath('userData'), 'diagram-results', userId === undefined ? 'default' : hash(userId), hash(sessionId), `${hash(runId)}.json`)
+  const savedResult = JSON.parse(readFileSync(resultFile, 'utf8'))
+  const legacyLayout = (graph: AppDesign[DiagramView]) => ({
+    ...graph, nodes: graph.nodes.map(({ data, ...node }) => ({ ...node, data: { label: data.label } })),
+  })
+  const oldWorkflowLayout = legacyLayout(mockAppDesign.workflow)
+  oldWorkflowLayout.nodes[0].position = { x: 17, y: 29 }
+  writeFileSync(resultFile, JSON.stringify({
+    ...savedResult,
+    data: { ...legacyAppDesign, reactFlow: { workflow: oldWorkflowLayout, systemDesign: legacyLayout(mockAppDesign.systemDesign) } },
+  }))
   await window.loadFile(join(__dirname, 'index.html'))
   await window.webContents.executeJavaScript(`
     (async () => {
       const sessionId = ${JSON.stringify(sessionId)};
       const designId = ${JSON.stringify(`design-${runId}`)};
       const design = () => document.getElementById(designId);
+      const revisedId = ${JSON.stringify(`design-${revisedRunId}`)};
+      const revisedDesign = () => document.getElementById(revisedId);
       const click = (parent, text) => [...parent.querySelectorAll('button')].find(button => button.textContent === text).click();
       const waitFor = async check => {
         const deadline = Date.now() + 8000;
@@ -320,15 +404,28 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         .find(card => card.title.includes(sessionId) && !card.querySelector('button').disabled));
       card.click();
       const banner = await waitFor(() => document.querySelector('.preview-banner'));
-      if (design()) throw new Error('Earlier design appeared before its history page loaded');
+      if (design() || revisedDesign()) throw new Error('Earlier design appeared before its history page loaded');
       click(banner, '加载更早轮次');
-      await waitFor(design);
+      await waitFor(revisedDesign);
       click(document.querySelector('.preview-banner'), '继续该会话');
-      await waitFor(() => !document.querySelector('.preview-banner') && !document.getElementById('sendBtn').disabled && design());
+      await waitFor(() => !document.querySelector('.preview-banner') && !document.getElementById('sendBtn').disabled && design() && revisedDesign());
       const state = await window.agentChat.getState();
       if (state.sessionId !== sessionId || state.persistence.mode !== 'resume_only' || state.lastResult) {
         throw new Error('Diagram history check did not use a fresh resumed session');
       }
+      const { history } = await window.agentChat.bootstrap();
+      const current = document.getElementById('design-workspace');
+      if (history.find(item => item.id === 'design-workspace')?.diagram?.data?.title !== ${JSON.stringify(savedWorkspaceTitle)}
+        || !current?.textContent.includes(${JSON.stringify(savedWorkspaceTitle)})) {
+        throw new Error('Opening the workspace did not load its current design file');
+      }
+      const migrated = history.find(item => item.id === designId)?.diagram?.data;
+      if (migrated?.schemaVersion !== 2 || migrated.systemDesign.nodes.length !== ${mockAppDesign.systemDesign.nodes.length}
+        || migrated.workflow.nodes[0].position.x !== 17 || migrated.workflow.nodes[0].position.y !== 29
+        || 'reactFlow' in migrated) {
+        throw new Error('A saved v1 design was not migrated to native React Flow graphs');
+      }
+      if (design().querySelectorAll('button').length !== 2) throw new Error('The restored card should only show two view buttons');
       click(design(), '查看流程图');
       await waitFor(() => document.querySelector('#diagramPanel [data-id="dispatch"] [data-status="blocked"]'));
       const panel = document.getElementById('diagramPanel');
@@ -340,7 +437,381 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       click(design(), '查看系统概要设计');
       await waitFor(() => document.querySelector('#diagramPanel [data-status="unavailable"]'));
       document.getElementById('closeDiagramBtn').click();
+      click(revisedDesign(), '查看流程图');
+      await waitFor(() => document.querySelector('#diagramPanel [data-id="record-result"]'));
+      document.getElementById('closeDiagramBtn').click();
     })()
   `)
+
+  const copied: unknown[] = []
+  const writeClipboard = clipboard.writeText
+  clipboard.writeText = (value) => { copied.push(JSON.parse(value)) }
+  const displayed = await window.webContents.executeJavaScript(`
+    (async () => {
+      const node = id => document.getElementById(id);
+      const button = (element, text) => [...element.querySelectorAll('button')].find(item => item.textContent === text);
+      const waitFor = async check => {
+        const deadline = Date.now() + 10000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error('Catalog design did not render');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      };
+      const result = await window.agentChat.run(${JSON.stringify(mockCatalogDesignPrompt)});
+      const direct = result.data;
+      if (result.status !== 'completed' || direct?.schemaVersion !== 2 || 'reactFlow' in direct || node('diagramDialog').open) {
+        throw new Error('Agent React Flow JSON was not delivered with the design');
+      }
+      const cardId = 'design-' + result.runId;
+      await waitFor(() => node(cardId));
+      const card = node(cardId);
+      const { sessionState, userId } = await window.agentChat.bootstrap();
+      const page = await window.agentChat.getSessionMessages({ sessionId: sessionState.sessionId, userId, limitTurns: 1 });
+      if (JSON.stringify(page.turns[0]?.diagram?.data) !== JSON.stringify(direct)) {
+        throw new Error('The saved design lost the directly submitted React Flow graphs');
+      }
+      const source = page.turns[0].diagram.data.systemDesign.nodes.find(
+        item => item.id === 'UAV-OBSERVE.composite.stationary-observation',
+      )?.data;
+      if (source?.skillId !== 'UAV-OBSERVE.composite.stationary-observation' || source?.deviceId !== 'example-observation'
+        || source?.module !== 'example-observation'
+        || source?.modelId !== 'UAV-OBSERVE' || source?.declaredAvailability !== 'available'
+        || source?.effectiveAvailability !== 'unavailable' || source?.blocked !== true) {
+        throw new Error('The stored React Flow graph lost its custom node metadata');
+      }
+
+      if (card.querySelectorAll('button').length !== 2) {
+        throw new Error('The new design card should only show two view buttons');
+      }
+      const panel = node('diagramPanel');
+      const graphNode = id => panel.querySelector('[data-id="' + id + '"] .diagram-node');
+      const readAndCopyGraph = async () => {
+        button(panel, '查看绘图数据').click();
+        const field = () => panel.querySelector('textarea[aria-label="React Flow JSON"]');
+        await waitFor(() => field()?.value);
+        button(panel, '复制').click();
+        await waitFor(() => panel.querySelector('.diagram-copy-data [role="status"]')?.textContent === '已复制');
+        return JSON.parse(field().value);
+      };
+      button(card, '查看流程图').click();
+      await waitFor(() => graphNode('measure')?.dataset.status === 'missing');
+      if (!graphNode('observe')?.textContent.includes('观测型无人机') || graphNode('observe').dataset.status
+        || !graphNode('measure').textContent.includes('能力缺失')) {
+        throw new Error('The workflow did not show the catalog hardware assignment and the separate capability gap');
+      }
+      const workflow = await readAndCopyGraph();
+      node('closeDiagramBtn').click();
+      button(card, '查看系统概要设计').click();
+      await waitFor(() => graphNode('gap.thermal-sensor')?.dataset.status === 'missing');
+      if (graphNode('temperature-measurement')?.dataset.status !== 'missing'
+        || !graphNode('gap.thermal-sensor').title.includes('红外测温')
+        || !graphNode('inspection')?.textContent.includes('能力缺失')) {
+        throw new Error('The system design lost the missing capability or its dependency chain');
+      }
+      const systemDesign = await readAndCopyGraph();
+      node('closeDiagramBtn').click();
+      if (workflow.nodes.find(item => item.id === 'observe')?.data.module !== 'example-observation'
+        || systemDesign.nodes.find(item => item.id === 'UAV-OBSERVE.basic.takeoff')?.data.module !== 'example-observation'
+        || 'module' in systemDesign.nodes.find(item => item.id === 'gap.thermal-sensor').data) {
+        throw new Error('React Flow exports must preserve verified modules and leave unassigned nodes without a module');
+      }
+      const bad = structuredClone(result.data);
+      bad.systemDesign.edges[0].target = 'gap.thermal-sensor';
+      if (window.appDiagram.resultCard(bad).getAttribute('role') !== 'alert') {
+        throw new Error('A system design edge skipping a skill level was accepted');
+      }
+      const duplicated = { ...direct, reactFlow: { workflow: direct.workflow, systemDesign: direct.systemDesign } };
+      if (window.appDiagram.resultCard(duplicated).getAttribute('role') !== 'alert') {
+        throw new Error('V2 accepted a second copy of the graph');
+      }
+      return [workflow, systemDesign];
+    })()
+  `).finally(() => { clipboard.writeText = writeClipboard })
+  if (JSON.stringify(copied) !== JSON.stringify(displayed)) {
+    throw new Error('Clipboard did not receive the two React Flow graphs shown in the data panel')
+  }
+  await closeSession()
+  await checkDrawingClarification(window)
   console.log('ELECTRON_DIAGRAM_SMOKE_OK')
+}
+
+export async function checkModuleGrouping(window: BrowserWindow): Promise<void> {
+  const grouped = structuredClone(mockAppDesign)
+  const modules = {
+    '报修模组': ['repair-intake', 'collect-fields', 'check-fields'],
+    '派单模组': ['dispatch', 'pick-team', 'find-team'],
+  }
+  for (const [module, ids] of Object.entries(modules)) {
+    for (const node of [...grouped.workflow.nodes, ...grouped.systemDesign.nodes]) {
+      if (ids.includes(node.id) || (node.id === 'collect' && module === '报修模组')) node.data.module = module
+    }
+  }
+  grouped.systemDesign.edges.push({ id: 'cross-module', source: 'dispatch', target: 'collect-fields' })
+  const disconnected = structuredClone(mockAppDesign)
+  for (const node of disconnected.systemDesign.nodes) {
+    if (node.id !== 'dispatch') node.data.module = '报修模组'
+  }
+  disconnected.systemDesign.nodes.push(
+    { id: 'standalone-record', position: { x: 0, y: 0 }, data: { label: '未绑定模组的归档检查', level: 'basic' } },
+    { id: 'standalone-review', position: { x: 0, y: 0 }, data: { label: '未绑定模组的人工复核', level: 'basic' } },
+  )
+  disconnected.systemDesign.edges = [
+    ...disconnected.systemDesign.edges.filter(edge => !['dispatch:pick-team', 'pick-team:read-record'].includes(edge.id)),
+    { id: 'repair-intake:pick-team', source: 'repair-intake', target: 'pick-team' },
+  ]
+  const png = join(app.getPath('userData'), 'grouped-overview.png')
+  const showSaveDialog = dialog.showSaveDialog
+  dialog.showSaveDialog = async () => ({ canceled: false, filePath: png })
+  try {
+    await window.webContents.executeJavaScript(`
+      (async () => {
+        const design = ${JSON.stringify(grouped)};
+        const modules = { ...${JSON.stringify(modules)}, '': ['read-record'] };
+        const panel = document.getElementById('diagramPanel');
+        const card = window.appDiagram.resultCard(design);
+        const button = (root, text) => [...root.querySelectorAll('button')].find(item => item.textContent === text);
+        const waitFor = async (check, label) => {
+          const deadline = Date.now() + 10000;
+          let value;
+          while (!(value = check())) {
+            const alert = panel.querySelector('[role="alert"]');
+            if (alert || Date.now() > deadline) throw new Error(alert?.textContent ?? 'Timed out: ' + label);
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          return value;
+        };
+        const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        const inside = (point, box) => point.x > box.left && point.x < box.right && point.y > box.top && point.y < box.bottom;
+        const frameTitles = () => [...panel.querySelectorAll('.diagram-module-title')];
+        const node = id => panel.querySelector('.react-flow__node[data-id="' + id + '"]');
+        const edge = () => panel.querySelector('path[id="cross-module"]');
+        button(card, '查看系统概要设计').click();
+        for (const layout of ['纵向布局', '横向布局']) {
+          (await waitFor(() => button(panel, layout), layout + ' button')).click();
+          await waitFor(() => button(panel, layout)?.getAttribute('aria-pressed') === 'true'
+            && frameTitles().length === 3 && edge() && node('read-record'), layout);
+          const boxes = new Map(frameTitles().map(title =>
+            [title.textContent, title.closest('.react-flow__node').getBoundingClientRect()]));
+          const [intake, dispatch] = [boxes.get('报修模组'), boxes.get('派单模组')];
+          const blank = boxes.get('');
+          if (!intake || !dispatch || !blank) throw new Error('Named or blank module frame is missing in ' + layout);
+          if (overlaps(intake, dispatch) || [intake, dispatch].some(box => overlaps(box, blank))) {
+            throw new Error('A module frame overlaps another frame');
+          }
+          for (const [module, ids] of Object.entries(modules)) {
+            const frame = boxes.get(module);
+            for (const id of ids) {
+              const rect = node(id).getBoundingClientRect();
+              if (!inside({ x: rect.left, y: rect.top }, frame) || !inside({ x: rect.right, y: rect.bottom }, frame)) {
+                throw new Error(id + ' is outside module ' + module + ' in ' + layout);
+              }
+            }
+          }
+          const path = edge();
+          const screen = path.getScreenCTM();
+          if (!inside(path.getPointAtLength(0).matrixTransform(screen), dispatch)
+            || !inside(path.getPointAtLength(path.getTotalLength()).matrixTransform(screen), intake)) {
+            throw new Error('A cross-module edge does not connect its original endpoints');
+          }
+        }
+        panel.querySelector('[aria-label="导出 PNG"]').click();
+        await waitFor(() => panel.querySelector('.diagram-export-feedback')?.textContent === 'PNG 已保存', 'grouped PNG');
+        button(panel, '查看绘图数据').click();
+        const flow = JSON.parse(await waitFor(() => panel.querySelector('textarea[aria-label="React Flow JSON"]')?.value, 'grouped React Flow JSON'));
+        for (const [module, ids] of Object.entries(modules)) {
+          const frame = flow.nodes.find(item => item.data.label === module);
+          if (!frame || (!module && frame.type !== 'group')
+            || ids.some(id => flow.nodes.find(item => item.id === id)?.parentId !== frame.id)) {
+            throw new Error('React Flow export lost a module frame or its children');
+          }
+        }
+        button(panel, 'Mermaid').click();
+        const mermaid = await waitFor(() => panel.querySelector('textarea[aria-label="Mermaid"]')?.value, 'grouped Mermaid');
+        if (!mermaid.includes('subgraph module1["报修模组"]') || !mermaid.includes('subgraph module2["派单模组"]')
+          || !mermaid.includes('subgraph module3[" "]')) {
+          throw new Error('Mermaid export lost a module frame');
+        }
+        button(panel, '返回绘图').click();
+        button(panel, '流程图').click();
+        await waitFor(() => node('collect'), 'workflow canvas');
+        if (frameTitles().length) throw new Error('Workflow must retain its ordinary layout');
+        const disconnected = ${JSON.stringify(disconnected)};
+        button(window.appDiagram.resultCard(disconnected), '查看系统概要设计').click();
+        for (const layout of ['纵向布局', '横向布局']) {
+          (await waitFor(() => button(panel, layout), layout + ' button')).click();
+          await waitFor(() => button(panel, layout)?.getAttribute('aria-pressed') === 'true'
+            && panel.querySelectorAll('.diagram-node').length === disconnected.systemDesign.nodes.length
+            && panel.querySelectorAll('.react-flow__edge-path').length === disconnected.systemDesign.edges.length
+            && frameTitles().length === 2, 'overview with disconnected nodes in ' + layout);
+          const titles = frameTitles();
+          const frame = titles.find(title => title.dataset.module === '报修模组').closest('.react-flow__node').getBoundingClientRect();
+          const blank = titles.find(title => title.dataset.module === '' && title.textContent === '');
+          if (!blank) throw new Error('Unassigned nodes must share one frame with an empty title');
+          const emptyFrame = blank.closest('.react-flow__node').getBoundingClientRect();
+          if (overlaps(frame, emptyFrame)) throw new Error('The module and unassigned frame overlap');
+          for (const id of ['dispatch', 'standalone-record', 'standalone-review']) {
+            const rect = node(id).getBoundingClientRect();
+            if (!inside({ x: rect.left, y: rect.top }, emptyFrame) || !inside({ x: rect.right, y: rect.bottom }, emptyFrame)) {
+              throw new Error(id + ' is outside the untitled frame in ' + layout);
+            }
+          }
+        }
+        for (const item of disconnected.systemDesign.nodes) delete item.data.module;
+        button(window.appDiagram.resultCard(disconnected), '查看系统概要设计').click();
+        await waitFor(() => panel.querySelectorAll('.diagram-node').length === disconnected.systemDesign.nodes.length
+          && frameTitles().length === 1 && frameTitles()[0].textContent === '', 'overview with no assigned modules');
+        document.getElementById('closeDiagramBtn').click();
+      })()
+    `)
+  } finally {
+    dialog.showSaveDialog = showSaveDialog
+  }
+  const image = nativeImage.createFromPath(png)
+  const pixels = image.toBitmap()
+  let frameFill = 0
+  for (let index = 0; index < pixels.length; index += 4) {
+    if (pixels[index] === 0xfb && pixels[index + 1] === 0xf4 && pixels[index + 2] === 0xed) frameFill++
+  }
+  if (frameFill < 200) throw new Error('PNG did not contain the module frame background')
+  console.log('ELECTRON_MODULE_GROUPING_OK')
+}
+
+async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
+  const workspace = join(app.getPath('userData'), 'project-drawing-workspace')
+  mkdirSync(workspace, { recursive: true })
+  await window.loadFile(join(__dirname, 'index.html'))
+  const { sessionId, firstRunId, editedRunId } = await window.webContents.executeJavaScript(`
+    (async () => {
+      const node = id => document.getElementById(id);
+      const button = (parent, text) => [...parent.querySelectorAll('button')].find(item => item.textContent === text);
+      const waitFor = async (check, label) => {
+        const deadline = Date.now() + 10000;
+        let value;
+        while (!(value = await check())) {
+          if (Date.now() > deadline) throw new Error('Timed out: ' + label);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        return value;
+      };
+
+      await waitFor(() => node('workspaceInput').value && node('modelInput').value, 'bootstrap drawing session');
+      node('toggleCfgBtn').click();
+      node('workspaceInput').value = ${JSON.stringify(workspace)};
+      node('sessionSceneInput').value = 'drawing';
+      node('startFromSettingsBtn').click();
+      await waitFor(() => !node('sendBtn').disabled && !node('drawingModeBadge').hidden, 'drawing session');
+      const boot = await window.agentChat.bootstrap();
+      if (boot.scene !== 'drawing' || !node('skillControls').hidden) {
+        throw new Error('Drawing entry did not use the project profile');
+      }
+      node('promptInput').value = ${JSON.stringify(mockDrawingClarificationPrompt)};
+      node('sendBtn').click();
+
+      const answer = await waitFor(() => {
+        const card = node('messages').querySelector('[data-interaction-id]');
+        return card && button(card, ${JSON.stringify(mockDrawingClarificationAnswer)});
+      }, 'AskUserQuestion card');
+      const { activeRun, lastResult, domainKnowledge } = await window.agentChat.getState();
+      if (domainKnowledge?.status !== 'loaded' || domainKnowledge.directory.split(/[\\\\/]/).at(-1) !== 'domainKnowledge') {
+        throw new Error('The drawing turn did not load the bundled reference directory');
+      }
+      if (!activeRun?.runId || lastResult || node('design-' + activeRun.runId)) {
+        throw new Error('The design should wait for the question response');
+      }
+      answer.click();
+      const card = await waitFor(() => node('design-' + activeRun.runId), 'design card in the original run');
+      const result = await waitFor(async () => (await window.agentChat.getState()).lastResult, 'completed drawing run');
+      if (result.runId !== activeRun.runId || result.status !== 'completed' || result.data !== undefined
+        || result.files?.length !== 1 || result.files[0].name !== 'app-design.json'
+        || !result.invokedSkills.some(skill => skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'explicit')) {
+        throw new Error('The question response did not complete the original drawing run with one design file');
+      }
+      const panel = node('diagramPanel');
+      button(card, '查看流程图').click();
+      await waitFor(() => panel.querySelector('.react-flow__node[data-id="collect"]'), 'workflow canvas');
+      node('closeDiagramBtn').click();
+      button(card, '查看系统概要设计').click();
+      await waitFor(() => panel.querySelector('.react-flow__node[data-id="collect-fields"]'), 'system overview canvas');
+      node('closeDiagramBtn').click();
+
+      const edit = await window.agentChat.run(${JSON.stringify(mockDrawingEditPrompt)});
+      await waitFor(() => node('design-' + edit.runId), 'successful Edit result card');
+      const editTool = [...node('messages').querySelectorAll('[data-tool-status="succeeded"]')]
+        .find(item => item.querySelector('.tool-name')?.textContent === 'Edit');
+      if (!editTool || edit.files?.length !== 1) throw new Error('The drawing Edit did not deliver the current file');
+      button(card, '查看流程图').click();
+      await waitFor(() => panel.querySelector('.react-flow__node[data-id="dispatch"]')?.textContent
+        .includes(${JSON.stringify(mockDrawingEditLabel)}), 'first card uses the edited workflow');
+      node('closeDiagramBtn').click();
+      for (const text of ['列出项目', '删除项目']) {
+        const denied = await window.agentChat.run({ text });
+        if (denied.status !== 'completed' || !denied.text.includes('当前场景不支持项目管理')
+          || denied.data !== undefined || denied.files.length > 0 || node('ui-action-' + denied.runId)
+          || node('design-' + denied.runId)) {
+          throw new Error('Drawing session did not decline project management in plain text: ' + text);
+        }
+      }
+      return { sessionId: boot.sessionState.sessionId, firstRunId: activeRun.runId, editedRunId: edit.runId };
+    })()
+  `)
+  const path = join(workspace, 'app-design.json')
+  const saved = JSON.parse(readFileSync(path, 'utf8')) as AppDesign
+  if (saved.schemaVersion !== 2 || saved.title !== mockAppDesign.title
+    || saved.workflow.nodes.find(node => node.id === 'dispatch')?.data.label !== mockDrawingEditLabel) {
+    throw new Error('The drawing run did not update the v2 design in the selected workspace')
+  }
+  const manualTitle = '手动保存后的报修派单图'
+  const manualSkill = '手动改名后的报修能力'
+  saved.title = manualTitle
+  saved.systemDesign.nodes.find(node => node.id === 'repair-intake')!.data.label = manualSkill
+  writeFileSync(path, JSON.stringify(saved))
+  const otherWorkspace = join(app.getPath('userData'), 'other-drawing-workspace')
+  mkdirSync(otherWorkspace)
+  writeFileSync(join(otherWorkspace, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '另一个项目' }))
+  await window.webContents.executeJavaScript(`
+    (async () => {
+      const sessionId = ${JSON.stringify(sessionId)};
+      const manualTitle = ${JSON.stringify(manualTitle)};
+      const manualSkill = ${JSON.stringify(manualSkill)};
+      const node = id => document.getElementById(id);
+      const panel = node('diagramPanel');
+      const firstCard = () => node('design-' + ${JSON.stringify(firstRunId)});
+      const waitFor = async (check, label) => {
+        const deadline = Date.now() + 10000;
+        while (!check()) {
+          if (Date.now() > deadline) throw new Error('Timed out: ' + label);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      };
+      for (const runId of [${JSON.stringify(firstRunId)}, ${JSON.stringify(editedRunId)}]) {
+        const card = node('design-' + runId);
+        [...card.querySelectorAll('button')].find(item => item.textContent === '查看系统概要设计').click();
+        await waitFor(() => node('diagramTitle').textContent === manualTitle
+          && panel.querySelector('.react-flow__node[data-id="repair-intake"]')?.textContent.includes(manualSkill),
+        'overview card shows the current file');
+        node('closeDiagramBtn').click();
+      }
+
+      const { defaults } = await window.agentChat.bootstrap();
+      const options = { baseUrl: defaults.baseUrl, model: defaults.model, workspaceRoot: ${JSON.stringify(otherWorkspace)} };
+      await window.agentChat.configure({ ...options, scene: 'drawing', persistence: 'disabled' });
+      await waitFor(() => !firstCard(), 'renderer switches to the other project');
+      const historical = await window.agentChat.readProjectDesign({ sessionId });
+      if (historical.data.title !== manualTitle) throw new Error('A historical drawing read the active project by mistake');
+      const restored = await window.agentChat.configure({
+        ...options,
+        sessionId,
+        persistence: 'resume_only',
+        scene: 'assistant',
+      });
+      if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
+        || restored.workspaceRoot !== ${JSON.stringify(realpathSync(workspace))}
+        || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === manualTitle)) {
+        throw new Error('Resuming did not preserve the drawing profile and reopen the workspace design');
+      }
+      await waitFor(firstCard, 'renderer restores the original project cards');
+    })()
+  `)
+  console.log('ELECTRON_DRAWING_CLARIFICATION_OK')
+  console.log('ELECTRON_DRAWING_EDIT_AND_LATEST_OK')
 }

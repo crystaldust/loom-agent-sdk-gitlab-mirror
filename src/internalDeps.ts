@@ -15,6 +15,7 @@ export interface InternalSdkDeps {
   ripgrepPath?: string
   workingDirectory?: string
   baseEnv?: NodeJS.ProcessEnv
+  streamBashOutput?: boolean
   workspaceBinding?: WorkspaceBindingInput
   historyWorkspaceBinding?: WorkspaceHistoryBinding
   verifySubmittedFiles?: (

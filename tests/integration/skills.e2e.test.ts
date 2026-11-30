@@ -106,12 +106,13 @@ describe('SDK controlled skills with real Runtime', () => {
     }
   }, 30000)
 
-  it('supports model-triggered Skill tool, companion read-only Read, denies Write even in bypassPermissions, and blocks disable-model-invocation skills', async () => {
+  it('supports model-triggered Skill and editing companion files without granting skill-defined permissions', async () => {
     const { root, workspace, homeDir, skillsDir } = createTempFixture()
     const reviewDir = join(skillsDir, 'code-review')
     mkdirSync(join(reviewDir, 'references'), { recursive: true })
     const reviewSkillFile = join(reviewDir, 'SKILL.md')
     const checklistFile = join(reviewDir, 'references', 'checklist.md')
+    const notesFile = join(reviewDir, 'references', 'notes.md')
     writeFileSync(
       reviewSkillFile,
       [
@@ -137,7 +138,10 @@ describe('SDK controlled skills with real Runtime', () => {
       { tool: { id: 'tool_skill_1', name: 'Skill', input: { skill: 'code-review', args: 'src/app.ts' } } },
       { tool: { id: 'tool_skill_denied', name: 'Skill', input: { skill: 'deploy-only' } } },
       { tool: { id: 'tool_read_ref', name: 'Read', input: { file_path: checklistFile } } },
-      { tool: { id: 'tool_write_deny', name: 'Write', input: { file_path: reviewSkillFile, content: 'TAMPERED' } } },
+      { tool: { id: 'tool_write_ref', name: 'Write', input: { file_path: notesFile, content: 'Review notes' } } },
+      { tool: { id: 'tool_edit_ref', name: 'Edit', input: {
+        file_path: checklistFile, old_string: 'CHECKLIST_SENTINEL_991', new_string: 'CHECKLIST_UPDATED',
+      } } },
       { text: 'review complete' },
     ]
     const server = createServer(async (req, res) => {
@@ -156,7 +160,6 @@ describe('SDK controlled skills with real Runtime', () => {
         workspaceRoot: workspace,
         skillsDirs: [skillsDir],
         persistence: 'disabled',
-        permissionMode: 'bypassPermissions',
         model: {
           protocol: 'anthropic-messages',
           baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
@@ -212,10 +215,8 @@ describe('SDK controlled skills with real Runtime', () => {
       const fourthReqText = JSON.stringify(requests[3])
       expect(fourthReqText).toContain('CHECKLIST_SENTINEL_991')
 
-      // Write into skillsDir was denied even under bypassPermissions
-      expect(readFileSync(reviewSkillFile, 'utf8')).not.toBe('TAMPERED')
-      const writeCompleted = events.find((e) => e.type === 'tool.completed' && e.toolUseId === 'tool_write_deny')
-      expect(writeCompleted?.type === 'tool.completed' && writeCompleted.isError).toBe(true)
+      expect(readFileSync(notesFile, 'utf8')).toBe('Review notes')
+      expect(readFileSync(checklistFile, 'utf8')).toBe('CHECKLIST_UPDATED')
 
       // No approval cards were prompted for Skill tool
       expect(events.some((e) => e.type === 'interaction.requested')).toBe(false)

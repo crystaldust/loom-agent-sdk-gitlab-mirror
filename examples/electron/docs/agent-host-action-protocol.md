@@ -76,7 +76,7 @@ type HostResultEnvelope = {
 
 | `kind` | ver | 默认按钮 | 接入 |
 | --- | --- | --- | --- |
-| `app-design` | 1 | （直接落盘+画布，不靠该按钮） | **已接入** |
+| `app-design` | 2 | 查看流程图、查看系统概要设计 | **已接入** |
 | `host-action.create-project` | 1 | 创建项目 | 待接 |
 | `host-action.delete-project` | 1 | 删除项目 | 待接 |
 | `host-action.enter-project` | 1 | 进入项目 | 待接 |
@@ -96,15 +96,32 @@ type HostResultEnvelope = {
 
 ### 4.1 `app-design`（已接入）
 
-见 `resources/skills/app-diagram-authoring/SKILL.md`。
+项目文件模式将两张图写入宿主指定的 `app-design.json`，回读成功后以 `submit_result.files` 交付。每张图是一个 React Flow 对象，含 `nodes`、`edges` 和 `viewport`。流程节点通过 `data.skillIds` 引用概要图节点，组成关系由概要图的连线表达。两张图的节点可在 `data.module` 填入已核实的模组 ID 或名称。历史 v1 图读取时会转换成 v2。 [应用设计 Skill](../skills/app-diagram-authoring/SKILL.md)
 
 ```json
 {
   "kind": "app-design",
-  "schemaVersion": 1,
-  "title": "某巡检应用",
-  "workflow": { "nodes": [], "edges": [] },
-  "systemDesign": { "skills": [] }
+  "schemaVersion": 2,
+  "title": "巡检应用",
+  "workflow": {
+    "nodes": [
+      { "id": "start", "position": { "x": 0, "y": 0 }, "data": { "label": "开始", "kind": "start" } },
+      { "id": "inspect", "position": { "x": 0, "y": 110 }, "data": { "label": "巡检记录", "kind": "task", "skillIds": ["record"], "module": "module-inspection" } },
+      { "id": "end", "position": { "x": 0, "y": 220 }, "data": { "label": "结束", "kind": "end" } }
+    ],
+    "edges": [
+      { "id": "begin", "source": "start", "target": "inspect" },
+      { "id": "finish", "source": "inspect", "target": "end" }
+    ],
+    "viewport": { "x": 0, "y": 0, "zoom": 1 }
+  },
+  "systemDesign": {
+    "nodes": [
+      { "id": "record", "position": { "x": 0, "y": 0 }, "data": { "label": "记录巡检数据", "level": "basic", "module": "module-inspection" } }
+    ],
+    "edges": [],
+    "viewport": { "x": 0, "y": 0, "zoom": 1 }
+  }
 }
 ```
 

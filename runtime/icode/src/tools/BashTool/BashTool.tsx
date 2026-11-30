@@ -28,7 +28,7 @@ import { isENOENT, ShellError } from '../../utils/errors.js';
 import { detectFileEncoding, detectLineEndings, getFileModificationTime, writeTextContent } from '../../utils/file.js';
 import { fileHistoryEnabled, fileHistoryTrackEdit } from '../../utils/fileHistory.js';
 import { truncate } from '../../utils/format.js';
-import { getFsImplementation } from '../../utils/fsOperations.js';
+import { getFsImplementation, readFileRange } from '../../utils/fsOperations.js';
 import { lazySchema } from '../../utils/lazySchema.js';
 import { expandPath } from '../../utils/path.js';
 import type { PermissionResult } from '../../utils/permissions/PermissionResult.js';
@@ -59,6 +59,7 @@ const EOL = '\n';
 
 // Progress display constants
 const PROGRESS_THRESHOLD_MS = 2000; // Show progress after 2 seconds
+const SDK_PROGRESS_BYTES_PER_POLL = 4096;
 // In assistant mode, blocking bash auto-backgrounds after this many ms in the main agent
 const ASSISTANT_BLOCKING_BUDGET_MS = 15_000;
 
@@ -690,6 +691,7 @@ export const BashTool = buildTool({
             data: {
               type: 'bash_progress',
               output: progress.output,
+              sdkOutputDelta: progress.sdkOutputDelta,
               fullOutput: progress.fullOutput,
               elapsedTimeSeconds: progress.elapsedTimeSeconds,
               totalLines: progress.totalLines,
@@ -876,6 +878,7 @@ async function* runShellCommand({
 }): AsyncGenerator<{
   type: 'progress';
   output: string;
+  sdkOutputDelta?: string;
   fullOutput: string;
   elapsedTimeSeconds: number;
   totalLines: number;
@@ -897,6 +900,9 @@ async function* runShellCommand({
   let lastProgressOutput = '';
   let lastTotalLines = 0;
   let lastTotalBytes = 0;
+  const streamSdkOutput = isDirectProviderMode() && isEnvTruthy(process.env.LOOM_SDK_DOCKER_BASH_PROGRESS);
+  let outputFileBytes = 0;
+  let sdkOutputOffset = 0;
   let backgroundShellId: string | undefined = undefined;
   let interruptBackgroundingStarted = false;
   let assistantAutoBackgrounded = false;
@@ -921,6 +927,7 @@ async function* runShellCommand({
       fullOutput = allLines;
       lastTotalLines = totalLines;
       lastTotalBytes = isIncomplete ? totalBytes : 0;
+      outputFileBytes = totalBytes;
       // Wake the generator so it yields the new progress data
       const resolve = resolveProgress;
       if (resolve) {
@@ -1072,6 +1079,37 @@ async function* runShellCommand({
       const progressSignal = createProgressSignal();
       const result = await Promise.race([resultPromise, progressSignal]);
       if (result !== null) {
+        if (streamSdkOutput && shellCommand.taskOutput.outputFileSize > sdkOutputOffset) {
+          let sdkOutputDelta: string | undefined;
+          if (result.outputFilePath) {
+            try {
+              sdkOutputDelta = (await readFileRange(result.outputFilePath, sdkOutputOffset, SDK_PROGRESS_BYTES_PER_POLL))?.content;
+            } catch (error) {
+              if (!isENOENT(error)) logError(error);
+            }
+          } else {
+            // ShellCommand deletes a fully captured file on exit. In that
+            // case its stdout contains the original text, including newlines.
+            const stdout = Buffer.from(result.stdout);
+            if (stdout.length === shellCommand.taskOutput.outputFileSize) {
+              const unread = stdout.subarray(sdkOutputOffset, sdkOutputOffset + SDK_PROGRESS_BYTES_PER_POLL);
+              sdkOutputDelta = new TextDecoder('utf-8', { ignoreBOM: true }).decode(unread, {
+                stream: sdkOutputOffset + unread.length < stdout.length
+              });
+            }
+          }
+          if (sdkOutputDelta) {
+            yield {
+              type: 'progress',
+              output: lastProgressOutput,
+              fullOutput,
+              sdkOutputDelta,
+              elapsedTimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+              totalLines: lastTotalLines,
+              taskId: shellCommand.taskOutput.taskId
+            };
+          }
+        }
         // Race: backgrounding fired (15s timer / onTimeout / Ctrl+B) but the
         // command completed before the next poll tick. #handleExit sets
         // backgroundTaskId but skips outputFilePath (it assumes the background
@@ -1197,10 +1235,23 @@ async function* runShellCommand({
           showSpinner: true
         });
       }
+      let sdkOutputDelta: string | undefined;
+      if (streamSdkOutput && outputFileBytes > sdkOutputOffset) {
+        try {
+          const next = await readFileRange(shellCommand.taskOutput.path, sdkOutputOffset, SDK_PROGRESS_BYTES_PER_POLL, { streaming: true });
+          if (next?.bytesRead) {
+            sdkOutputOffset += next.bytesRead;
+            sdkOutputDelta = next.content;
+          }
+        } catch (error) {
+          if (!isENOENT(error)) logError(error);
+        }
+      }
       yield {
         type: 'progress',
         fullOutput,
         output: lastProgressOutput,
+        ...(sdkOutputDelta !== undefined && { sdkOutputDelta }),
         elapsedTimeSeconds: elapsedSeconds,
         totalLines: lastTotalLines,
         totalBytes: lastTotalBytes,

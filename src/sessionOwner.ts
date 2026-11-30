@@ -3,7 +3,7 @@ import { accessSync, constants, lstatSync, mkdirSync, readdirSync, rmSync, statS
 import { basename, dirname, join, resolve } from 'node:path'
 import { AppServerClient, emitStartupProgress, throwIfStartupAborted } from './appServerClient.js'
 import { buildIsolatedRuntimeEnv, buildMaintenanceRuntimeEnv, normalizeBaseUrl } from './env.js'
-import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubDetailsRecord } from './errors.js'
+import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubDetailsRecord, scrubToolOutput, ToolOutputRedactor } from './errors.js'
 import {
   deriveSdkStoragePathsFromAccountKey,
   ensureSdkDirectoryChain,
@@ -104,6 +104,7 @@ interface ActiveRunState {
   phase: RunPhase
   phaseDetail?: RunPhaseDetail
   activeTools: Map<string, ActiveRunSnapshot['activeTools'][number]>
+  toolOutputRedactor?: ToolOutputRedactor
   compacting: boolean
   retry?: RunRetryState
   accumulatedTextByMessage: Map<string, string>
@@ -757,6 +758,7 @@ export class SessionOwner implements AgentSession {
         ripgrepPath,
         model: normalizedModel,
         baseEnv: internalDeps?.baseEnv,
+        streamBashOutput: internalDeps?.streamBashOutput,
       })
 
       client = new AppServerClient({
@@ -996,6 +998,7 @@ export class SessionOwner implements AgentSession {
       status: requiresAdmission ? 'admitting' : 'running',
       phase: requiresAdmission ? 'admitting' : 'waiting_model',
       activeTools: new Map(),
+      ...(this.internalDeps?.streamBashOutput && { toolOutputRedactor: new ToolOutputRedactor(this.options.model.apiKey) }),
       compacting: false,
       accumulatedTextByMessage: new Map(),
       completedTextByMessage: new Map(),
@@ -1856,7 +1859,10 @@ export class SessionOwner implements AgentSession {
       case 'tool_progress': {
         if (!run) break
         const tool = run.activeTools.get(event.toolUseId)
-        if (tool) tool.progressPreview = (tool.progressPreview + event.chunk).slice(-TOOL_PREVIEW_LENGTH)
+        const outputDelta = run.toolOutputRedactor && tool?.toolName === 'Bash'
+          ? run.toolOutputRedactor.push(event.toolUseId, event.chunk)
+          : event.chunk
+        if (tool) tool.progressPreview = (tool.progressPreview + outputDelta).slice(-TOOL_PREVIEW_LENGTH)
         this.emit({
           type: 'tool.progress',
           sessionId: this.sessionId,
@@ -1864,7 +1870,7 @@ export class SessionOwner implements AgentSession {
           timestamp: Date.now(),
           toolUseId: event.toolUseId,
           toolName: event.toolName ?? tool?.toolName ?? 'unknown',
-          outputDelta: event.chunk,
+          outputDelta,
         })
         break
       }
@@ -1873,6 +1879,10 @@ export class SessionOwner implements AgentSession {
         if (!run) break
         const info = run.activeTools.get(event.toolUseId)
         run.activeTools.delete(event.toolUseId)
+        run.toolOutputRedactor?.finish(event.toolUseId)
+        const output = info?.toolName === 'Bash'
+          ? scrubToolOutput(event.result, this.options.model.apiKey)
+          : event.result
         this.emit({
           type: 'tool.completed',
           sessionId: this.sessionId,
@@ -1881,7 +1891,7 @@ export class SessionOwner implements AgentSession {
           toolUseId: event.toolUseId,
           toolName: info?.toolName ?? 'unknown',
           isError: event.isError,
-          outputPreview: event.result.slice(0, TOOL_PREVIEW_LENGTH),
+          outputPreview: output.slice(0, TOOL_PREVIEW_LENGTH),
           ...(event.execution ? { execution: event.execution } : {}),
         })
         if (

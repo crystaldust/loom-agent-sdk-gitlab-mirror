@@ -245,7 +245,7 @@ export function buildDomainKnowledgeInstruction(
 
   return [
     '## Local Domain Knowledge Policy',
-    `A local read-only domain knowledge Markdown directory is configured at: ${escapeDomainKnowledgeClosingTags(directory)}`,
+    `A local domain knowledge Markdown directory is configured at: ${escapeDomainKnowledgeClosingTags(directory)}`,
     '- Before proposing a technical plan or implementing domain-specific logic, use the file paths, titles, summaries, and keywords in the domain knowledge reference block below to locate relevant Markdown documents and consult them with Read, Grep, or Glob.',
     '- Verify terminology, data schemas, interfaces, constraints, and acceptance criteria against those documents instead of guessing from general knowledge.',
     '- Keep searches bounded and convergent: perform at most 2-3 targeted Glob/Grep/Read lookups for a question; if nothing matches, stop searching immediately and respond clearly to the user.',
@@ -444,7 +444,7 @@ export function scanAndPrepareDomainKnowledge(
 
   const contextBlock = [
     '<domain_knowledge_reference>',
-    `Directory (read-only): ${escapeDomainKnowledgeClosingTags(realRoot)}`,
+    `Directory: ${escapeDomainKnowledgeClosingTags(realRoot)}`,
     `Total Markdown files indexed: ${mdFiles.length}${truncated ? ' (truncated)' : ''}`,
     '',
     '### Available Markdown Files',

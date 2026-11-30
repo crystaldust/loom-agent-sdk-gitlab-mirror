@@ -6,6 +6,8 @@
 
 ## 1. 目标与边界
 
+本文记录首版受控技能设计。当前文件工具在宿主配置的技能目录内免审批读写，技能加载规则见[工具权限矩阵](../integration/06-tools-and-permissions.md#2-默认权限决策矩阵)。
+
 为 `@loom/agent-sdk` 增加精简、可控、fail-closed 的本地 Skill 能力，满足 Electron 桌面端与 Node.js 宿主的典型需求：
 
 1. 宿主通过 `SessionOptions.skillsDirs` 显式挂载一个或多个本地只读 Skill 目录（例如业务自定义技能目录 + 应用内置技能目录）。

@@ -1,38 +1,96 @@
 import { z } from 'zod'
 
 export const APP_DESIGN_SKILL = 'app-diagram-authoring'
+export const skillLevels = ['business', 'composite', 'basic'] as const
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
 const label = z.string().trim().min(1)
-const workflowNode = z.object({
-  id,
+const workflowData = z.object({
+  label,
   kind: z.enum(['start', 'task', 'decision', 'end']),
-  label,
   skillIds: z.array(id).optional(),
+  module: label.optional(),
 }).strict()
-const workflowEdge = z.object({ id, source: id, target: id, condition: label.optional() }).strict()
-const skillLevel = z.enum(['business', 'composite', 'basic'])
-const skillNode = z.object({
-  id,
+const skillData = z.object({
   label,
-  level: skillLevel,
-  componentSkillIds: z.array(id).nullable(),
+  level: z.enum(skillLevels),
+  capabilityGap: label.optional(),
+  module: label.optional(),
 }).strict()
 
-export const skillLevels = ['business', 'composite', 'basic'] as const
+const position = z.object({ x: z.number().finite(), y: z.number().finite() }).strict()
+const node = z.object({ id, type: z.enum(['default', 'input', 'output']).optional(), position }).strict()
+const edge = z.object({
+  id: label,
+  source: id,
+  target: id,
+  label: label.optional(),
+  type: z.enum(['default', 'straight', 'step', 'smoothstep', 'simplebezier']).optional(),
+}).strict()
+const flow = z.object({
+  edges: z.array(edge),
+  viewport: position.extend({ zoom: z.number().finite().positive() }),
+}).strict()
+const envelope = { kind: z.literal('app-design'), title: label }
 
 const appDesignSchema = z.object({
-  kind: z.literal('app-design'),
+  ...envelope,
+  schemaVersion: z.literal(2),
+  workflow: flow.extend({ nodes: z.array(node.extend({ data: workflowData.passthrough() })).min(2), edges: z.array(edge).min(1) }),
+  systemDesign: flow.extend({ nodes: z.array(node.extend({ data: skillData.passthrough() })).min(1) }),
+}).strict()
+
+const legacyLayout = flow.extend({ nodes: z.array(node.extend({ data: z.object({ label }).strict() })) })
+const legacyDesignSchema = z.object({
+  ...envelope,
   schemaVersion: z.literal(1),
-  title: label,
-  workflow: z.object({ nodes: z.array(workflowNode).min(2), edges: z.array(workflowEdge).min(1) }).strict(),
-  systemDesign: z.object({ skills: z.array(skillNode).min(1) }).strict(),
+  workflow: z.object({
+    nodes: z.array(workflowData.extend({ id })).min(2),
+    edges: z.array(z.object({ id, source: id, target: id, condition: label.optional() }).strict()).min(1),
+  }).strict(),
+  systemDesign: z.object({ skills: z.array(skillData.extend({ id, componentSkillIds: z.array(id).nullable() })).min(1) }).strict(),
+  reactFlow: z.object({ workflow: legacyLayout, systemDesign: legacyLayout }).strict().optional(),
 }).strict()
 
 export type AppDesign = z.infer<typeof appDesignSchema>
+type LegacyAppDesign = z.infer<typeof legacyDesignSchema>
+type Workflow = AppDesign['workflow']
+type SystemDesign = AppDesign['systemDesign']
 export type DiagramView = 'workflow' | 'systemDesign'
-export type WorkflowNodeKind = AppDesign['workflow']['nodes'][number]['kind']
-export type SkillLevel = AppDesign['systemDesign']['skills'][number]['level']
+export type WorkflowNodeKind = Workflow['nodes'][number]['data']['kind']
+export type SkillLevel = SystemDesign['nodes'][number]['data']['level']
+
+const missingPrefix = '能力缺失 · '
+
+export function capabilityLabel(label: string, capabilityGap?: string): string {
+  const title = label.startsWith(missingPrefix) ? label.slice(missingPrefix.length) || label : label
+  return capabilityGap ? missingPrefix + title : title
+}
+
+export function firstCapabilityGap(gaps: ReadonlyMap<string, string>, skillIds: readonly string[] = []): string | undefined {
+  for (const skillId of skillIds) {
+    const reason = gaps.get(skillId)
+    if (reason) return reason
+  }
+}
+
+export function resolveCapabilityGaps({ nodes, edges }: SystemDesign): Map<string, string> {
+  const components = new Map<string, string[]>()
+  for (const { source, target } of edges) {
+    const items = components.get(source)
+    if (items) items.push(target)
+    else components.set(source, [target])
+  }
+  const gaps = new Map<string, string>()
+  for (const level of ['basic', 'composite', 'business'] as const) {
+    for (const { id, data } of nodes) {
+      if (data.level !== level) continue
+      const reason = data.capabilityGap ?? firstCapabilityGap(gaps, components.get(id))
+      if (reason) gaps.set(id, reason)
+    }
+  }
+  return gaps
+}
 
 function indexById<T extends { id: string }>(items: T[], field: string): Map<string, T> {
   const indexed = new Map(items.map(item => [item.id, item]))
@@ -40,14 +98,33 @@ function indexById<T extends { id: string }>(items: T[], field: string): Map<str
   return indexed
 }
 
-function validateWorkflow(workflow: AppDesign['workflow'], skills: Map<string, unknown>): void {
-  const { nodes, edges } = workflow
+function validateSystemDesign({ nodes, edges }: SystemDesign): Set<string> {
+  const skills = indexById(nodes, 'systemDesign.nodes')
+  indexById(edges, 'systemDesign.edges')
+  const relations = new Set<string>()
+  for (const { id, source, target } of edges) {
+    const parent = skills.get(source)
+    const child = skills.get(target)
+    if (!parent || !child) throw new Error(`概要图连线 ${id} 引用了不存在的技能`)
+    if (child.data.level !== skillLevels[skillLevels.indexOf(parent.data.level) + 1]) {
+      throw new Error(`概要图连线 ${id} 只能指向直接下一层技能`)
+    }
+    if (parent.type === 'output' || child.type === 'input') {
+      throw new Error(`概要图连线 ${id} 的端点缺少对应的连接口`)
+    }
+    const relation = `${source}:${target}`
+    if (relations.has(relation)) throw new Error(`概要图连线 ${id} 重复表达同一组成关系`)
+    relations.add(relation)
+  }
+  return new Set(skills.keys())
+}
+
+function validateWorkflow({ nodes, edges }: Workflow, skills: ReadonlySet<string>): void {
   const indexedNodes = indexById(nodes, 'workflow.nodes')
   indexById(edges, 'workflow.edges')
-  const starts = nodes.filter(node => node.kind === 'start')
-  if (starts.length !== 1 || !nodes.some(node => node.kind === 'end')) {
-    throw new Error('流程需要一个开始节点和至少一个结束节点')
-  }
+  const starts = nodes.filter(node => node.data.kind === 'start')
+  const ends = nodes.filter(node => node.data.kind === 'end')
+  if (starts.length !== 1 || ends.length !== 1) throw new Error('流程需要一个开始节点和一个结束节点')
 
   const outgoing = new Map<string, typeof edges>()
   const incoming = new Map<string, string[]>()
@@ -55,26 +132,27 @@ function validateWorkflow(workflow: AppDesign['workflow'], skills: Map<string, u
     const source = indexedNodes.get(edge.source)
     const target = indexedNodes.get(edge.target)
     if (!source || !target) throw new Error(`流程边 ${edge.id} 引用了不存在的节点`)
-    if (source.kind === 'end' || target.kind === 'start') throw new Error(`流程边 ${edge.id} 的方向无效`)
+    if (source.data.kind === 'end' || target.data.kind === 'start' || source.type === 'output' || target.type === 'input') {
+      throw new Error(`流程边 ${edge.id} 的方向无效`)
+    }
     outgoing.set(edge.source, [...(outgoing.get(edge.source) ?? []), edge])
     incoming.set(edge.target, [...(incoming.get(edge.target) ?? []), edge.source])
   }
 
   for (const node of nodes) {
-    for (const skillId of node.skillIds ?? []) {
+    for (const skillId of node.data.skillIds ?? []) {
       if (!skills.has(skillId)) throw new Error(`流程节点 ${node.id} 引用了不存在的技能 ${skillId}`)
     }
-    const branches = outgoing.get(node.id) ?? []
-    if (node.kind !== 'decision') continue
-    const conditions = branches.map(edge => edge.condition)
+    if (node.data.kind !== 'decision') continue
+    const conditions = (outgoing.get(node.id) ?? []).map(edge => edge.label)
     if (conditions.length < 2 || conditions.some(condition => !condition) || new Set(conditions).size !== conditions.length) {
       throw new Error(`判断节点 ${node.id} 需要至少两条条件不同的出边`)
     }
   }
 
-  const reachable = (initial: string[], next: (nodeId: string) => string[]): number => {
+  const reachable = (startId: string, next: (nodeId: string) => string[]): number => {
     const visited = new Set<string>()
-    const queue = [...initial]
+    const queue = [startId]
     for (const nodeId of queue) {
       if (visited.has(nodeId)) continue
       visited.add(nodeId)
@@ -82,18 +160,17 @@ function validateWorkflow(workflow: AppDesign['workflow'], skills: Map<string, u
     }
     return visited.size
   }
-  const fromStart = reachable([starts[0].id], nodeId => (outgoing.get(nodeId) ?? []).map(edge => edge.target))
-  const ends = nodes.filter(node => node.kind === 'end').map(node => node.id)
-  const toEnd = reachable(ends, nodeId => incoming.get(nodeId) ?? [])
+  const fromStart = reachable(starts[0].id, nodeId => (outgoing.get(nodeId) ?? []).map(edge => edge.target))
+  const toEnd = reachable(ends[0].id, nodeId => incoming.get(nodeId) ?? [])
   if (fromStart !== nodes.length || toEnd !== nodes.length) {
     throw new Error('每个流程节点均需从开始节点可达，并存在通往结束节点的路径')
   }
 }
 
-function withSharedWorkflowEnd(workflow: AppDesign['workflow']): AppDesign['workflow'] {
+function withSharedWorkflowEnd(workflow: Workflow): Workflow {
   const { nodes, edges } = workflow
-  const ends = nodes.filter(node => node.kind === 'end')
-  if (ends.length === 1) return workflow
+  const ends = nodes.filter(node => node.data.kind === 'end')
+  if (ends.length <= 1) return workflow
 
   const usedIds = new Set([...nodes, ...edges].map(item => item.id))
   const uniqueId = (base: string) => {
@@ -103,39 +180,70 @@ function withSharedWorkflowEnd(workflow: AppDesign['workflow']): AppDesign['work
     return candidate
   }
   const endId = uniqueId('workflow-end')
+  const endY = nodes.reduce((max, node) => Math.max(max, node.position.y), 0) + 110
   return {
-    // Keep each branch's last step and its existing references when older designs have multiple ends.
-    nodes: [...nodes.map(node => node.kind === 'end' ? { ...node, kind: 'task' as const } : node),
-      { id: endId, kind: 'end', label: '流程结束' }],
+    ...workflow,
+    nodes: [...nodes.map(node => node.data.kind === 'end' ? { ...node, data: { ...node.data, kind: 'task' as const } } : node),
+      { id: endId, position: { x: 0, y: endY },
+        data: { kind: 'end', label: '流程结束' } }],
     edges: [...edges, ...ends.map(node => ({
       id: uniqueId(`${node.id}-to-${endId}`), source: node.id, target: endId,
     }))],
   }
 }
 
+function convertLegacyDesign(design: LegacyAppDesign): AppDesign {
+  const { workflow, systemDesign, reactFlow } = design
+  const defaultViewport = { x: 0, y: 0, zoom: 1 }
+  const workflowPositions = new Map(reactFlow?.workflow.nodes.map(node => [node.id, node.position]))
+  const skillPositions = new Map(reactFlow?.systemDesign.nodes.map(node => [node.id, node.position]))
+  const nextColumn = { business: 0, composite: 0, basic: 0 }
+  const skillEdges: SystemDesign['edges'] = []
+  const skillNodes = systemDesign.skills.map(({ id, componentSkillIds, ...data }): SystemDesign['nodes'][number] => {
+    if (data.level === 'basic' ? componentSkillIds?.length !== 0 : componentSkillIds?.length === 0) {
+      throw new Error(`历史技能 ${id} 的组成关系无效`)
+    }
+    for (const target of componentSkillIds ?? []) {
+      skillEdges.push({ id: `${id}:${target}`, source: id, target })
+    }
+    const position = skillPositions.get(id) ?? { x: nextColumn[data.level] * 240, y: skillLevels.indexOf(data.level) * 110 }
+    nextColumn[data.level]++
+    return { id, position, data }
+  })
+  return {
+    kind: 'app-design',
+    schemaVersion: 2,
+    title: design.title,
+    workflow: withSharedWorkflowEnd({
+      nodes: workflow.nodes.map(({ id, ...data }, index) => ({
+        id, position: workflowPositions.get(id) ?? { x: 0, y: index * 110 }, data,
+      })),
+      edges: workflow.edges.map(({ condition, ...item }) => condition ? { ...item, label: condition } : item),
+      viewport: reactFlow?.workflow.viewport ?? defaultViewport,
+    }),
+    systemDesign: { nodes: skillNodes, edges: skillEdges, viewport: reactFlow?.systemDesign.viewport ?? defaultViewport },
+  }
+}
+
+function parseSchema<T>(schema: z.ZodType<T>, data: unknown): T {
+  const parsed = schema.safeParse(data)
+  if (parsed.success) return parsed.data
+  const issue = parsed.error.issues[0]
+  throw new Error(`${issue.path.join('.') || 'data'}: ${issue.message}`)
+}
+
 export function parseAppDesign(data: unknown): AppDesign {
-  const parsed = appDesignSchema.safeParse(data)
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0]
-    throw new Error(`${issue.path.join('.') || 'data'}: ${issue.message}`)
-  }
-  const design = parsed.data
-  const skills = indexById(design.systemDesign.skills, 'systemDesign.skills')
-  for (const skill of skills.values()) {
-    const components = skill.componentSkillIds
-    if (skill.level === 'basic') {
-      if (components?.length !== 0) throw new Error(`基础技能 ${skill.id} 的 componentSkillIds 应为空数组`)
-      continue
-    }
-    if (components === null) continue
-    if (components.length === 0 || new Set(components).size !== components.length) {
-      throw new Error(`技能 ${skill.id} 的组成需填写唯一的技能 ID，或使用 null 表示未知`)
-    }
-    const nextLevel = skillLevels[skillLevels.indexOf(skill.level) + 1]
-    if (components.some(component => skills.get(component)?.level !== nextLevel)) {
-      throw new Error(`技能 ${skill.id} 的组成关系需引用已有的下一层技能`)
-    }
-  }
+  const design = data && typeof data === 'object' && 'schemaVersion' in data && data.schemaVersion === 1
+    ? convertLegacyDesign(parseSchema(legacyDesignSchema, data))
+    : parseSchema(appDesignSchema, data)
+  const skills = validateSystemDesign(design.systemDesign)
   validateWorkflow(design.workflow, skills)
-  return { ...design, workflow: withSharedWorkflowEnd(design.workflow) }
+  const gaps = resolveCapabilityGaps(design.systemDesign)
+  for (const node of design.workflow.nodes) {
+    node.data.label = capabilityLabel(node.data.label, firstCapabilityGap(gaps, node.data.skillIds))
+  }
+  for (const node of design.systemDesign.nodes) {
+    node.data.label = capabilityLabel(node.data.label, gaps.get(node.id))
+  }
+  return design
 }

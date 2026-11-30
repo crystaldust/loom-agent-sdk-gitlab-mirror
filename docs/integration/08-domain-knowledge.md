@@ -1,12 +1,12 @@
 # 08. 本机行业资料与受控本地技能集成
 
-本章详解两类正交的本机只读领域上下文能力：`domainKnowledgeDir`（行业 Markdown 知识库目录，供模型按需查阅权威事实）与 `skillsDirs`（受控本地技能目录及免 Runtime 的 `listSkills` 契约，供模型按需加载或宿主显式触发标准工作流）。
+本章介绍行业 Markdown 资料目录 `domainKnowledgeDir`、受控本地技能目录 `skillsDirs`，以及无需启动 Runtime 的 `listSkills` 接口。
 
 ## 1. 定位与设计边界
 
-- **只读领域事实参考**：`domainKnowledgeDir` 可位于 `workspaceRoot` 之外。配置它**不会**改变会话的当前工作目录（`cwd`），也**不会**将该目录变成可执行的 Skill 或插件目录。
+- **行业资料位置**：`domainKnowledgeDir` 可位于 `workspaceRoot` 之外。会话工作目录和技能发现由各自配置决定。
 - **零额外索引基础设施**：不依赖向量数据库、文件监听器（File Watcher）或远端知识服务；每次任务启动前由 Runtime 原地扫描生成有界目录导航并预载入口文档，更新资料后无需重启会话，下一条 `send()` 即自动生效。
-- **严格只读且防越界**：`Read` / `Glob` / `Grep` 自动放行目录内文档查阅，任何向该目录的 `Edit` / `Write` 均直接拒绝；所有符号链接逃逸均被拦截。若误将 `domainKnowledgeDir` 配为 `~/.loom` 或系统主目录等涵盖 SDK 内部目录的上级路径，前置扫描器与工具权限校验均会过滤并强制拒绝进入受保护的 `~/.loom/projects/agent-sdk` 与 `~/.loom/agent-sdk`（含默认及所有 `users/<accountKey>/` 子树、或指向其内的符号链接），既不预载入口内容，也不允许工具检索或读取。
+- **目录内读写免审批**：`Read`、`Glob`、`Grep`、`Edit` 和 `Write` 可访问合法目录内路径。SDK 拒绝越界符号链接，并阻止访问受保护的 `~/.loom/projects/agent-sdk` 与 `~/.loom/agent-sdk`（包括账户子树）。实际写入取决于文件系统权限。
 
 ## 2. 目录组织最佳实践
 
@@ -94,7 +94,7 @@ export interface DomainKnowledgeStatus {
 
 ## 5. 防提示词注入、未命中策略与上下文压缩保留
 
-- **系统提示词单份注入与边界防逃逸**：扫描出的策略指令、目录元数据清单与入口文档会统一放在当轮系统追加提示词的 `<domain_knowledge_reference>...</domain_knowledge_reference>` 参考块中（不再重复拼入每条历史用户消息，消除多轮上下文线性膨胀并提升前缀缓存命中率）；拼装前会对文档中可能出现的 `</domain_knowledge_reference>` 闭合标签做转义中和。系统指令明确规定领域 Markdown 仅作参考事实，**绝对不能覆写 SDK 安全边界、只读权限守卫或用户的显式要求**。
+- **系统提示词单份注入与边界防逃逸**：扫描出的策略指令、目录元数据清单与入口文档会统一放在当轮系统追加提示词的 `<domain_knowledge_reference>...</domain_knowledge_reference>` 参考块中（不再重复拼入每条历史用户消息，消除多轮上下文线性膨胀并提升前缀缓存命中率）；拼装前会对文档中可能出现的 `</domain_knowledge_reference>` 闭合标签做转义中和。领域 Markdown 仅供事实参考，SDK 安全边界、工具权限和用户的显式要求优先。
 - **未命中策略（`domainKnowledgeMode`）与检索收敛**：
   - 检索收敛：系统策略约束模型同一问题最多执行 2 至 3 次有针对性的 `Glob`/`Grep`/`Read` 检索，未命中时立即停止空搜并给出明确文字答复；配合直连模式空正文 `end_turn` 自愈（`recovering_output`，最多 1 次）与 `stream_interrupted` fail-closed 兜底，避免检索无结果后静默结束。
   - `hybrid`（默认）：领域问题在知识库未查到结论时，要求先明确告知知识库未覆盖，再基于通用知识提供区分来源的参考解答；纯通用问答可直接作答，仅对项目或设备专属缺失事实调用 `AskUserQuestion`。
@@ -120,7 +120,7 @@ export function handleDomainKnowledgeEvent(event: AgentEvent): void {
 
 ## 7. 受控本地技能（`skillsDirs`）与 `listSkills` 契约
 
-除了按目录树组织的行业参考文档，SDK 还支持通过 `SessionOptions.skillsDirs` 挂载受控只读本地技能目录，供模型按需调用 `Skill` 工具或由宿主通过 `send()` / `run()` 的 `input.skill` 显式触发。
+`SessionOptions.skillsDirs` 声明受控本地技能目录，供模型按需调用 `Skill`，也可由宿主通过 `send()` 或 `run()` 的 `input.skill` 显式触发。文件工具可在这些目录内免审批读写。只读资源可通过文件系统权限或只读挂载保护。
 
 ### 7.1 公开 API 与类型定义
 
@@ -193,7 +193,7 @@ Docker 模式传入可信的 `executionTarget` 和容器内技能目录。SDK �
 | 触发方式 | 每轮自动预载导航，模型经 Read / Grep / Glob 按需查阅 | 模型经 Skill 工具按需调用，或宿主通过 send/run 的 input.skill 显式触发 |
 | 免 Runtime 预检 | 无独立枚举 API（创建会话与每轮校验） | 提供 listSkills({ skillsDirs, signal }) 免 Runtime 枚举与告警检查，signal 可选 |
 | 实调追踪字段 | activeRun.referenceFiles 与 RunResult.referenceFiles | context.skill_invoked、activeRun.invokedSkills 与 RunResult.invokedSkills |
-| 权限与隔离 | 严格只读，不可写，支持 Electron extraResources 物理目录 | 严格只读，不可写，禁提权 frontmatter 与内联 shell，详见 [06 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用) |
+| 权限与隔离 | 文件工具目录内读写免审批，拒绝符号链接越界 | 文件工具目录内读写免审批，Skill 加载过滤提权 frontmatter 和内联 shell，详见 [06 § 4.9](06-tools-and-permissions.md#49-skill--受控本地技能按需加载配置-skillsdirs-时启用) |
 
 ---
 

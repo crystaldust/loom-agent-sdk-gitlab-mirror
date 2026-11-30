@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.4.9 开发与对接文档
+# Loom Agent SDK 0.4.11 开发与对接文档
 
 `@loom/agent-sdk` 面向 Electron 主进程与 Node.js（>= 20.0.0）宿主。宿主通过公开 API 持有会话，Runtime 可运行在宿主或已启动的本机 Linux Docker 容器内。SDK 支持 Anthropic Messages 兼容端点、受控工具与按需启用的只读技能、历史查询和多账户隔离。
 
@@ -42,7 +42,7 @@ flowchart LR
 | 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 20 种事件（含全周期压缩、阶段推进、流式撤回、结构化重试与持久化锁状态）、轮次时序和快照与实时事件的衔接 |
 | 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个基础工具与受控 Skill 工具、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
-| 08 行业资料与本地技能 | [本机行业资料与受控本地技能集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、只读守卫、referenceFiles 与 skillsDirs / listSkills 完整公开契约 |
+| 08 行业资料与本地技能 | [本机行业资料与受控本地技能集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、目录权限、referenceFiles 与 skillsDirs / listSkills 公开契约 |
 | 09 错误与排错 | [错误码参考、诊断与排错指南](integration/09-errors-and-troubleshooting.md) | 22 个 AgentErrorCode 分组速查、isRetryableErrorCode、错误双通道、凭证与 stderrTail 脱敏与常见故障排查 |
 | 10 Electron 与验收 | [Electron IPC 接线与目标环境验收](integration/10-electron-ipc-and-deployment.md) | 主进程/Preload 安全接线、历史与多账户 IPC 通道、渲染层恢复与上线验收清单 |
 | 11 历史与账户隔离 | [会话历史、恢复与多账户隔离](integration/11-session-history-and-isolation.md) | listSessions、getSessionMessages 游标分页、resume_only、userId 隔离与实时流合并 |
@@ -60,12 +60,12 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.4.9.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
+| loom-agent-sdk-0.4.11.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 12 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.9.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.11.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts
@@ -248,6 +248,6 @@ export async function resumeLatestForAlice(
 | 会话并发 | 同一账户空间内同一 sessionId 由 OS 排他锁跨进程保护。单会话同一时刻仅允许一个在途轮次 |
 | 凭证隔离 | apiKey 仅通过本地管道注入 Runtime 内存，绝不写入子进程环境变量、事件流、日志或诊断正文；严禁向渲染层下发原始密钥 |
 | 工具范围 | 8 个固定基础工具（Read、Glob、Grep、Edit、Write、Bash[Windows 暂禁用]、AskUserQuestion、submit_result）+ 显式配置 skillsDirs 时按需开放只读 Skill 工具 |
-| 权限策略 | 默认 permissionMode 为 default（workspaceRoot 与 outputDir 读写自动放行，目录外访问与 Bash 单次审批）；支持创建时配置 bypassPermissions 免审批模式；无论何种模式均保持 ~/.loom 内部状态保护、domainKnowledgeDir 与 skillsDirs 严格只读、.git 等 safetyCheck 敏感路径审批、AskUserQuestion 交互及 POSIX root 无 IS_SANDBOX=1 自动降级，不支持永久规则编辑 |
+| 权限策略 | workspaceRoot、outputDir、domainKnowledgeDir 和 skillsDirs 内的文件工具读写免审批。default 下常规目录外访问及 Bash 单次审批，bypassPermissions 免常规审批。路径验证、SDK 状态保护及范围外敏感路径审批仍生效 |
 | 上下文与持久化 | 默认 persistence 为 create_or_resume，支持 resume_only 与 disabled；支持可选 userId 按 users/{accountKey}/ 目录树隔离存档与锁并共享 runtime 配置 |
 | 唯一终态 | 每条已接纳轮次触发一次 run.completed，run() 返回同一轮的 RunResult |

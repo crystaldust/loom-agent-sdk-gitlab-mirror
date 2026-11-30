@@ -61,6 +61,8 @@ const dialogActions = [
 export const dialogActionSchema = z.discriminatedUnion('kind', dialogActions)
 const singleActions = [createProject, enterProject, ...dialogActions] as const
 const hostAction = z.discriminatedUnion('kind', singleActions)
+export const hostActionKinds = singleActions.map(action => action.shape.kind.value)
+
 export const hostActionResultSchema = z.discriminatedUnion('kind', [...singleActions, z.strictObject({
   ...envelope,
   kind: z.literal('host-action.batch'),
@@ -72,7 +74,10 @@ export type DialogAction = z.infer<typeof dialogActionSchema>
 export type HostActionInput = z.input<typeof hostActionResultSchema>
 export type HostActionResult = z.infer<typeof hostActionResultSchema>
 
-export function readHostActionResult(data: unknown): HostActionResult | undefined {
+export function readHostActionResult(data: unknown, allowedHostActions: ReadonlySet<string>): HostActionResult | undefined {
   const parsed = hostActionResultSchema.safeParse(data)
-  return parsed.success ? parsed.data : undefined
+  if (!parsed.success) return undefined
+  const result = parsed.data
+  const actions = result.kind === 'host-action.batch' ? result.actions : [result]
+  return actions.every(action => allowedHostActions.has(action.kind)) ? result : undefined
 }

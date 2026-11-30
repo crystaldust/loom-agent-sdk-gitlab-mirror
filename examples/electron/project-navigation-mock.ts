@@ -13,7 +13,6 @@ export const unknownActionPrompt = '测试未注册的页面入口'
 export const extraActionFieldsPrompt = '测试包含额外字段的页面入口'
 export const invalidBatchPrompt = '测试部分动作无效的批次'
 export const mockProjectToolIdPrefix = 'mock_project_navigation_'
-export const mockProjectGuideToolIdPrefix = 'mock_project_guide_'
 export const dialogBatchPrompt = '帮我导入巡检模组，并编辑异常复核技能。'
 
 const importModule = {
@@ -117,12 +116,12 @@ export function mockProjectNavigation(
     return { text: '已根据刚才讨论整理项目名称和说明，请打开表单核对。', data: prefilledProject }
   }
   if (!smokeMode) return undefined
-  if (text === unknownActionPrompt) return { text: '未知动作测试。', data: unknownAction }
+  if (text === unknownActionPrompt) return { invalidFixture: true, text: '未知动作测试。', data: unknownAction }
   if (text === extraActionFieldsPrompt) return {
-    text: '动作参数校验测试。', data: { ...blankProject, payload: { name: '', path: '/unexpected' } },
+    invalidFixture: true, text: '动作参数校验测试。', data: { ...blankProject, payload: { name: '', path: '/unexpected' } },
   }
   if (text === invalidBatchPrompt) return {
-    text: '批次校验测试。', data: { kind: 'host-action.batch', schemaVersion: 1, actions: [blankProject, unknownAction] },
+    invalidFixture: true, text: '批次校验测试。', data: { kind: 'host-action.batch', schemaVersion: 1, actions: [blankProject, unknownAction] },
   }
   return undefined
 }

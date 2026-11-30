@@ -90,11 +90,11 @@ export interface SessionOptions {
 | sessionId | string | 否 | 须匹配 1 至 64 位小写字母、数字、下划线或连字符，且不能为 con/prn/aux/nul/com1-9/lpt1-9 等保留名（全平台拦截）；create_or_resume 与 disabled 省略时自动生成 UUID；resume_only 时必填 |
 | userId | string | 否 | 可选账户隔离标识；须为合法非空非纯空白 Unicode（拒绝孤立代理项、控制/零宽字符、超过 1024 字节），按精确 UTF-8 字节计算 SHA-256 隔离会话存档/锁/产物，同时共享 runtime 目录；详见专题 11 |
 | persistence | SessionPersistenceMode | 否 | 可选 create_or_resume（默认）、resume_only 或 disabled |
-| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，目录外读写与 Bash 逐次审批）或 bypassPermissions（常规文件读写与 Bash 免审；但提问、safetyCheck 敏感路径、只读目录与 ~/.loom 保护仍生效，POSIX root 无 IS_SANDBOX=1 自动降级）；详见第 06 章 |
+| permissionMode | SessionPermissionMode | 否 | 可选 default（默认，常规目录外读写与 Bash 逐次审批）或 bypassPermissions（常规文件读写与 Bash 免审）。范围外的敏感路径审批、路径与 SDK 状态保护及 POSIX root 降级见第 06 章 |
 | outputDir | string | 否 | 非空路径；不存在时自动递归创建；全平台禁止目录自身为符号链接；纳入文件工具自动放行目录与 submit_result 允许根目录 |
-| domainKnowledgeDir | string | 否 | 传入空串/纯空白/非字符串时抛出 invalid_config；传入非空路径时须已存在且为可读目录，否则抛出 domain_knowledge_unavailable；固定只读 |
+| domainKnowledgeDir | string | 否 | 须为现有可读目录。空字符串、纯空白或非字符串报 invalid_config，目录不可用时报 domain_knowledge_unavailable。文件工具在合法目录内读写免审批 |
 | domainKnowledgeMode | DomainKnowledgeMode | 否 | 可选 hybrid（默认，知识库未命中时声明缺失后再用通用知识补充）或 strict（领域问题未命中时明确说明缺失并拒绝凭通用知识推测）；未配置 domainKnowledgeDir 时传入抛出 invalid_config，详见第 08 章 |
-| skillsDirs | string[] | 否 | 1 至 16 个显式只读技能目录（先声明优先、同 realpath 去重）；格式错抛 invalid_config，目录异常或指向受保护 ~/.loom 抛 skills_unavailable；配置后开放 Skill 工具、input.skill 触发与 listSkills，详见第 08 章 |
+| skillsDirs | string[] | 否 | 1 至 16 个显式技能目录，按声明顺序优先并按 realpath 去重。格式错报 invalid_config，目录异常或指向受保护 ~/.loom 时报 skills_unavailable。文件工具在合法目录内读写免审批，技能调用见第 08 章 |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要
@@ -182,8 +182,8 @@ SDK 启动 `loom-runtime` 前会基于当前进程环境构造净化的子进程
 | workspaceRoot | 用户打开的项目文件夹或产品专属工作区 | 业务读写范围；即便设为用户主目录，工具也无法访问 ~/.loom 下的 SDK 会话目录 |
 | outputDir | 产品专属交付物目录（如 workspaceRoot/output） | 需要隔离代码与生成文件时显式配置 |
 | 宿主设置与密钥 | path.join(app.getPath('userData'), 'settings.json') | 宿主自行加密或 0600 保存 API Key，与 ~/.loom/agent-sdk 互不重叠 |
-| domainKnowledgeDir | 随客户端分发或更新的只读行业 Markdown 目录 | 独立于工作区或放在物理资源目录（Electron 打包用 extraResources，不可打入 app.asar）；建议顶层放置 README.md |
-| skillsDirs | 随客户端分发或业务维护的只读本地技能目录数组 | 按 {dir}/{skill-name}/SKILL.md 组织；同样须为真实物理目录（Electron 打包用 extraResources，不可位于 app.asar 或指向 ~/.loom 受保护目录内部） |
+| domainKnowledgeDir | 客户端分发或业务维护的行业 Markdown 目录 | 可独立于工作区或放在物理资源目录。Electron 打包使用 extraResources，建议顶层放置 README.md |
+| skillsDirs | 客户端分发或业务维护的本地技能目录数组 | 按 {dir}/{skill-name}/SKILL.md 组织并使用真实物理目录。Electron 打包使用 extraResources。SDK 受保护目录不可作为技能目录 |
 
 ---
 

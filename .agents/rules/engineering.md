@@ -23,7 +23,7 @@ paths:
 - 公共契约先于接线；配置、RPC 和模型响应校验各自的已知字段。内部协议严格校验，独立演进的外部响应允许附加字段，但不能放宽必填项、类型、身份或版本检查。
 - 保留 Runtime 的类型化归一化出口；宿主不解析 raw stdout、自然语言或工具字符串来推断成果和执行状态。schema 与公开类型保持单一来源，公开 `.d.ts` 不暴露内部字段（如 `configDir`、`runtimePath`、`ripgrepPath`、`InternalSdkDeps`）。
 - 模型配置只来自显式产品配置；不继承个人 OAuth、ACP 或 ADE 路由。凭证不进入模型工具 schema、普通事件或诊断正文；错误仍保留可定位的路径、错误码和原因。源码与交付产物不引入非白名单的遗留 `CLAUDE_*` / `ANTHROPIC_*` 环境变量或 `claude.ai` 域名。
-- 行业资料（`domainKnowledgeDir`）与受控本地技能（`skillsDirs`）均为只读配置且职责正交，配置透传、加载、检索和采纳分别取证。不能把提示词中出现目录名当作实际读取，也不能把加载资料或技能等同于赋予写权限、内联 shell 宏展开或权限/模型覆写；强制 `realpath` 防符号链接越界并拒绝非普通文件（防 FIFO 挂起）。具体规则遵守[首版设计 §5.3](../../docs/specs/2026-11-17-agent-sdk-extraction-design.md#53-本地行业资料目录)与[受控技能设计](../../docs/specs/2026-11-19-sdk-skills-design.md)。
+- 分别核对行业资料和本地技能的配置透传、加载、检索、采纳。资料与技能加载器按 `realpath` 防越界并拒绝非普通文件，过滤内联 shell 宏及权限和模型覆写。文件工具使用宿主声明的目录授权，详见[工具与权限](../../docs/integration/06-tools-and-permissions.md)。
 - 不为兼容缺口静默切换模型、跳过行业资料/技能校验、或放宽工具权限与 `permissionMode` 不可绕过底线（含受保护 `~/.loom/projects/agent-sdk` 与 `~/.loom/agent-sdk` 目录及 Windows 禁用 `Bash`）。未知、撤销或跨会话的交互回填必须明确处理。
 
 ## 生命周期与异步行为

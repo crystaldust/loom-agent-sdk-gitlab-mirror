@@ -310,6 +310,7 @@ export type QueryParams = {
   messages: Message[]
   systemPrompt: SystemPrompt
   userContext: { [k: string]: string }
+  turnUserContext?: { [k: string]: string }
   systemContext: { [k: string]: string }
   canUseTool: CanUseToolFn
   toolUseContext: ToolUseContext
@@ -873,7 +874,7 @@ async function* queryLoop(
             attemptDirectBase ? createBaseModelFirstContext() : undefined
           queryCheckpoint('query_api_streaming_start')
           const callModelParams = {
-            messages: prependUserContext(messagesForQuery, userContext),
+            messages: prependUserContext(messagesForQuery, userContext, params.turnUserContext),
             systemPrompt: fullSystemPrompt,
             thinkingConfig: toolUseContext.options.thinkingConfig,
             tools: toolUseContext.options.tools,

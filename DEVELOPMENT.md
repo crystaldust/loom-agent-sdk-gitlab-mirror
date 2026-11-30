@@ -31,6 +31,8 @@ npm test                        # 运行全量 Vitest（需已存在 pack:delive
 npm run test:unit               # 运行 tests/unit/（含依赖 pack:delivery 的交付与品牌门禁；定向单测可用 npx vitest run tests/unit/<file>）
 npm run test:integration        # 运行 tests/integration/（加载 dist/runtime/<platform>-<arch>/ 宿主 Runtime）
 npm --prefix examples/electron run start:smoke:diagram # 构建示例并用 Mock 验证 Skill、结构化结果与 React Flow 布局
+npm --prefix examples/electron run test:hardware # 验证 ZIP 导入、Artifact 物化和归档边界
+npm --prefix examples/electron run start:docker # 导入硬件 ZIP 并准备本机 Docker 开发环境
 npm --prefix examples/electron run start:docker -- /path/to/docker-profile.json # 连接已启动的本机 Docker 工作区
 npm --prefix examples/electron run docker:init -- /path/to/docker-profile.json # 为新工作区生成带项目 ID 的配置
 npm --prefix examples/electron run docker:check -- /path/to/docker-profile.json # 检查 Docker、挂载和 Bridge，无需模型凭证
@@ -42,14 +44,14 @@ Electron Docker 接入、TB3 镜像挂载和无界面仿真步骤见 [TB3 Docker
 
 每次成功打包都按生成的归档更新 Electron 示例锁文件的完整性摘要，包括显式允许的本地同版本重打包。示例的 `npm ci` 会校验这个摘要。
 
-`pack_example.sh` 在仓库根目录生成 `loom-electron-demo-YYYYMMDD-HHMM.tgz`，同名归档已存在时退出。它按 Git 跟踪清单读取 `examples/electron/` 当前工作区的文件，打包新文件前先用 `git add` 将其纳入清单。归档保留 `domainKnowledge/`、`skills/` 和示例文档，发布前检查领域知识目录中的 `README.md`、`host-actions.md` 和 `cethik_skills_cascade.json`。如果布局参考图 `cethik-skills-cascade.png` 在本机存在，脚本也会收入归档。客户使用单独交付的 SDK `.tgz` 按 [Electron 示例 README](examples/electron/README.md#安装与刷新交付包) 安装。
+`pack_example.sh` 在仓库根目录生成 `loom-electron-demo-YYYYMMDD-HHMM.tgz`，同名归档已存在时退出。它按 Git 跟踪清单读取 `examples/electron/` 当前工作区的文件，打包新文件前先用 `git add` 将其纳入清单。归档保留根目录的 `host-actions.md`、`scene-instructions.md`、`domainKnowledge/`、`skills/` 和示例文档，发布前检查两份宿主资源及领域知识目录中的 `README.md`、`cethik_skills_cascade.json`。如果布局参考图 `cethik-skills-cascade.png` 在本机存在，脚本也会收入归档。客户使用单独交付的 SDK `.tgz` 按 [Electron 示例 README](examples/electron/README.md#安装与刷新交付包) 安装。
 
 > 文档编写约束：`pack-delivery.mjs` 会对交付包内所有 `.md` 文件执行构建机绝对路径泄漏门禁。编写示例路径时**禁止**使用 `/Users/<name>/...` 或 `C:\Users\<name>\...`，请统一使用 `/opt/...`、`/workspace/...`、`D:\projects\...` 或 `~/.loom/...`。
 
 ## 当前实现与验收边界
 
 - **Extract 基线**：基于 LAC（`main` 提交 `dc5c452e9`）核心 Agent 能力提取；目标部署平台为 Linux x64，Windows x64 与 Apple Silicon macOS 用于开发联调。
-- **本机已验证能力**：ESM/CJS 单文件打包与声明收敛、三平台交叉构建及无内嵌 source map 门禁、出站协议净化、`permissionMode`（`default` / `bypassPermissions`）权限开关与不可绕过底线、行业资料与本地受控技能（`skillsDirs`、`listSkills`、`Skill` 工具与显式触发）只读守卫、`submit_result` 双层校验与自愈、独立会话 JSONL 日志与 OS 排他锁、可选 `userId` 账户隔离、会话全生命周期可观测性扩展（`sdk-observability-v1`：`closing` 过渡态、`RunPhase`、`context.compaction` 全生命周期与熔断、`message.discarded`、`model.retry`、`session.persistence`、错误与正文解耦、`subscribe`、`AbortSignal`、`isRetryableErrorCode` 与 `PersistedTurn.error`）、Runtime 直启禁令，以及 Electron 示例自动化历史与隔离冒烟测试均已通过本机验证。
+- **本机已验证能力**：ESM/CJS 单文件打包与声明收敛、三平台交叉构建及无内嵌 source map 门禁、出站协议净化、`permissionMode`（`default` / `bypassPermissions`）权限开关与不可绕过底线、行业资料与本地受控技能（`skillsDirs`、`listSkills`、`Skill` 工具与显式触发）目录权限与符号链接边界、`submit_result` 双层校验与自愈、独立会话 JSONL 日志与 OS 排他锁、可选 `userId` 账户隔离、会话全生命周期可观测性扩展（`sdk-observability-v1`：`closing` 过渡态、`RunPhase`、`context.compaction` 全生命周期与熔断、`message.discarded`、`model.retry`、`session.persistence`、错误与正文解耦、`subscribe`、`AbortSignal`、`isRetryableErrorCode` 与 `PersistedTurn.error`）、Runtime 直启禁令，以及 Electron 示例自动化历史与隔离冒烟测试均已通过本机验证。
 - **宿主减负验证**：真实 Runtime 验证续聊首页包含崩溃恢复状态，Electron 与可控 SSE 验证重载恢复在途文本和全部挂起交互，以及拒绝旧实例事件。核对项见 [SDK 宿主减负设计](docs/specs/2026-11-18-sdk-host-offloading-design.md)。
 - **本机 Docker 联调**：用 0.4.8 归档安装 Electron Demo，通过 Colima 和真实 DeepSeek 从甲方 Bundle 开发、编译和测试 TB3「到点后等待」技能。验证覆盖 ROS 日志、15 个单测、两项 QYWX 静态检查、Gazebo 导航与等待取消，以及切回默认树。详见 [高优先级修复实施计划](docs/plans/2026-11-26-docker-workspace-rollout.md#验收记录)。
 - **原生 Linux Docker 联调**：在 Linux x64 使用 0.4.7 与 0.4.8 归档、断网 Jazzy 容器和受控 SSE，验证普通用户的 Bridge 启动、真实 Bash、宿主产物映射，以及原会话在升级和回退后继续写入。详见 [高优先级修复实施计划](docs/plans/2026-11-26-docker-workspace-rollout.md)。

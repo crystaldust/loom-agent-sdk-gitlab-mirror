@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,22 +8,30 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { readDockerProfile } from '../../examples/electron/docker-profile.js'
+import * as appDesign from '../../examples/electron/app-design.js'
+import * as diagramMock from '../../examples/electron/diagram-mock.js'
 import * as hostActions from '../../examples/electron/host-actions.js'
 import * as hostCatalog from '../../examples/electron/host-catalog.js'
 import * as platformKnowledge from '../../examples/electron/platform-knowledge.js'
 import * as projectNavigationMock from '../../examples/electron/project-navigation-mock.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
+import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
 import { ContainerSessionProxy } from '../../src/container/containerSessionProxy.js'
-import { createSessionManager, type PersistedTurn, type SessionOptions } from '../../src/index.js'
+import { createSessionManager, type PersistedTurn, type RunInput, type SessionOptions } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 
 const require = createRequire(import.meta.url)
 const exampleDir = join(process.cwd(), 'examples', 'electron')
-const exampleDistDir = join(exampleDir, 'dist')
 const mainScript = ts.transpileModule(readFileSync(join(exampleDir, 'main.ts'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText
+const hardwareProjectInfo = {
+  name: 'fixture project', image: 'fixture-image:1', profile: 'tb3/sim',
+  workspaceRoot: '/ros2_ws', workingDirectory: '/ros2_ws/src/tb3_qywx',
+  domainKnowledgeDir: '/qywx-bundle/tb3_qywx/.qywx',
+  skillsDirs: ['/qywx-bundle/tb3_qywx/.qywx/development/navigation'],
+}
 
 async function fixture(
   createSession: (options: unknown) => Promise<unknown>,
@@ -36,6 +44,10 @@ async function fixture(
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
+  const exampleDistDir = join(dir, 'dist')
+  cpSync(join(exampleDir, 'domainKnowledge'), join(dir, 'domainKnowledge'), { recursive: true })
+  writeFileSync(join(dir, 'host-actions.md'), readFileSync(join(exampleDir, 'host-actions.md')))
+  writeFileSync(join(dir, 'scene-instructions.md'), readFileSync(join(exampleDir, 'scene-instructions.md')))
   const settingsPath = join(dir, 'settings.json')
   writeFileSync(settingsPath, JSON.stringify({ model: 'previous-model', apiKey: 'previous-fixture-key' }))
   const handlers = new Map<string, (...args: any[]) => Promise<any>>()
@@ -46,6 +58,12 @@ async function fixture(
   const sentEvents: { channel: string; event: unknown }[] = []
   let historyReads = 0
   const historyCalls: { method: string; options: unknown }[] = []
+  const prepareHardwareDocker = vi.fn(async (_project: unknown, context: string) => {
+    if (context === 'colima') throw new Error('Docker context「colima」准备失败。SDK Bridge 预检失败。')
+    const sample = readDockerProfile(['--docker', join(exampleDir, 'docker-profile.example.json')])!
+    return { ...sample, domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs }
+  })
+  const listSkills = vi.fn(async (_options: unknown) => ({ status: 'loaded', skills: [], warnings: [] }))
   const startupExit = Symbol('startup exit')
   const logError = vi.fn()
   const historyPage: { turns: PersistedTurn[]; nextCursor: string | null } = {
@@ -70,6 +88,9 @@ async function fixture(
     },
     clipboard: {
       writeText: (text: string) => { copiedTexts.push(text) },
+    },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: false, filePaths: [join(dir, 'project.zip')] }),
     },
     ipcMain: { handle: (channel: string, callback: (...args: any[]) => Promise<any>) => handlers.set(channel, callback) },
     safeStorage: {
@@ -103,6 +124,7 @@ async function fixture(
     require: (name: string) => name === 'electron' ? electron
       : name === '@loom/agent-sdk' ? {
           createSessionManager,
+          listSkills,
           listSessions: async (options: unknown) => {
             historyCalls.push({ method: 'list', options })
             return { sessions: [], nextCursor: null }
@@ -124,7 +146,7 @@ async function fixture(
         }
       : name === './settings' ? settings
       : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
-      : name === './app-design' ? { APP_DESIGN_SKILL: 'app-diagram-authoring' }
+      : name === './app-design' ? appDesign
       : name === './diagram-availability' ? { readDiagramSkillRestrictions: () => undefined }
       : name === './result-history' ? {
           ResultHistory: class {
@@ -138,13 +160,20 @@ async function fixture(
       : name === './platform-knowledge' ? platformKnowledge
       : name === './project-navigation-mock' ? projectNavigationMock
       : name === './project-navigation-smoke' ? { checkProjectNavigation: async () => {} }
-      : name === './diagram-mock' ? { mockAppDesign: {} }
+      : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
       : name === './docker-profile' ? { readDockerProfile }
+      : name === './hardware-project' ? {
+          importHardwareProject: async () => ({ info: hardwareProjectInfo }),
+        }
+      : name === './hardware-docker' ? {
+          listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
+          prepareHardwareDocker,
+        }
       : name === './tool-activity' ? {
           createTimingLog: () => ({ append: () => {}, flush: async () => {} }),
-          ToolActivityTracker: class { observe() { return undefined } },
+          ToolActivityTracker,
         }
       : require(name),
     exports: {},
@@ -177,7 +206,8 @@ async function fixture(
     baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
   })
   return {
-    configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create, saved: () => settings.loadSettings(settingsPath),
+    configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
+    prepareHardwareDocker, listSkills, saved: () => settings.loadSettings(settingsPath),
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
     getWebContentsListeners: () => webContentsListeners,
@@ -191,7 +221,7 @@ async function fixture(
 
 describe('Electron Docker startup failure', () => {
   it.each([
-    ['missing argument', () => ['--docker'], /Use --docker <profile\.json>/],
+    ['missing profile before another flag', () => ['--docker', '--unexpected'], /Use --docker <profile\.json>/],
     ['file not found', (dir: string) => ['--docker', join(dir, 'missing.json')], /missing\.json.*ENOENT/],
     ['invalid JSON', (dir: string) => {
       const path = join(dir, 'invalid.json')
@@ -210,6 +240,54 @@ describe('Electron Docker startup failure', () => {
       f.cleanup()
     }
   })
+})
+
+it('keeps imported configuration on a Docker context failure and uses it for the retry and session', async () => {
+  const create = vi.spyOn(ContainerSessionProxy, 'create').mockResolvedValue({
+    sessionId: 'test',
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+    dispose: async () => {},
+  } as unknown as ContainerSessionProxy)
+  const f = await fixture(async () => { throw new Error('Unexpected host session') }, { startupArgs: () => ['--docker'] })
+  try {
+    const invoke = (channel: string, ...args: unknown[]) => f.handlers.get(channel)!(f.trustedEvent, ...args)
+    expect((await f.bootstrap()).defaults).toMatchObject({
+      scene: 'hardware-skill-development', hardwareImportMode: true, workspaceRoot: '',
+    })
+    await expect(f.configure('test')).rejects.toThrow('请先导入项目并准备 Docker 环境')
+    await expect(invoke('agent:listSessions')).resolves.toEqual({ sessions: [], nextCursor: null })
+    expect(f.historyCalls).toEqual([])
+    await expect(invoke('hardware:prepareDocker')).rejects.toThrow('请先导入硬件项目 ZIP')
+
+    await expect(invoke('hardware:listDockerContexts')).resolves.toEqual({ names: ['colima', 'colima-tb3-loom'], current: 'colima' })
+    await expect(invoke('hardware:importZip')).resolves.toEqual(hardwareProjectInfo)
+    await expect(invoke('hardware:prepareDocker', 'colima')).rejects.toThrow('SDK Bridge 预检失败')
+    expect((await f.bootstrap()).defaults).toMatchObject({
+      workspaceRoot: hardwareProjectInfo.workspaceRoot,
+      domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir,
+      skillsDirs: hardwareProjectInfo.skillsDirs,
+    })
+    await expect(f.configure('test')).rejects.toThrow('请先导入项目并准备 Docker 环境')
+    await expect(invoke('hardware:prepareDocker', 'colima-tb3-loom')).resolves.toEqual({
+      containerId: 'tb3-demo', context: 'colima-tb3-loom',
+    })
+    expect(f.prepareHardwareDocker.mock.calls.map(([, context]) => context)).toEqual(['colima', 'colima-tb3-loom'])
+    expect((await f.bootstrap()).defaults.hardwareDockerContext).toBe('colima-tb3-loom')
+    await expect(invoke('hardware:importZip')).rejects.toThrow('当前窗口无法导入')
+    await expect(f.configure('test', { domainKnowledgeDir: '', skillsDirs: [] })).resolves.toMatchObject({
+      scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',
+    })
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs,
+    }))
+    expect(f.listSkills).toHaveBeenCalledWith(expect.objectContaining({
+      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: expect.objectContaining({ containerId: 'tb3-demo' }),
+    }))
+  } finally {
+    create.mockRestore()
+    f.cleanup()
+  }
 })
 
 it('passes the profile workspace to all Docker history operations', async () => {
@@ -235,6 +313,23 @@ it('passes the profile workspace to all Docker history operations', async () => 
 })
 
 describe('Electron configuration persistence', () => {
+  it('uses the bundled reference directory for the former generated default', async () => {
+    const f = await fixture(async () => ({
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+      dispose: async () => {},
+    }))
+    try {
+      const { domainKnowledgeDir } = (await f.bootstrap()).defaults
+      const legacy = join(domainKnowledgeDir, '..', 'dist', 'knowledge-views', 'assistant')
+      await f.save({ domainKnowledgeDir: legacy })
+      expect((await f.bootstrap()).defaults.domainKnowledgeDir).toBe(domainKnowledgeDir)
+      await f.configure('fixture', { domainKnowledgeDir: legacy })
+      expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ domainKnowledgeDir }))
+    } finally {
+      f.cleanup()
+    }
+  })
+
   it('scopes startup progress to the invoking request and supplies explicit model budgets', async () => {
     const requestId = '21f47445-8242-4780-9ef3-d591a7f10051'
     const progress = { phase: 'initialize', status: 'slow', elapsedMs: 5_005 } as const
@@ -500,6 +595,64 @@ describe('Electron configuration persistence', () => {
   })
 })
 
+it('accepts Write or Edit on the drawing file, and rejects failed or unrelated saves', async () => {
+  let run = 0
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    const designPath = join(realpathSync(options.workspaceRoot), 'app-design.json')
+    const otherPath = join(options.workspaceRoot, 'other.json')
+    writeFileSync(designPath, JSON.stringify(diagramMock.mockAppDesign))
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+      send: async (request: RunInput) => {
+        const runId = 'design-' + ++run
+        expect(request.skill).toEqual(run === 4 ? undefined : {
+          name: appDesign.APP_DESIGN_SKILL, args: JSON.stringify({ designPath }),
+        })
+        const base = { sessionId: 'test', sessionInstanceId: 'instance', runId, timestamp: Date.now() }
+        if (run !== 2) {
+          const toolName = run < 4 ? 'Write' : 'Edit'
+          const filePath = run === 6 ? otherPath : run >= 4 ? './app-design.json' : designPath
+          options.onEvent({ ...base, sequence: 1, type: 'tool.started', toolUseId: 'save', toolName, input: { file_path: filePath } })
+          options.onEvent({ ...base, sequence: 2, type: 'tool.completed', toolUseId: 'save', toolName, isError: run === 5, outputPreview: '' })
+        }
+        options.onEvent({
+          ...base, sequence: 3, type: 'run.completed',
+          result: {
+            runId, status: 'completed', text: '', referenceFiles: [],
+            files: [{ path: run === 1 ? otherPath : designPath, name: 'app-design.json' }],
+            invokedSkills: [{ name: appDesign.APP_DESIGN_SKILL, trigger: run === 4 ? 'model' : 'explicit', skillDir: '', skillFile: '' }],
+          },
+        })
+        return { runId }
+      },
+      dispose: async () => {},
+    }
+  })
+  try {
+    await f.configure('fixture')
+    for (let index = 0; index < 3; index++) {
+      await f.handlers.get('agent:send')!(f.trustedEvent, {
+        text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
+      })
+    }
+    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '更新工作区设计' })
+    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改失败', skill: appDesign.APP_DESIGN_SKILL })
+    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改其他文件', skill: appDesign.APP_DESIGN_SKILL })
+    const completed = f.sentEvents.filter(entry => (entry.event as { type?: string }).type === 'run.completed')
+    expect(completed.map(entry => entry.event)).toEqual([
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未交付当前工作区') }),
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
+      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
+      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('本轮保存 app-design.json 失败') }),
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
+    ])
+  } finally {
+    f.cleanup()
+  }
+})
+
 it.each([false, true])('keeps the execution budget after unconfirmed manual cancellation (waiting for input: %s)', async waiting => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
   const dispose = vi.fn(async () => {})
@@ -534,11 +687,38 @@ it.each([false, true])('keeps the execution budget after unconfirmed manual canc
   }
 })
 
+it('keeps the latest Bash output and final state in the same card across renderer bootstrap', async () => {
+  const base = { sessionId: 'test', sessionInstanceId: 'instance', runId: 'fixture-run', toolUseId: 'fixture-bash', toolName: 'Bash' }
+  let onEvent!: SessionOptions['onEvent']
+  const f = await fixture(async (input) => {
+    onEvent = (input as SessionOptions).onEvent
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionId: base.sessionId, sessionInstanceId: base.sessionInstanceId }),
+      dispose: async () => {},
+    }
+  })
+  try {
+    await f.configure('fixture')
+    onEvent({ ...base, sequence: 1, timestamp: 10, type: 'tool.started', input: { command: 'colcon build' } })
+    onEvent({ ...base, sequence: 2, timestamp: 20, type: 'tool.progress', outputDelta: 'first\n' })
+    expect((await f.bootstrap()).history).toEqual([expect.objectContaining({
+      toolActivity: expect.objectContaining({ status: 'running', outputPreview: 'first\n', lastOutputAt: 20 }),
+    })])
+    onEvent({ ...base, sequence: 3, timestamp: 50, type: 'tool.completed', isError: true, execution: { exitCode: null, timedOut: true }, outputPreview: 'first\n' })
+    expect((await f.bootstrap()).history).toEqual([expect.objectContaining({
+      toolActivity: expect.objectContaining({ status: 'timed_out', outputPreview: 'first\n', durationMs: 40 }),
+    })])
+  } finally {
+    f.cleanup()
+  }
+})
+
 it('uses the Docker profile budget and pauses it while waiting for interaction', async () => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
   const runId = 'fixture-run'
   const eventBase = { sessionId: 'docker-test', sessionInstanceId: 'docker-instance', runId, timestamp: 0 }
   let onEvent: SessionOptions['onEvent']
+  const send = vi.fn(async () => ({ runId }))
   const cancel = vi.fn(async () => {
     onEvent({
       ...eventBase, sequence: 3, type: 'run.completed',
@@ -551,7 +731,7 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     return {
       sessionId: eventBase.sessionId,
       getState: () => ({ ...eventBase, lifecycle: 'ready' }),
-      send: async () => ({ runId }),
+      send,
       cancel,
       dispose: async () => {},
     } as unknown as ContainerSessionProxy
@@ -566,11 +746,33 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
         return ['--docker', path]
       },
     })
-    await f.configure('fixture')
+    expect((await f.bootstrap()).defaults).toMatchObject({
+      scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws', dockerContainer: 'tb3-demo',
+    })
+    await expect(f.configure('fixture', { scene: 'drawing' })).rejects.toThrow('项目绘图仅支持本机工作区')
+    await expect(f.configure('fixture', { scene: 'assistant' })).rejects.toThrow('Docker 工作区用于开发模组技能')
+    await expect(f.configure('fixture', {
+      sessionId: 'drawing-00000000-0000-4000-8000-000000000000', persistence: 'resume_only',
+    })).rejects.toThrow('项目绘图仅支持本机工作区')
+    expect(create).not.toHaveBeenCalled()
+    await expect(f.configure('fixture')).resolves.toMatchObject({
+      scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws', history: [],
+    })
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceRoot: '/ros2_ws',
+      outputDir: '/ros2_ws/delivery',
+      executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      instructions: expect.stringContaining('当前场景为开发模组技能'),
       model: expect.objectContaining({ requestTimeoutMs: 120_000 }),
     }))
+    expect(create.mock.calls[0][0].instructions).not.toContain('host-action.delete-project')
+    expect(() => f.handlers.get('demo:resolveProject')!(f.trustedEvent, { projectName: '示例' }))
+      .toThrow('当前场景不允许进入项目')
+    await expect(f.handlers.get('agent:send')!(f.trustedEvent, { text: '画图', skill: appDesign.APP_DESIGN_SKILL }))
+      .rejects.toThrow('项目绘图仅支持本机工作区')
+    expect(send).not.toHaveBeenCalled()
     await f.handlers.get('agent:send')!(f.trustedEvent, 'fixture run')
+    expect(send).toHaveBeenCalledWith({ text: 'fixture run' })
     await vi.advanceTimersByTimeAsync(1_000)
     onEvent!({ ...eventBase, sequence: 1, type: 'run.phase', phase: 'waiting_interaction' })
     await vi.advanceTimersByTimeAsync(10_000)

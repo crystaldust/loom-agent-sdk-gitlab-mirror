@@ -62,16 +62,107 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+const CREDENTIAL_FORMATS = [
+  /sk-[A-Za-z0-9_-]{8,}/gi,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /"?x-api-key"?\s*[:=]\s*"?[^\s,;"}]+"?/gi,
+]
+const CREDENTIAL_PATTERN = new RegExp(CREDENTIAL_FORMATS.map(format => format.source).join('|'), 'gi')
+const REDACTED = '[REDACTED]'
+
 export function scrubApiKey(text: string, apiKey?: string): string {
   let out = text
   if (apiKey) {
-    out = out.split(apiKey).join('[REDACTED]')
+    out = out.replaceAll(apiKey, REDACTED)
   }
-  out = out.replace(
-    /(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|"?x-api-key"?\s*[:=]\s*"?[^\s,;"}]+"?)/gi,
-    '[REDACTED]',
-  )
-  return out
+  return out.replace(CREDENTIAL_PATTERN, REDACTED)
+}
+
+const CREDENTIAL_MARKERS = ['sk-', 'bearer', 'x-api-key', '"x-api-key']
+const MAX_MARKER_PREFIX = Math.max(...CREDENTIAL_MARKERS.map(marker => marker.length - 1))
+const INCOMPLETE_CREDENTIAL = /(?:sk-[a-z0-9_-]*|bearer(?:\s+[a-z0-9._~+/=-]*)?|"?x-api-key"?(?:\s*[:=]\s*"?[^\s,;"}]*|\s*))$(?![\s\S])/i
+const MAX_CREDENTIAL_BUFFER = 4096
+
+function maskCredentialPrefix(text: string, cut: number, apiKey: string): { output: string; cut: number } {
+  // Recognized values can overlap, such as Bearer text containing an
+  // x-api-key marker. Mask their union without splitting it at a chunk edge.
+  const ranges = CREDENTIAL_FORMATS.flatMap(format => Array.from(text.matchAll(format), match => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  })))
+  if (apiKey) {
+    for (let start = text.indexOf(apiKey); start >= 0; start = text.indexOf(apiKey, start + apiKey.length)) {
+      ranges.push({ start, end: start + apiKey.length })
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start)
+  const merged: typeof ranges = []
+  for (const range of ranges) {
+    const last = merged.at(-1)
+    if (last && range.start < last.end) last.end = Math.max(last.end, range.end)
+    else merged.push(range)
+  }
+
+  let offset = 0
+  let output = ''
+  for (const range of merged) {
+    if (range.start >= cut) break
+    if (range.end > cut) {
+      cut = range.start
+      break
+    }
+    output += text.slice(offset, range.start) + REDACTED
+    offset = range.end
+  }
+  return { output: output + text.slice(offset, cut), cut }
+}
+
+export function scrubToolOutput(text: string, apiKey: string): string {
+  return maskCredentialPrefix(text, text.length, apiKey).output
+}
+
+export class ToolOutputRedactor {
+  private readonly credentialTails = new Map<string, string | null>()
+
+  constructor(private readonly apiKey: string) {}
+
+  push(toolUseId: string, chunk: string): string {
+    const pending = this.credentialTails.get(toolUseId)
+    if (pending === null) return ''
+    const text = (pending ?? '') + chunk
+    const incompleteCredential = text.search(INCOMPLETE_CREDENTIAL)
+    let cut = incompleteCredential < 0 ? text.length : incompleteCredential
+    // Evaluate exact and formatted credentials against the same raw text.
+    // Substitution of one match could otherwise expose an overlapping value.
+    let held = Math.min(text.length, this.apiKey.length - 1)
+    while (held > 0 && !this.apiKey.startsWith(text.slice(-held))) held--
+    if (held > 0) cut = Math.min(cut, text.length - held)
+    // A marker can itself be split across frames, before the expression can
+    // identify the credential that follows it.
+    const last = text.slice(-MAX_MARKER_PREFIX).toLowerCase()
+    for (const marker of CREDENTIAL_MARKERS) {
+      for (let length = 1; length < marker.length; length++) {
+        if (last.endsWith(marker.slice(0, length))) cut = Math.min(cut, text.length - length)
+      }
+    }
+    const safe = maskCredentialPrefix(text, cut, this.apiKey)
+    cut = safe.cut
+    if (cut === text.length) {
+      this.credentialTails.delete(toolUseId)
+    } else if (text.length - cut <= MAX_CREDENTIAL_BUFFER) {
+      this.credentialTails.set(toolUseId, text.slice(cut))
+    } else {
+      // Avoid unbounded buffering or exposing the continuation of an
+      // unusually long credential. The command still supplies a final preview.
+      this.credentialTails.set(toolUseId, null)
+      return safe.output + REDACTED
+    }
+    return safe.output
+  }
+
+  finish(toolUseId: string): void {
+    this.credentialTails.delete(toolUseId)
+  }
 }
 
 const SECRET_DETAIL_KEY_RE =

@@ -13,21 +13,27 @@
     "docker:check": "npm run build:ts && node docker-tools.cjs check",
     "start:mock": "npm run start -- --mock",
     "start:smoke": "npm run start -- --smoke",
-    "start:smoke:diagram": "npm run start -- --smoke-diagram"
+    "start:smoke:diagram": "npm run start -- --smoke-diagram",
+    "test:hardware": "npm run build:ts && node --test tests/hardware-project.test.cjs"
   },
   "dependencies": {
-    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.9.tgz",
+    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.11.tgz",
     "@xyflow/react": "^13.0.0",
     "elkjs": "^0.12.1",
     "html-to-image": "1.11.11",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "tar-stream": "^3.3.0",
+    "yaml": "^2.9.1",
+    "yauzl": "^3.4.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@types/tar-stream": "^3.1.5",
+    "@types/yauzl": "^3.4.0",
     "electron": "^35.0.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.7.0"

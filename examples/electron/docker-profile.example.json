@@ -1,6 +1,7 @@
 {
   "workspaceRoot": "/ros2_ws",
   "outputDir": "/ros2_ws/delivery",
+  "runTimeoutMs": 900000,
   "executionTarget": {
     "kind": "docker",
     "containerId": "tb3-demo",

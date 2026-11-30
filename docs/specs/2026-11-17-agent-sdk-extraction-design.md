@@ -10,6 +10,8 @@
 
 ## 1. 目标与交付边界
 
+本文记录首版设计。目录授权已更新，当前文件工具行为见[工具权限矩阵](../integration/06-tools-and-permissions.md#2-默认权限决策矩阵)。
+
 从 LAC 提取必要的本地 Agent 执行能力，形成一个在 Electron 主进程运行的 Node.js / TypeScript SDK 包，配套一个 Linux 原生 Agent Runtime 可执行文件与静态检索工具。对接方保留既有输入框、消息界面和业务页面；SDK 接收用户文本、直连配置的模型服务、执行受控工具，并将运行状态、交互请求、结构化结果和本机文件引用交还宿主。
 
 首版模型访问固定采用 Anthropic Messages 兼容协议（HTTP / SSE），目标为对接方部署或指定的 DeepSeek 兼容服务。不使用 ACP（Agent Client Protocol）模型隧道，不实现 OpenAI Chat Completions / Responses 方言（dialect）转换。

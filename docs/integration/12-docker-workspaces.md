@@ -101,13 +101,15 @@ const ready = await checkDockerWorkspace({
 
 用 `onStartupProgress` 展示握手、创建和恢复等阶段，启动预算与模型请求预算分别配置。详见 [02 初始化与配置](02-initialization-and-configuration.md)。
 
+Docker 会话先等待 Bridge 握手，再等待容器内 Runtime 完成握手及会话打开。Bridge 握手和 Runtime 握手各自使用 `runtimeTimeouts.initializeMs`，默认各 30 秒。宿主等待会话打开的期限为 Runtime 握手预算加相应的新建或恢复预算，再加 5 秒通信余量。带会话 ID 的 `create_or_resume` 取新建和恢复预算中较大的值。`setupScript` 的 15 秒采样期限和工作区预检分别计时。
+
 | 配置 | Docker 模式语义 |
 |---|---|
 | containerId | 已运行容器的名称或 ID。SDK 核验后将本次会话固定到完整容器 ID |
 | workspaceRoot | 容器内工作区边界，须位于经核验的读写绑定挂载 |
 | workingDirectory | 容器内 Runtime 的初始工作目录，位于 workspaceRoot 内。TB3 可从 src/tb3_qywx 起步，同时保留整个 ros2_ws 工作区 |
-| outputDir | 可选容器产物目录，须由已声明的读写绑定挂载覆盖 |
-| domainKnowledgeDir、skillsDirs | 容器内可读的资料目录和技能目录。为其绑定业务所需的只读资源 |
+| outputDir | 可选容器产物目录，须由已声明的读写绑定挂载覆盖。可以独立于 workspaceRoot，目录内文件工具读写免审批 |
+| domainKnowledgeDir、skillsDirs | 容器内资料和技能目录。SDK 文件工具在目录内读写免审批，实际写入由容器用户和挂载权限决定 |
 | setupScript | 宿主选定的可信容器脚本，启动时采样环境。优先使用镜像内置或只读挂载的脚本 |
 | env | 业务环境变量键值。HOME、IS_SANDBOX、SDK 保留变量和模型凭证由宿主管理 |
 | bundleMountPath、stateHomeDir | 可选，分别默认为 /opt/loom 和 /var/loom-home。改变时须同步变更容器挂载和启动配置 |
@@ -173,7 +175,7 @@ export function removeWorkspaceSession(
 
 ## 5. 工具事件与宿主产物
 
-- 在 `tool.completed.execution` 存在时读取 Bash 退出码、信号、超时或取消字段。使用 `tool.progress` 和 `outputPreview` 展示输出。字段与示例见 [05 工具执行事件](05-events-and-message-formats.md#53-工具执行事件)。
+- Bash 执行期间通过 `tool.progress.outputDelta` 提供有界的 stdout 和 stderr 增量，与 `tool.started` 使用相同的 `toolUseId`。用 `outputPreview` 展示结束时的预览，并从 `tool.completed.execution` 读取退出码、信号、超时或取消字段。静默期间工具继续按命令期限运行。字段与示例见 [05 工具执行事件](05-events-and-message-formats.md#53-工具执行事件)。
 - Agent 通过 `submit_result` 提交文件，SDK 核验容器真实路径、绑定挂载及宿主映射。成功的 `RunResult.files[].path` 是宿主路径，`containerPath` 保留容器路径。宿主打开或复制产物使用 `path`。
 - 容器侧的行业资料引用与技能元数据使用容器路径。界面应通过已知业务挂载处理需要打开的资料，产物直接使用经过核验的文件引用。相关约定见 [04 输入与成果](04-inputs-outputs-and-results.md)。
 

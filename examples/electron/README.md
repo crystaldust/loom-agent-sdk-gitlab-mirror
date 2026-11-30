@@ -17,7 +17,7 @@
 首次安装和每次替换 SDK 时，在示例目录显式安装配套的本地归档。该命令同时安装 Demo 依赖。
 
 ```bash
-npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.9.tgz
+npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.11.tgz
 ```
 
 从 SDK 仓库运行示例时，配套归档生成在仓库的 `dist/delivery/`，也可以在示例目录执行 `npm ci`。
@@ -82,9 +82,25 @@ npm run start:smoke
 - 验证应用设计 Skill 的结构化结果、两张图的切换、纵向和横向布局，以及样例流程的无重叠和连线避让。
 - 验证宿主动作的空白表单、上下文预填、对象定位、示意弹窗、批量提交和历史恢复，以及忽略无效动作。
 
-### 4. 连接本机 Docker 工作区
+### 4. 导入硬件 ZIP 并准备 Docker
 
-新项目先生成配置并填写容器与宿主挂载目录，已有项目沿用原配置。
+在已运行的本机 Docker 中准备项目 Compose 声明的 Linux amd64 业务镜像。镜像需要包含项目使用的 ROS 发行版、Colcon 和 C++ 工具链。然后在本目录启动：
+
+```bash
+npm run start:docker
+```
+
+1. 在「开发模组技能」配置中点击「导入硬件项目 ZIP」。示例支持一个 QYWX v1 Delivery Bundle，其中只有一个面向 /ros2_ws 的 Compose Profile 和一个服务。导入后界面显示项目、镜像、工作区、Agent 初始目录、领域知识和已声明的只读技能目录。
+2. 选择 Docker context 并点击「准备 Docker」。默认选中启动 Demo 时的 context，所选 context 用于创建或复用容器、核验挂载、扫描技能和创建会话，作用范围是当前 Demo 进程。项目源码在可写工作副本中，领域知识和技能从只读 Bundle 读取，选中的 Artifact 和 SDK 二进制也只读挂载。容器使用宿主设定的断网、非 root 配置。包内仿真命令由宿主留给单独的仿真流程。
+3. 点击「启动会话」，提交技能开发任务。如果包内有示例用户提示，会填到输入框供编辑。构建、测试和仿真范围由本轮消息确定。会话沿用现有的模型代理、工具审批、历史和成果展示。
+
+项目数据存在 Electron 用户数据目录下的 hardware-projects。再次导入同一份 ZIP 会继续使用原工作区和会话历史，退出 Demo 后其容器可供下次复用。要换项目，重新启动 Demo 后选另一个 ZIP。
+
+预检错误会显示所选 context。Apple 芯片上如果 Linux amd64 Bridge 退出且握手失败，可切换到启用了 Rosetta 的 Colima context 并重试，已解析的项目目录仍可查看。
+
+### 5. 连接已有本机 Docker 工作区
+
+如果项目和容器已通过其他方式准备，可以用原来的 JSON 配置入口。新配置先生成并填写容器与宿主挂载目录，已有项目沿用原配置。
 
 ```bash
 npm run docker:init -- /path/to/docker-profile.json
@@ -92,7 +108,7 @@ npm run docker:check -- /path/to/docker-profile.json
 npm run start:docker -- /path/to/docker-profile.json
 ```
 
-启动参数由 Electron 主进程读取。Demo 与 SDK 安装在宿主，技能编译和工具在容器内执行。会话、历史与技能扫描使用同一份配置，模型请求由宿主代理。配置可以预设容器内的领域知识与技能目录。TB3 样例已经配置 `ROS_LOG_DIR`。首次准备容器、启动仿真和可复制的任务见 [TB3 Docker 快速上手](docs/tb3-docker-quickstart.md)。
+启动参数由 Electron 主进程读取。使用 Docker 配置启动时，Demo 进入「开发模组技能」场景。常驻助手和项目绘图使用本机工作区。Demo 与 SDK 安装在宿主，技能编译和工具在容器内执行。会话、历史与技能扫描使用同一份配置，模型请求由宿主代理。配置可以预设容器内的领域知识与技能目录。TB3 样例已经配置 `ROS_LOG_DIR`。首次准备容器、启动仿真和可复制的任务见 [TB3 Docker 快速上手](docs/tb3-docker-quickstart.md)。
 
 ## 从对话触发宿主动作
 
@@ -100,9 +116,9 @@ npm run start:docker -- /path/to/docker-profile.json
 
 宿主动作约定用一次 `submit_result` 提交整组动作。Electron 主进程只消费成功轮次，严格校验 [宿主动作协议](docs/agent-host-action-protocol.md) 的版本和字段，批次中有无效动作时忽略整批。持久化会话将校验后的结果随轮次保存，点击历史入口时按当前账号重新定位。定位优先核对 ID，只有名称时精确匹配。ID 不存在或与名称冲突时提示用户核对。
 
-宿主动作规则单独放在 [domainKnowledge/host-actions.md](domainKnowledge/host-actions.md)，涉及项目、模组或技能操作时由 Agent 按需读取。示例默认使用随包的 `domainKnowledge/`，可在「配置」中换目录，或通过 `LOOM_DOMAIN_KNOWLEDGE_DIR` 设置默认路径。使用自定义目录时，可将动作说明放进该目录，并从其 `README.md` 链接。修改文件后，Agent 可在后续轮次读取新内容。换目录时重新启动或恢复会话。
+Electron 启动时读取 [宿主动作手册](host-actions.md) 和 [场景提示词](scene-instructions.md)。新建或恢复会话时，主进程按场景筛选动作，用同一份筛选结果生成 Agent 指令和宿主白名单。项目内绘图只提供模组和技能动作，遇到平台项目管理请求时用正文提示回到常驻助手。修改这两份宿主资源后重启 Demo 生效。
 
-新建或恢复会话时，主进程会读取当前领域知识目录中的 [qywx-app-knowledge.md](domainKnowledge/qywx-app-knowledge.md)，通过 `SessionOptions.instructions` 在 Runtime 启动时注入群衍万象的平台与业务知识。编辑这份文件后，重新启动或恢复会话即可加载新版。自定义目录可以提供同名文件。
+Runtime 预载领域知识导航，平台知识、行业参考和测试硬件目录按需读取。常驻助手可在「配置」中更换参考资料目录，或通过 `LOOM_DOMAIN_KNOWLEDGE_DIR` 设置默认路径。更换目录后重开会话，宿主动作继续由主进程提供。详见 [场景知识和技能加载](docs/knowledge-loading.md)。
 
 模型有时会在编辑技能的动作里附带 `moduleName`。示例接收时会丢弃这个附加字段，仍按协议使用 `skillId` 或 `skillTitle` 定位技能。
 
@@ -110,20 +126,26 @@ npm run start:docker -- /path/to/docker-profile.json
 
 ## 生成应用设计图并优化布局
 
-1. 在本目录执行 `npm run start:mock`。打开「配置」，点击「使用示例目录」，再点击「启动会话」。
-2. 在输入框上方选择 `app-diagram-authoring`，发送「设计一个报修派单应用。信息不全时退回补充，信息齐全后派单并通知申请人」。Mock 会返回这套预设设计。使用 `npm start` 接入实际模型后，可以描述自己的应用或提交修改要求。
-3. 在生成结果中点击「查看流程图」或「查看系统概要设计」。流程图表达执行顺序，包含条件分支和回路。概要设计按业务、组合和基础能力展示技能及组成关系。切换「纵向布局」或「横向布局」会重新排版当前图。
+1. 在本目录执行 `npm run start:mock`。打开「配置」，选择项目工作区，把「新会话场景」设为「项目绘图」，点击「启动会话」。该场景使用示例内置的绘图 Skill 和领域参考目录。
+2. 发送「我要开发一个园区报修派单应用。」，在提问卡上选择「自动派单」，Mock 会在同一轮生成预设双图。使用 `npm start` 接入实际模型后，可以描述自己的应用或提交修改要求。
+3. 在生成结果中点击「查看流程图」或「查看系统概要设计」。流程图表达执行顺序，包含条件分支和回路。概要设计按业务、组合和基础能力展示技能及组成关系，`data.module` 相同的技能归入同一个有标题的框，未填写模组的节点统一放在一个无标题框内。切换「纵向布局」或「横向布局」会重新排版当前图。
 
-Agent 用 `submit_result` 提交流程和技能的结构化数据。流程图有一个开始节点和一个公共结束节点，所有分支最终汇入同一个结束节点。示例校验节点 ID、分支、可达性和技能引用，再用 ELK 计算节点位置及正交连线，由 React Flow 渲染。遇到已有的多个结束节点时，将各分支结尾保留为步骤并接入同一个结束节点。切换方向在前端完成。渲染进程重载时可从当前会话的最近一次设计结果恢复入口。
+在项目绘图会话中，主进程每轮显式激活绘图 Skill。Skill 将工作区根目录下的 `app-design.json` 定义为设计文件。Agent 用 `Write` 或 `Edit` 保存，回读后通过 `submit_result.files` 登记文件。主进程核对本轮保存和交付路径，再读取、校验并生成图卡。绘图会话的图卡在每次点击时重新读取项目文件。`workflow` 和 `systemDesign` 各是一份 React Flow JSON，包含 `nodes`、`edges` 和 `viewport`。打开画布时，ELK 计算所选方向的节点位置及正交连线。历史 v1 图读取时转换为 v2，旧图的多个结束节点汇入一个公共结束节点。
 
-在任一张图的左下角点击「导出 PNG」，选择保存位置即可导出当前排列方向的整张图。导出包含节点、连线、分支文字和技能状态，不受当前缩放和平移影响。
+业务宿主如需调整保存位置，可修改随宿主部署的绘图 Skill 路径定义，并让 UI 读写和成果校验使用同一项目路径。
 
-在图的工具栏点击「查看绘图数据」。
+涉及硬件时，Agent 查阅 [设备能力目录](domainKnowledge/cethik_skills_cascade.json) 选择与业务步骤匹配的设备和技能。没有合适的硬件或指定设备缺乏所需能力时，概要图节点的 `data.capabilityGap` 记录缺失原因。引用该缺口的流程节点和概要图节点会显示「能力缺失」。
+
+在同一绘图会话中直接发送修改要求，Agent 会读取工作区的当前文件。重新启动或恢复会话会载入该文件的图卡。示例保留历史结果，画布用于查看和导出。宿主若支持界面保存，可在同一项目路径协调两个写入入口，并在保存后重新加载。
+
+在任一张图的左下角点击「导出 PNG」，选择保存位置即可导出当前排列方向的整张图。导出包含节点、连线、分支文字、模组框和技能状态，不受当前缩放和平移影响。
+
+在图的工具栏点击「查看绘图数据」，可浏览并复制以下内容。 [应用设计 Skill](skills/app-diagram-authoring/SKILL.md)
 
 - 「React Flow JSON」提供当前图已排版的 `nodes`、`edges` 和 `viewport`，使用 React Flow 内置节点和连线类型即可显示。
 - 「Playground JSX」可复制到已安装 `@xyflow/react` 的 React 环境中作为 `App.jsx` 运行，其中包含 ELK 的原始连线路径。
 - 「Mermaid」可复制到支持 Mermaid 的编辑器或 Markdown 的 `mermaid` 代码块。文本保留当前图的布局方向、分支条件、依赖连线和技能状态，由 Mermaid 计算坐标和走线。
-- 「Agent 原始 JSON」保留本轮提交的设计内容。
+- 「设计 JSON」提供完整的 v2 设计，包含两张图及其初始坐标。
 
 持久化会话的设计数据和技能状态保存在 Electron 用户数据目录下，并与对应轮次一起显示在历史预览和续聊页面。
 
@@ -133,7 +155,9 @@ Agent 用 `submit_result` 提交流程和技能的结构化数据。流程图有
 
 Runtime 握手默认 30 秒。部署机器确有慢启动时，可在启动示例前设置 `LOOM_DEMO_INITIALIZE_TIMEOUT_MS=90000`。PowerShell 使用 `$env:LOOM_DEMO_INITIALIZE_TIMEOUT_MS = '90000'`。启动阶段超过 5 秒后，界面会显示当前等待的阶段，用户数据目录下的 `agent-timing.jsonl` 记录阶段耗时。
 
-单轮交互执行预算为 5 分钟，等待用户回答或审批期间暂停。预算用完时示例自动发起取消，取消无法确认时关闭当前会话。
+单轮交互执行预算默认 5 分钟。`docker:init` 生成的 TB3 配置通过 `runTimeoutMs` 设置为 15 分钟，ZIP 导入创建的 Docker 工作区使用 30 分钟。等待用户回答或审批期间暂停。预算用完时示例自动发起取消，取消无法确认时关闭当前会话。
+
+Docker 中执行 Bash 时，工具卡片显示当前耗时和收到的输出。连续 30 秒未收到输出时显示提示，命令结束后根据执行结果显示成功、失败、超时或取消。
 
 ## 切换会话权限
 

@@ -12,6 +12,16 @@ npm install --no-save --package-lock=false /path/to/loom-agent-sdk.tgz
 
 已有开发容器时按下一节连接。第一次从甲方交付展开工作区时，直接进入[首次准备 TB3 工作区](#首次准备-tb3-工作区)。
 
+## 导入 TB3 ZIP
+
+ZIP 导入使用项目的 `release-manifest.json`、`.qywx/qywx.yaml` 和唯一的 Compose Profile。对于 `nav2-jazzy-1.3.14-qywx-example.zip`，Profile 为 `tb3/sim`，镜像以实际的 `compose.yaml` 为准。此示例的 `tb3_nav2` Artifact 只提供演示节点清单，业务镜像提供真实开发依赖。
+
+```bash
+npm run start:docker
+```
+
+在配置中点击「导入硬件项目 ZIP」，确认自动回填的目录，然后选择 Docker context 并点击「准备 Docker」。TB3 的领域知识来自容器内的 `/qywx-bundle/tb3_qywx/.qywx`，技能目录由其中的 `development/catalog.yaml` 推导。ZIP 导入的工作区每轮有 30 分钟执行预算。启动会话后，输入框会载入包内的直线规划器示例任务。运行构建和单测时，在任务末尾要求相应的 Bash 调用显式设置 `timeout: 300000`（5 分钟）。只验证开发时可以把仿真留到后续验收。 [导入结构与工作区说明](../README.md#4-导入硬件-zip-并准备-docker)
+
 ## 连接已有开发容器
 
 先设置配置文件路径。新项目运行 `docker:init` 生成配置，再填写正在运行的容器名、实际宿主工作区和会话目录。已有项目沿用原配置，可直接运行 `docker:check`。
@@ -118,7 +128,7 @@ docker exec tb3-demo timeout 45s bash -ec '
 
 ## 启动 Demo 并运行任务
 
-确认仿真的五个生命周期节点都显示 `active [3]` 后再启动。完整的开发、编译、单测和仿真可能超过默认的 5 分钟。启动前在配置文件顶层设置 `"runTimeoutMs": 900000`，给单轮留出 15 分钟。等待审批或回复提问时暂停计时。模型请求和单条 Bash 命令的超时分别生效。
+确认仿真的五个生命周期节点都显示 `active [3]` 后再启动。`docker:init` 生成的 TB3 配置包含 `"runTimeoutMs": 900000`，给单轮留出 15 分钟。已有配置可在顶层补上该值。冷构建或多场景仿真可按实测提高到 `1800000`（30 分钟）。等待审批或回复提问时暂停整轮计时。模型请求和单条 Bash 命令各自计时。
 
 ```bash
 npm run start:docker -- "$TB3_PROFILE"
@@ -130,7 +140,7 @@ npm run start:docker -- "$TB3_PROFILE"
 2. 点击「启动会话」。使用默认按需审批时，在窗口确认本轮需要执行的命令。
 3. 复制下面的任务发送给 Agent。报告和日志在宿主工作区的 `delivery/`，也会以文件产物出现在 Demo 的结构化结果中。
 
-> 按当前工作区 QYWX 规范创建 TB3「到点后等待」技能。通过 NavigateToPose 请求显式选择新行为树，抵达后调用 Nav2 原生 Wait 等待 2 秒。编译安装，执行单测和 QYWX 静态检查。运行 Gazebo 验证正常到达后等待，以及等待期间取消，记录 Wait 反馈和导航终态。把验收报告和实际日志写入 /ros2_ws/delivery，并用 submit_result 提交。
+> 按当前工作区 QYWX 规范创建 TB3「到点后等待」技能。通过 NavigateToPose 请求显式选择新行为树，抵达后调用 Nav2 原生 Wait 等待 2 秒。编译安装，执行单测和 QYWX 静态检查。编译和测试的 Bash 调用显式设置 `timeout: 300000`，冷构建可根据实测用 `480000` 到 `600000` 毫秒。运行 Gazebo 验证正常到达后等待，以及等待期间取消，记录 Wait 反馈和导航终态。把验收报告和实际日志写入 /ros2_ws/delivery，并用 submit_result 提交。
 
 样例通过 `executionTarget.env.ROS_LOG_DIR` 把 Agent 调用 ROS 的日志写入工作区。普通用户启动的容器只需要对工作区和挂载的会话目录有写权限。每次 Agent 构建后，运行安装产物的命令须重新加载 `/ros2_ws/install/setup.bash`。
 

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 import { emitStartupProgress, throwIfStartupAborted } from '../appServerClient.js'
 import { normalizeBaseUrl } from '../env.js'
-import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey } from '../errors.js'
+import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubToolOutput, ToolOutputRedactor } from '../errors.js'
 import { validateOptionalExecutionTarget } from '../executionTarget.js'
 import {
   deriveSdkStoragePathsFromLoomRoot,
@@ -25,6 +25,7 @@ import {
 import {
   DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
   DEFAULT_CONTROL_RPC_TIMEOUT_MS,
+  DEFAULT_INITIALIZE_TIMEOUT_MS,
   DEFAULT_PERMISSION_RESPOND_TIMEOUT_MS,
   DEFAULT_SESSION_DELETE_TIMEOUT_MS,
   DEFAULT_SESSION_RESUME_TIMEOUT_MS,
@@ -63,6 +64,7 @@ import type {
   RunInput,
   RunOptions,
   RunResult,
+  RuntimeTimeoutDetails,
   SessionOptions,
   SessionPersistenceMode,
   SessionStartupProgress,
@@ -103,9 +105,12 @@ interface InFlightHostRun {
   rejectAdmission: (err: Error) => void
   resolveRun?: (res: RunResult) => void
   verifiedArtifactsByContainerPath: Map<string, ArtifactFileRef>
+  toolOutputRedactor: ToolOutputRedactor
 }
 
 const MAX_STDERR_TAIL_CHARS = 8192
+const OPEN_SESSION_RPC_MARGIN_MS = 5_000
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 const activeContainerPersistedLeases = new Set<string>()
 const activeContainerDeleteLeases = new Set<string>()
 
@@ -378,16 +383,18 @@ export class ContainerSessionProxy implements AgentSession {
 
     let child: ChildProcess | undefined
     let proxy: ContainerSessionProxy | undefined
+    let bootstrapActive = true
     try {
       const spawnStart = performance.now()
       emitStartupProgress(options.onStartupProgress, { phase: 'spawn', status: 'started', elapsedMs: 0 })
-      child = await adapter.spawnExec({
+      const bridgeProcess = await adapter.spawnExec({
         containerId: verifiedTarget.lockedContainerId,
         user: verifiedTarget.user,
         env: buildBridgeExecEnv(verifiedTarget),
         command: posix.join(verifiedTarget.bundleMountPath, 'loom-bridge'),
         signal,
       })
+      child = bridgeProcess
       emitStartupProgress(options.onStartupProgress, {
         phase: 'spawn',
         status: 'completed',
@@ -398,8 +405,12 @@ export class ContainerSessionProxy implements AgentSession {
         throw new AgentSdkError('runtime_unavailable', 'Container exec did not provide stdin/stdout pipes')
       }
 
-      const bootstrapPending = new Map<number, PendingBridgeRpc>()
+      const bootstrapPending = new Map<number, PendingBridgeRpc & { expireIfPastDeadline: () => boolean }>()
+      let bootstrapFailure: AgentSdkError | undefined
       const failBootstrap = (err: AgentSdkError) => {
+        if (!bootstrapActive) return
+        bootstrapFailure = err
+        bootstrapActive = false
         for (const pending of bootstrapPending.values()) pending.reject(err)
         bootstrapPending.clear()
       }
@@ -417,9 +428,19 @@ export class ContainerSessionProxy implements AgentSession {
         stderrTail = scrubApiKey(stderrTail + chunk, validated.normalizedModel.apiKey).slice(-MAX_STDERR_TAIL_CHARS)
         if (proxy) proxy.stderrTail = stderrTail
       })
+      const bridgeExitError = (code: number | null, sig: NodeJS.Signals | null) => {
+        const diag = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-1024)})` : ''
+        return new AgentSdkError(
+          'runtime_unavailable',
+          `Container bridge exited during startup (code=${String(code)}, signal=${String(sig)})${diag}`,
+        )
+      }
+      const assertBridgeRunning = () => {
+        if (bootstrapFailure) throw bootstrapFailure
+        if (hasExited(bridgeProcess)) throw bridgeExitError(bridgeProcess.exitCode, bridgeProcess.signalCode)
+      }
 
       const earlyEvents: AgentEvent[] = []
-      let bootstrapSettled = false
 
       attachBoundedNdjsonReader({
         stream: child.stdout,
@@ -428,36 +449,37 @@ export class ContainerSessionProxy implements AgentSession {
             proxy.handleInboundLine(line)
             return
           }
+          if (!bootstrapActive || signal?.aborted) return
           let parsedJson: unknown
           try {
             parsedJson = JSON.parse(line)
           } catch {
-            for (const p of bootstrapPending.values()) {
-              p.reject(new AgentSdkError('protocol_mismatch', 'Invalid JSON from container bridge during startup'))
-            }
-            bootstrapPending.clear()
+            failBootstrap(new AgentSdkError('protocol_mismatch', 'Invalid JSON from container bridge during startup'))
             return
           }
           const parsedFrame = BridgeContainerToHostFrameSchema.safeParse(parsedJson)
           if (!parsedFrame.success) {
-            for (const p of bootstrapPending.values()) {
-              p.reject(new AgentSdkError('protocol_mismatch', `Malformed frame from container bridge: ${parsedFrame.error.message}`))
-            }
-            bootstrapPending.clear()
+            failBootstrap(new AgentSdkError('protocol_mismatch', `Malformed frame from container bridge: ${parsedFrame.error.message}`))
             return
           }
           const frame = parsedFrame.data
           if (frame.kind === 'res') {
             const pending = bootstrapPending.get(frame.id)
-            if (!pending) return
-            bootstrapPending.delete(frame.id)
+            if (!pending || pending.expireIfPastDeadline()) return
             if (frame.ok) {
               pending.resolve(frame.result)
             } else {
+              const timeout = frame.error?.timeout
+              const phase = timeout?.phase
+              const startupTimeout: RuntimeTimeoutDetails | undefined = timeout && (phase === 'spawn' || phase === 'initialize' || phase === 'thread_start' || phase === 'restore')
+                ? { ...timeout, phase }
+                : undefined
               pending.reject(
                 new AgentSdkError(
                   (frame.error?.code as AgentErrorCode) ?? 'runtime_unavailable',
                   scrubApiKey(frame.error?.message ?? 'Bridge startup request failed', validated.normalizedModel.apiKey),
+                  undefined,
+                  startupTimeout,
                 ),
               )
             }
@@ -477,10 +499,7 @@ export class ContainerSessionProxy implements AgentSession {
           if (proxy) {
             proxy.handleTransportFailure(`Container stdout error: ${err.message}`)
           } else {
-            for (const p of bootstrapPending.values()) {
-              p.reject(new AgentSdkError('runtime_unavailable', `Container stdout failed: ${err.message}`, err))
-            }
-            bootstrapPending.clear()
+            failBootstrap(new AgentSdkError('runtime_unavailable', `Container stdout failed: ${err.message}`, err))
           }
         },
       })
@@ -489,56 +508,67 @@ export class ContainerSessionProxy implements AgentSession {
       child.on('close', (code, sig) => {
         if (proxy) {
           proxy.handleProcessExit(code, sig)
-        } else if (!bootstrapSettled) {
-          const diag = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-1024)})` : ''
-          const err = new AgentSdkError(
-            'runtime_unavailable',
-            `Container bridge exited during startup (code=${String(code)}, signal=${String(sig)})${diag}`,
-          )
-          for (const p of bootstrapPending.values()) p.reject(err)
-          bootstrapPending.clear()
+        } else if (bootstrapActive) {
+          failBootstrap(bridgeExitError(code, sig))
         }
       })
 
       let bootRpcSeq = 1
-      const callBootstrapRpc = (method: string, rpcParams: Record<string, unknown>, budgetMs: number): Promise<unknown> => {
+      const callBootstrapRpc = (
+        method: string,
+        rpcParams: Record<string, unknown>,
+        phase: 'initialize' | 'thread_start' | 'restore',
+        budgetMs: number,
+      ): Promise<unknown> => {
         throwIfStartupAborted(signal)
-        if (hasExited(child!)) {
-          const diag = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-1024)})` : ''
-          return Promise.reject(new AgentSdkError('runtime_unavailable', `Container bridge is not running${diag}`))
-        }
+        assertBridgeRunning()
         const id = bootRpcSeq++
         return new Promise((resolvePromise, rejectPromise) => {
-          const onAbort = () => {
+          const startedAt = performance.now()
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const finish = () => {
             bootstrapPending.delete(id)
             clearTimeout(timer)
-            rejectPromise(new AgentSdkError('session_closed', 'Container session startup was aborted'))
-          }
-          const timer = setTimeout(() => {
-            bootstrapPending.delete(id)
             signal?.removeEventListener('abort', onAbort)
-            rejectPromise(new AgentSdkError('model_timeout', `Container RPC ${method} timed out after ${budgetMs}ms`))
-          }, budgetMs)
-          timer.unref?.()
-          signal?.addEventListener('abort', onAbort, { once: true })
+          }
+          const reject = (err: Error) => {
+            finish()
+            bootstrapActive = false
+            rejectPromise(err)
+          }
+          const onAbort = () => reject(new AgentSdkError('session_closed', 'Container session startup was aborted'))
+          const expireIfPastDeadline = (elapsedMs = performance.now() - startedAt): boolean => {
+            if (elapsedMs < budgetMs) return false
+            reject(new AgentSdkError(
+              'model_timeout',
+              `Container RPC ${method} timed out after ${budgetMs}ms`,
+              undefined,
+              { phase, budgetMs, elapsedMs: Math.round(elapsedMs) },
+            ))
+            return true
+          }
+          const checkDeadline = () => {
+            const elapsedMs = performance.now() - startedAt
+            if (expireIfPastDeadline(elapsedMs)) return
+            // Node runs timers beyond the signed 32-bit limit after 1 ms.
+            timer = setTimeout(checkDeadline, Math.min(MAX_TIMER_DELAY_MS, Math.ceil(budgetMs - elapsedMs)))
+            timer.unref?.()
+          }
           bootstrapPending.set(id, {
             resolve: (val) => {
-              clearTimeout(timer)
-              signal?.removeEventListener('abort', onAbort)
+              finish()
               resolvePromise(val)
             },
-            reject: (err) => {
-              clearTimeout(timer)
-              signal?.removeEventListener('abort', onAbort)
-              rejectPromise(err)
-            },
+            reject,
+            expireIfPastDeadline,
           })
-          writer.writeControl({ kind: 'req', id, method, params: rpcParams })
+          signal?.addEventListener('abort', onAbort, { once: true })
+          checkDeadline()
+          if (bootstrapActive) writer.writeControl({ kind: 'req', id, method, params: rpcParams })
         })
       }
 
       // 1. bridge/initialize
-      const initBudget = options.runtimeTimeouts?.initializeMs ?? DEFAULT_BRIDGE_INIT_TIMEOUT_MS
       const rawInit = await callBootstrapRpc(
         BRIDGE_METHODS.initialize,
         {
@@ -547,7 +577,8 @@ export class ContainerSessionProxy implements AgentSession {
           networkMode: verifiedTarget.networkMode,
           ...(verifiedTarget.setupScript ? { setupScript: verifiedTarget.setupScript } : {}),
         },
-        initBudget,
+        'initialize',
+        options.runtimeTimeouts?.initializeMs ?? DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
       )
       parseBridgeInitialization(rawInit)
 
@@ -565,9 +596,12 @@ export class ContainerSessionProxy implements AgentSession {
           }
         : undefined
 
-      const startBudget = mode === 'resume'
-        ? (options.runtimeTimeouts?.resumeMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS)
-        : (options.runtimeTimeouts?.threadStartMs ?? DEFAULT_THREAD_START_TIMEOUT_MS)
+      const runtimeInitBudget = options.runtimeTimeouts?.initializeMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS
+      const newThreadBudget = options.runtimeTimeouts?.threadStartMs ?? DEFAULT_THREAD_START_TIMEOUT_MS
+      const resumeBudget = options.runtimeTimeouts?.resumeMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS
+      const restoring = mode === 'resume' || validated.persistenceMode === 'resume_only'
+      const mayRestore = validated.persistenceMode === 'create_or_resume' && validated.sessionId !== undefined
+      const startBudget = restoring ? resumeBudget : mayRestore ? Math.max(newThreadBudget, resumeBudget) : newThreadBudget
 
       const startRaw = await callBootstrapRpc(
         mode === 'resume' ? BRIDGE_METHODS.sessionResume : BRIDGE_METHODS.sessionCreate,
@@ -588,7 +622,8 @@ export class ContainerSessionProxy implements AgentSession {
           ...(mode === 'resume' && limitTurns !== undefined ? { historyLimitTurns: limitTurns } : {}),
           ...(workspaceBindingPayload ? { workspaceBinding: workspaceBindingPayload } : {}),
         },
-        startBudget + DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
+        restoring ? 'restore' : 'thread_start',
+        runtimeInitBudget + startBudget + OPEN_SESSION_RPC_MARGIN_MS,
       ) as {
         sessionId: string
         initialState: SessionState
@@ -597,7 +632,8 @@ export class ContainerSessionProxy implements AgentSession {
       }
 
       throwIfStartupAborted(signal)
-      bootstrapSettled = true
+      assertBridgeRunning()
+      bootstrapActive = false
 
       proxy = new ContainerSessionProxy(
         startRaw.sessionId,
@@ -630,6 +666,7 @@ export class ContainerSessionProxy implements AgentSession {
         nextCursor: startRaw.nextCursor,
       }
     } catch (err) {
+      bootstrapActive = false
       if (proxy) {
         try {
           await proxy.dispose()
@@ -780,6 +817,7 @@ export class ContainerSessionProxy implements AgentSession {
       rejectAdmission,
       resolveRun,
       verifiedArtifactsByContainerPath: new Map(),
+      toolOutputRedactor: new ToolOutputRedactor(this.normalizedModel.apiKey),
     }
     this.inFlightRun = runTracker
 
@@ -1140,6 +1178,17 @@ export class ContainerSessionProxy implements AgentSession {
   }
 
   private emitLocalEvent(event: AgentEvent): void {
+    if (event.type === 'tool.progress' && event.toolName === 'Bash') {
+      const tracker = this.inFlightRun
+      if (tracker?.runId !== event.runId) return
+      const chunk = tracker.toolOutputRedactor.push(event.toolUseId, event.outputDelta)
+      if (!chunk) return
+      event = { ...event, outputDelta: chunk }
+    } else if (event.type === 'tool.completed' && event.toolName === 'Bash') {
+      const tracker = this.inFlightRun
+      if (tracker?.runId === event.runId) tracker.toolOutputRedactor.finish(event.toolUseId)
+      event = { ...event, outputPreview: scrubToolOutput(event.outputPreview, this.normalizedModel.apiKey) }
+    }
     this.applyEventToSnapshot(event)
     this.dispatchToListeners(event)
   }

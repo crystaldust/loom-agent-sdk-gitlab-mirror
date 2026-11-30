@@ -139,6 +139,7 @@ export type QueryEngineConfig = {
   customSystemPrompt?: string
   appendSystemPrompt?: string
   identitySystemPrompt?: string
+  interruptedTurnContext?: string
   userSpecifiedModel?: string
   fallbackModel?: string
   thinkingConfig?: ThinkingConfig
@@ -728,6 +729,9 @@ export class QueryEngine {
       messages,
       systemPrompt,
       userContext,
+      turnUserContext: this.config.interruptedTurnContext
+        ? { 'Previous interrupted turn': this.config.interruptedTurnContext }
+        : undefined,
       systemContext,
       canUseTool: wrappedCanUseTool,
       toolUseContext: processUserInputContext,
@@ -1396,6 +1400,7 @@ export async function* ask({
   customSystemPrompt,
   appendSystemPrompt,
   identitySystemPrompt,
+  interruptedTurnContext,
   userSpecifiedModel,
   fallbackModel,
   jsonSchema,
@@ -1428,6 +1433,7 @@ export async function* ask({
   customSystemPrompt?: string
   appendSystemPrompt?: string
   identitySystemPrompt?: string
+  interruptedTurnContext?: string
   userSpecifiedModel?: string
   fallbackModel?: string
   jsonSchema?: Record<string, unknown>
@@ -1459,6 +1465,7 @@ export async function* ask({
     customSystemPrompt,
     appendSystemPrompt,
     identitySystemPrompt,
+    interruptedTurnContext,
     userSpecifiedModel,
     fallbackModel,
     thinkingConfig,

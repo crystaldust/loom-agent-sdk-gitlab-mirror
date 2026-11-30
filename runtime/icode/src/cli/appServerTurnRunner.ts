@@ -923,7 +923,9 @@ export function createProductionTurnRunner(
     }
   }
 
-  const runTurnForThread: TurnRunner = async function* ({ threadId, text, images, messageId, skill, skillArgs, abortController }) {
+  const runTurnForThread: TurnRunner = async function* ({
+    threadId, text, images, messageId, skill, skillArgs, abortController, interruptedTurnContext,
+  }) {
     // dispatch loop 已 runInThread({threadId}) 包裹本调用 → 内核 accessor（getCwdState 等）路由到本 thread State。
     // LOOM PATCH (multimodal): turn 起点发一帧能力快照（spec 2026-08-04 §5 投递机制）——
     // SDK 事件队列按 thread drain 且只在 turn 事件流内 flush，turn 边界是唯一送得到宿主的时机。
@@ -1153,6 +1155,7 @@ export function createProductionTurnRunner(
       commands: commandsWithMcp,
       prompt: buildPrompt(effectiveText, resizedImages),
       promptUuid: messageId as import('crypto').UUID | undefined,
+      interruptedTurnContext,
       cwd,
       tools,
       mcpClients: runtime.mcp.clients,

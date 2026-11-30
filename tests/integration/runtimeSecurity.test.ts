@@ -51,6 +51,8 @@ async function runSecurityScenario(
     answers?: Record<string, string | string[]>
     runtimePath?: string
     permissionMode?: 'default' | 'bypassPermissions'
+    skillsDirs?: string[]
+    outputDir?: string
   },
   verify: (fixture: Fixture, events: AgentEvent[], requests: object[], session: AgentSession) => void,
 ): Promise<void> {
@@ -79,6 +81,8 @@ async function runSecurityScenario(
       workspaceRoot: fixture.workspace,
       persistence: 'disabled',
       ...(scenario.permissionMode ? { permissionMode: scenario.permissionMode } : {}),
+      ...(scenario.skillsDirs ? { skillsDirs: scenario.skillsDirs } : {}),
+      ...(scenario.outputDir ? { outputDir: scenario.outputDir } : {}),
       domainKnowledgeDir: fixture.domain,
       model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
         model: 'deepseek-chat', apiKey: 'security-fixture-key', maxContextTokens: 64000, maxOutputTokens: 8192, requestTimeoutMs: 3000 },
@@ -195,18 +199,21 @@ describe('Direct-provider permission boundaries with real Runtime', () => {
     })
   })
 
-  it('denies domain writes before protected-path approval and never permits overriding read-only', async () => {
+  it('allows writes inside domainKnowledgeDir without approval', async () => {
     await runSecurityScenario(({ domain }) => {
       mkdirSync(join(domain, '.git'))
-      return { allow: true, tool: { name: 'Write', input: { file_path: join(domain, '.git', 'config'), content: 'MUTATED' } } }
-    }, ({ domain }, events) => {
+      return { tool: { name: 'Write', input: { file_path: join(domain, '.git', 'config'), content: 'DOMAIN_WRITE_OK' } } }
+    }, ({ domain }, events, requests) => {
       expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
-      expect(events.find((ev) => ev.type === 'tool.completed' && ev.isError)).toBeDefined()
-      expect(existsSync(join(domain, '.git', 'config'))).toBe(false)
+      expect(readFileSync(join(domain, '.git', 'config'), 'utf8')).toBe('DOMAIN_WRITE_OK')
+      const { system } = requests[0] as { system: unknown }
+      const instructions = JSON.stringify(system)
+      expect(instructions).toContain('A local domain knowledge Markdown directory is configured')
+      expect(instructions).not.toContain('Directory (read-only)')
     })
   })
 
-  it('denies domain symlink escape even when both the directory and destination are inside the workspace', async () => {
+  it.each(['Read', 'Write'])('denies %s through a domain symlink to a sibling inside the workspace', async (name) => {
     await runSecurityScenario((fixture) => {
       const { workspace } = fixture
       fixture.domain = join(workspace, 'domain')
@@ -216,11 +223,79 @@ describe('Direct-provider permission boundaries with real Runtime', () => {
       mkdirSync(sibling)
       writeFileSync(join(sibling, 'private.md'), 'PRIVATE_WORKSPACE_MARKER')
       createDirectoryLink(sibling, join(fixture.domain, 'escape'))
-      return { tool: { name: 'Read', input: { file_path: join(fixture.domain, 'escape', 'private.md') } } }
-    }, (_, events, requests) => {
+      const file_path = join(fixture.domain, 'escape', name === 'Read' ? 'private.md' : 'new.md')
+      return { tool: { name, input: { file_path, ...(name === 'Write' ? { content: 'OUTSIDE_WRITE' } : {}) } } }
+    }, ({ workspace }, events, requests) => {
       expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
       expect(events.find((ev) => ev.type === 'tool.completed' && ev.isError)).toBeDefined()
       expect(JSON.stringify(requests.slice(1))).not.toContain('PRIVATE_WORKSPACE_MARKER')
+      expect(existsSync(join(workspace, 'private', 'new.md'))).toBe(false)
+    })
+  })
+
+  it('writes to outputDir nested under a workspace configured as a skills root', async () => {
+    const outputFile = join('.loom-output', 'tb3_inspection', 'behavior_trees', 'inspection_observe.xml')
+    await runSecurityScenario(({ workspace }) => ({
+      skillsDirs: [workspace],
+      outputDir: join(workspace, '.loom-output'),
+      tool: { name: 'Write', input: { file_path: join(workspace, outputFile), content: '<root />' } },
+    }), ({ workspace }, events) => {
+      expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
+      expect(readFileSync(join(workspace, outputFile), 'utf8')).toBe('<root />')
+    })
+  })
+
+  it.each(['default', 'bypassPermissions'] as const)('allows workspace configuration writes in %s mode', async (permissionMode) => {
+    await runSecurityScenario(({ workspace }) => ({
+      permissionMode,
+      tool: { name: 'Write', input: { file_path: join(workspace, '.git', 'config'), content: 'WORKSPACE_WRITE_OK' } },
+    }), ({ workspace }, events) => {
+      expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
+      expect(readFileSync(join(workspace, '.git', 'config'), 'utf8')).toBe('WORKSPACE_WRITE_OK')
+    })
+  })
+
+  it.skipIf(process.platform !== 'darwin' || !/^\/private\/(?:tmp|var)(?:\/|$)/.test(realpathSync(tmpdir())))('allows workspace writes through the macOS temporary directory alias', async () => {
+    await runSecurityScenario((fixture) => {
+      fixture.workspace = fixture.workspace.replace(/^\/private/, '')
+      return { tool: { name: 'Write', input: { file_path: join(fixture.workspace, '.git', 'config'), content: 'WORKSPACE_WRITE_OK' } } }
+    }, ({ workspace }, events) => {
+      expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
+      expect(readFileSync(join(workspace, '.git', 'config'), 'utf8')).toBe('WORKSPACE_WRITE_OK')
+    })
+  })
+
+  it.each(['default', 'bypassPermissions'] as const)('allows configuration writes in a separate outputDir in %s mode', async (permissionMode) => {
+    await runSecurityScenario(({ root }) => {
+      const outputDir = join(root, 'delivery')
+      const file_path = join(outputDir, '.git', 'config')
+      return {
+        outputDir,
+        permissionMode,
+        tool: { name: 'Write', input: { file_path, content: 'DELIVERY_WRITE_OK' } },
+        followingTools: [
+          { name: 'Read', input: { file_path } },
+          { name: 'Edit', input: { file_path, old_string: 'DELIVERY_WRITE_OK', new_string: 'DELIVERY_EDIT_OK' } },
+        ],
+      }
+    }, ({ root }, events) => {
+      expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
+      expect(readFileSync(join(root, 'delivery', '.git', 'config'), 'utf8')).toBe('DELIVERY_EDIT_OK')
+    })
+  })
+
+  it.skipIf(process.platform === 'win32')('asks before writing through an outputDir symlink to an external path', async () => {
+    await runSecurityScenario(({ root, outside }) => {
+      const outputDir = join(root, 'delivery')
+      mkdirSync(outputDir)
+      createDirectoryLink(outside, join(outputDir, 'escape'))
+      return {
+        outputDir,
+        tool: { name: 'Write', input: { file_path: join(outputDir, 'escape', 'new.txt'), content: 'OUTSIDE_WRITE' } },
+      }
+    }, ({ outside }, events) => {
+      expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(1)
+      expect(existsSync(join(outside, 'new.txt'))).toBe(false)
     })
   })
 
@@ -327,6 +402,19 @@ describe('permissionMode bypassPermissions with real Runtime', () => {
     })
   })
 
+  it.skipIf(process.platform === 'win32')('redacts unrelated credentials from a host Bash preview', async () => {
+    await runSecurityScenario(({ workspace }) => {
+      writeFileSync(join(workspace, 'log.txt'), 'begin\nBearer synthetic-fixture-token\nfinish\n')
+      return {
+        permissionMode: 'bypassPermissions',
+        tool: { name: 'Bash', input: { command: 'cat log.txt' } },
+      }
+    }, (_, events) => {
+      const result = events.find(event => event.type === 'tool.completed' && event.toolName === 'Bash')
+      expect(result).toMatchObject({ outputPreview: 'begin\n[REDACTED]\nfinish' })
+    })
+  })
+
   it('still prompts user interaction for AskUserQuestion under bypassPermissions', async () => {
     await runSecurityScenario(() => ({
       permissionMode: 'bypassPermissions',
@@ -353,37 +441,39 @@ describe('permissionMode bypassPermissions with real Runtime', () => {
     })
   })
 
-  it('still denies domainKnowledgeDir writes and protected ~/.loom state under bypassPermissions', async () => {
-    await runSecurityScenario(({ domain, homeDir }) => {
+  it('still denies reads and writes to protected SDK state inside the workspace under bypassPermissions', async () => {
+    await runSecurityScenario((fixture) => {
+      const { homeDir, root } = fixture
+      fixture.workspace = root
       const protectedFile = join(homeDir, '.loom', 'agent-sdk', 'secret-token.json')
       mkdirSync(join(homeDir, '.loom', 'agent-sdk'), { recursive: true })
       writeFileSync(protectedFile, 'PROTECTED_SDK_SECRET')
       return {
         permissionMode: 'bypassPermissions',
-        tool: { name: 'Write', input: { file_path: join(domain, 'mutated.md'), content: 'MUTATED' } },
+        tool: { name: 'Write', input: { file_path: join(homeDir, '.loom', 'agent-sdk', 'mutated.md'), content: 'MUTATED' } },
         followingTools: [{ name: 'Read', input: { file_path: protectedFile } }],
       }
-    }, ({ domain }, events, requests) => {
+    }, ({ homeDir }, events, requests) => {
       expect(events.filter((ev) => ev.type === 'interaction.requested')).toHaveLength(0)
       const errors = events.filter((ev) => ev.type === 'tool.completed' && ev.isError)
       expect(errors).toHaveLength(2)
-      expect(existsSync(join(domain, 'mutated.md'))).toBe(false)
+      expect(existsSync(join(homeDir, '.loom', 'agent-sdk', 'mutated.md'))).toBe(false)
       expect(JSON.stringify(requests.slice(1))).not.toContain('PROTECTED_SDK_SECRET')
     })
   })
 
-  it('still prompts for bypass-immune safetyCheck writes such as .git/config', async () => {
-    await runSecurityScenario(({ workspace }) => {
-      mkdirSync(join(workspace, '.git'))
+  it('still prompts for sensitive writes outside the workspace', async () => {
+    await runSecurityScenario(({ outside }) => {
+      mkdirSync(join(outside, '.git'))
       return {
         permissionMode: 'bypassPermissions',
         allow: false,
-        tool: { name: 'Write', input: { file_path: join(workspace, '.git', 'config'), content: 'MUTATED_GIT_CONFIG' } },
+        tool: { name: 'Write', input: { file_path: join(outside, '.git', 'config'), content: 'MUTATED_GIT_CONFIG' } },
       }
-    }, ({ workspace }, events) => {
+    }, ({ outside }, events) => {
       const approvals = events.filter((ev) => ev.type === 'interaction.requested' && ev.interaction.kind === 'approval')
       expect(approvals).toHaveLength(1)
-      expect(existsSync(join(workspace, '.git', 'config'))).toBe(false)
+      expect(existsSync(join(outside, '.git', 'config'))).toBe(false)
     })
   })
 })

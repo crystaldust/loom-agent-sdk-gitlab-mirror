@@ -203,6 +203,22 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
         message.data.type === 'bash_progress' ||
         message.data.type === 'powershell_progress'
       ) {
+        if (message.data.type === 'bash_progress' && isEnvTruthy(process.env.LOOM_SDK_DOCKER_BASH_PROGRESS)) {
+          const output = message.data.sdkOutputDelta
+          if (typeof output === 'string' && output.length > 0) {
+            yield {
+              type: 'tool_progress',
+              tool_use_id: message.parentToolUseID,
+              tool_name: 'Bash',
+              parent_tool_use_id: message.parentToolUseID,
+              elapsed_time_seconds: message.data.elapsedTimeSeconds,
+              output,
+              session_id: getSessionId(),
+              uuid: message.uuid,
+            }
+          }
+          break
+        }
         const loomStreaming = isEnvTruthy(process.env.LOOM_BASH_STREAM_OUTPUT)
         const remoteEnabled =
           isEnvTruthy(process.env.LOOM_REMOTE) ||

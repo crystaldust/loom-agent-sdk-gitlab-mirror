@@ -53,8 +53,8 @@ export async function checkProjectNavigation(window: BrowserWindow, closeSession
 
       const first = await send(${JSON.stringify(projectNavigationPrompt)});
       assert(first.lastResult.data?.kind === 'host-action.create-project' && first.lastResult.data.payload.name === ''
-        && first.lastResult.referenceFiles.some(file => file.endsWith('host-actions.md')),
-        'Missing the blank-name create action or its guide read');
+        && first.lastResult.referenceFiles.length === 0,
+        'The session guide did not produce the blank-name create action without a tool read');
       const [createButton] = actions(first);
       assert(createButton?.textContent === '新建项目' && node('projectCreateView').hidden, 'Create form opened before the click');
       input.value = '对话草稿';
@@ -211,35 +211,27 @@ export async function checkProjectNavigation(window: BrowserWindow, closeSession
     })()
   `)
 
-  // A custom guide is read from its own directory and can change between turns.
+  // A custom knowledge directory supplies reference material. The host owns the action guide.
   const customDomainDir = join(app.getPath('userData'), 'host-action-domain-smoke')
   const entryPath = join(customDomainDir, 'README.md')
   const guidePath = join(customDomainDir, 'host-actions.md')
   mkdirSync(customDomainDir, { recursive: true })
-  writeFileSync(entryPath, '# 自定义平台\n\n平台入口见 [宿主动作](host-actions.md)。\n')
+  writeFileSync(entryPath, '# 自定义平台\n\n自定义参考资料。\n')
   writeFileSync(guidePath, '# 自定义平台暂无创建入口\n')
-  const customInstance = await window.webContents.executeJavaScript(`
+  await window.webContents.executeJavaScript(`
     (async () => {
       const { defaults } = await window.agentChat.bootstrap();
-      const { sessionState } = await window.agentChat.configure({
+      await window.agentChat.configure({
         baseUrl: defaults.baseUrl, model: defaults.model, apiKey: '', workspaceRoot: defaults.workspaceRoot,
         domainKnowledgeDir: ${JSON.stringify(customDomainDir)}, persistence: 'disabled',
       });
       const result = await window.agentChat.run(${JSON.stringify(projectNavigationPrompt)});
-      if (result.status !== 'completed' || result.data !== undefined) throw new Error('Custom platform inherited the demo action rules');
-      return sessionState.sessionInstanceId;
-    })()
-  `)
-  writeFileSync(guidePath, '# 宿主动作\n\n平台提供 host-action.create-project 创建入口。\n')
-  await window.webContents.executeJavaScript(`
-    (async () => {
-      const result = await window.agentChat.run(${JSON.stringify(projectNavigationPrompt)});
       const state = await window.agentChat.getState();
       if (result.status !== 'completed' || result.data?.kind !== 'host-action.create-project'
-        || state.sessionInstanceId !== ${JSON.stringify(customInstance)}
-        || !result.referenceFiles.some(file => file.endsWith('host-actions.md'))
-        || !state.domainKnowledge?.entryFiles[0]?.endsWith('README.md') || state.domainKnowledge.truncated !== false) {
-        throw new Error('Custom platform update was not loaded on the next turn of the same session');
+        || result.referenceFiles.length !== 0
+        || !state.domainKnowledge?.directory.endsWith('host-action-domain-smoke')
+        || !state.domainKnowledge.entryFiles[0]?.endsWith('README.md') || state.domainKnowledge.truncated !== false) {
+        throw new Error('The custom reference directory and host action guide did not load independently');
       }
     })()
   `)

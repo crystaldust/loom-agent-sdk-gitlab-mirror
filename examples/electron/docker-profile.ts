@@ -27,7 +27,7 @@ const profileSchema = z.object({
   }).strict(),
 }).strict()
 
-type DockerProfile = Omit<z.infer<typeof profileSchema>, 'executionTarget'> & {
+export type DockerProfile = Omit<z.infer<typeof profileSchema>, 'executionTarget'> & {
   executionTarget: DockerExecutionTarget
 }
 

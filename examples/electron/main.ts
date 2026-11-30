@@ -1,9 +1,9 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { mkdirSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   createSessionManager,
@@ -25,23 +25,26 @@ import {
 } from '@loom/agent-sdk'
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
-import { APP_DESIGN_SKILL } from './app-design'
-import { readDiagramSkillRestrictions, type DiagramSkillRestrictions } from './diagram-availability'
+import { APP_DESIGN_SKILL, parseAppDesign } from './app-design'
+import { readDiagramSkillRestrictions } from './diagram-availability'
 import { ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
 import { dialogActionSchema, projectLocatorSchema, readHostActionResult, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
-import { readPlatformKnowledge } from './platform-knowledge'
-import { mockAppDesign } from './diagram-mock'
+import { exampleKnowledgeOptions, loadHostActionGuide, loadSceneInstructions, type ExampleScene } from './platform-knowledge'
+import { mockAppDesign, mockDiagramResult, mockDrawingClarificationAnswer, mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt } from './diagram-mock'
 import { checkDiagramDemo } from './diagram-smoke'
-import { mockProjectGuideToolIdPrefix, mockProjectNavigation, mockProjectToolIdPrefix } from './project-navigation-mock'
+import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-navigation-mock'
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
-import { readDockerProfile } from './docker-profile'
+import { readDockerProfile, type DockerProfile } from './docker-profile'
+import { importHardwareProject, type HardwareProject } from './hardware-project'
+import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
 
 export type DemoAgentEvent = AgentEvent & {
   toolActivities?: ToolActivity[]
-  skillRestrictions?: DiagramSkillRestrictions
+  diagram?: StoredDiagram
+  diagramError?: string
   hostActions?: HostActionResult
   executionBudgetMessage?: string
 }
@@ -65,6 +68,7 @@ export interface SessionStartInput {
   model: string
   apiKey: string
   workspaceRoot: string
+  scene?: ExampleScene
   domainKnowledgeDir?: string
   skillsDirs?: string[]
   instructions?: string
@@ -85,13 +89,13 @@ interface SessionView {
   sessionState: SessionState | null
   history: ChatRecord[]
   streamingTimestamps?: Record<string, number>
-  skillRestrictions?: DiagramSkillRestrictions
   nextCursor: string | null
   userId?: string
   initialSkills?: SkillsStatus
+  scene?: ExampleScene
 }
 
-export type ConfiguredSessionState = SessionView & { sessionState: SessionState; savedApiKeyMask?: string }
+export type ConfiguredSessionState = SessionView & { sessionState: SessionState; workspaceRoot: string; savedApiKeyMask?: string }
 
 let mainWindow: BrowserWindow | null = null
 const manager = createSessionManager()
@@ -101,6 +105,9 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   sessionInstanceId: string
   history: Map<string, ChatRecord>
   streamingTimestamps: Map<string, number>
+  allowedHostActions: ReadonlySet<string>
+  designPath?: string
+  designSave?: { runId: string; toolUseId: string; succeeded?: boolean }
   toolActivity: ToolActivityTracker
   runBudget?: RunBudget
 } | undefined
@@ -117,10 +124,11 @@ const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = 'The assistant is streaming before reload. '
 const smokeFullText = smokePartialText + 'Both questions should survive.'
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
-const dockerProfile = (() => {
+const hardwareImportMode = process.argv.at(-1) === '--docker' && process.argv.indexOf('--docker') === process.argv.length - 1
+let dockerProfile = (() => {
   try {
-    const profile = readDockerProfile(process.argv)
-    if (profile && useMock) throw new Error('Docker profile cannot be combined with mock or smoke mode')
+    const profile = hardwareImportMode ? undefined : readDockerProfile(process.argv)
+    if ((profile || hardwareImportMode) && useMock) throw new Error('Docker mode cannot be combined with mock or smoke mode')
     return profile
   } catch (err) {
     console.error('ELECTRON_START_FAILED:', err instanceof Error ? err.message : 'Invalid Docker profile')
@@ -128,18 +136,51 @@ const dockerProfile = (() => {
     process.exit(1)
   }
 })()
-const executionTarget = dockerProfile?.executionTarget
-const targetOptions = executionTarget ? { executionTarget } : {}
-const historyOptions = dockerProfile ? { ...targetOptions, workspaceRoot: dockerProfile.workspaceRoot } : {}
+const dockerMode = hardwareImportMode || Boolean(dockerProfile)
+let hardwareProject: HardwareProject | undefined
+let hardwareDockerContext: string | undefined
+let hardwareOperation: Promise<unknown> | undefined
+
+function targetOptions() {
+  const executionTarget = dockerProfile?.executionTarget
+  if (dockerMode && !executionTarget) throw new Error('请先导入项目并准备 Docker 环境')
+  return executionTarget ? { executionTarget } : {}
+}
+
+function historyOptions() {
+  return dockerProfile ? { ...targetOptions(), workspaceRoot: dockerProfile.workspaceRoot } : targetOptions()
+}
+
+function requestHardwareSetup<T>(operation: () => Promise<T>): Promise<T> {
+  if (!hardwareImportMode || dockerProfile || quitting) throw new Error('当前窗口无法导入或准备新的容器项目')
+  if (hardwareOperation) throw new Error('正在处理硬件项目，请稍后再试')
+  const pending = operation().finally(() => { hardwareOperation = undefined })
+  hardwareOperation = pending
+  return pending
+}
 const DEFAULT_MODEL = 'deepseek-flash'
 const DEFAULT_MAX_CONTEXT_TOKENS = 1024_000
 const DEFAULT_MAX_OUTPUT_TOKENS = 384_000
-const EXECUTION_BUDGET_MS = dockerProfile?.runTimeoutMs ?? 5 * 60_000
+const executionBudgetMs = () => dockerProfile?.runTimeoutMs ?? 5 * 60_000
 const defaultMaxContextTokens = readDefaultMaxContextTokens()
 const demoSkillsDir = join(__dirname, '..', 'skills')
-const defaultDomainKnowledgeDir = process.env.LOOM_DOMAIN_KNOWLEDGE_DIR?.trim() || join(__dirname, '..', 'domainKnowledge')
+const bundledDomainKnowledgeDir = join(__dirname, '..', 'domainKnowledge')
+const hostActionGuide = loadHostActionGuide(join(__dirname, '..', 'host-actions.md'))
+const sceneInstructions = loadSceneInstructions(join(__dirname, '..', 'scene-instructions.md'))
+const defaultScene = dockerMode ? 'hardware-skill-development' : 'assistant'
+const defaultAllowedHostActions = exampleKnowledgeOptions(hostActionGuide, defaultScene, sceneInstructions).allowedHostActions
+
+function assistantDomainKnowledgeDir(configured?: string): string {
+  const directory = configured?.trim() || process.env.LOOM_DOMAIN_KNOWLEDGE_DIR?.trim()
+  // Saved settings may still point at the former built-in knowledge directory.
+  return directory && resolve(directory) !== join(__dirname, 'knowledge-views', 'assistant')
+    ? directory : bundledDomainKnowledgeDir
+}
 const mockOutlineToolIdPrefix = 'mock_demo_outline_'
 const mockDesignToolIdPrefix = 'mock_app_design_'
+const mockDesignFileToolIdPrefix = 'mock_design_file_'
+const mockDesignQuestionToolIdPrefix = 'mock_design_question_'
+const drawingSessionIdPattern = /^drawing-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const smokeDirectory = smokeMode ? process.env.LOOM_ELECTRON_SMOKE_DIR : undefined
 if (smokeMode && !smokeDirectory) {
   throw new Error('Launch the isolated smoke profile with npm run start:smoke or npm run start:smoke:diagram')
@@ -154,14 +195,15 @@ if (smokeDirectory) {
 const timingLog = createTimingLog(join(app.getPath('userData'), 'agent-timing.jsonl'))
 // Keep the existing storage directory and diagram format so older diagrams can still be restored.
 const resultDirectory = join(app.getPath('userData'), 'diagram-results')
-const resultHistory = new ResultHistory(executionTarget
-  ? join(resultDirectory, 'docker', createHash('sha256').update(JSON.stringify([
-    executionTarget.hostStateDir, executionTarget.workspaceId, dockerProfile.workspaceRoot,
-  ])).digest('hex'))
-  : resultDirectory)
+function createResultHistory(profile?: DockerProfile) {
+  if (!profile) return new ResultHistory(resultDirectory)
+  const { hostStateDir, workspaceId } = profile.executionTarget
+  const id = createHash('sha256').update(JSON.stringify([hostStateDir, workspaceId, profile.workspaceRoot])).digest('hex')
+  return new ResultHistory(join(resultDirectory, 'docker', id))
+}
+let resultHistory = createResultHistory(dockerProfile)
 
 const mockDomainPrefix = /^<domain_knowledge_reference>\n[\s\S]*?<\/domain_knowledge_reference>\n\n/
-const mockDomainBlock = /<domain_knowledge_reference>\n[\s\S]*?<\/domain_knowledge_reference>/
 
 function mockSystemText(system: unknown): string {
   if (typeof system === 'string') return system
@@ -173,26 +215,10 @@ function mockSystemText(system: unknown): string {
     .join('\n\n')
 }
 
-function mockIsToolResultOnlyUserMessage(content: unknown): boolean {
-  return Array.isArray(content) && content.length > 0 && content.every(
-    block => typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool_result',
-  )
-}
-
 function mockMessageText(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return JSON.stringify(content ?? '').slice(0, 120)
   return content.filter(block => block?.type === 'text' && typeof block.text === 'string').at(-1)?.text ?? ''
-}
-
-function mockHasProjectGuide(content: unknown, messages: readonly { content: unknown }[]): boolean {
-  const text = JSON.stringify(content ?? '')
-  if (text.includes('host-action.create-project')) return true
-  // Runtime can reuse a previous successful Read when a document has not changed.
-  return text.includes('File unchanged since last read.') && messages.some(message =>
-    Array.isArray(message.content) && message.content.some(block => block?.type === 'tool_result'
-      && block.tool_use_id?.startsWith(mockProjectGuideToolIdPrefix) && !block.is_error
-      && JSON.stringify(block.content ?? '').includes('host-action.create-project')))
 }
 
 async function ensureMockSseServer(): Promise<string> {
@@ -218,7 +244,7 @@ async function ensureMockSseServer(): Promise<string> {
           : undefined
         const modelInput = mockMessageText(lastMsg?.content)
         const legacyPrefix = mockDomainPrefix.exec(modelInput)?.[0] ?? ''
-        const domainKnowledge = mockDomainBlock.exec(mockSystemText(body.system))?.[0] ?? legacyPrefix
+        const systemText = mockSystemText(body.system)
         const textPreview = modelInput.slice(legacyPrefix.length)
 
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
@@ -290,19 +316,112 @@ async function ensureMockSseServer(): Promise<string> {
         const diagramResult = blocks?.find(
           block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignToolIdPrefix),
         )
+        const designFileResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignFileToolIdPrefix),
+        )
+        const designQuestionResult = blocks?.find(
+          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignQuestionToolIdPrefix),
+        )
         const projectActionResult = blocks?.find(
           block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockProjectToolIdPrefix),
         )
-        const projectGuideResult = blocks?.find(
-          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockProjectGuideToolIdPrefix),
-        )
-        if (!diagramResult && textPreview.includes(`<invoked_skill name="${APP_DESIGN_SKILL}"`)
-          && body.tools?.some(tool => tool.name === 'submit_result')) {
-          sendTextDelta('正在整理报修派单应用的流程和技能。')
+        const actionPrompt = textPreview.replace(/^<invoked_skill [\s\S]*?<\/invoked_skill>\s*/, '').trim()
+        const guide = /<host_action_guide>\n([\s\S]*?)\n<\/host_action_guide>/.exec(systemText)?.[1] ?? ''
+        if (systemText.includes(sceneInstructions.project) && ['列出项目', '删除项目'].includes(actionPrompt)) {
+          sendTextDelta('当前场景不支持项目管理，请回到常驻助手。')
           sendEvt('content_block_stop', { index: 0 })
-          sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { data: mockAppDesign })
+          finish('end_turn')
+          return
+        }
+        const navigation = !projectActionResult && mockProjectNavigation(actionPrompt, messages, smokeMode)
+        if (navigation) {
+          const { data } = navigation
+          const actions = 'actions' in data && data.actions ? data.actions : [data]
+          if (!('invalidFixture' in navigation) && !actions.every(action => guide.includes(action.kind))) {
+            sendTextDelta('当前场景没有可用的对应宿主入口。')
+            sendEvt('content_block_stop', { index: 0 })
+            finish('end_turn')
+            return
+          }
+          if (body.tools?.some(tool => tool.name === 'submit_result')) {
+            sendTextDelta(navigation.text)
+            sendEvt('content_block_stop', { index: 0 })
+            sendToolUse(1, mockProjectToolIdPrefix + randomUUID(), 'submit_result', { data })
+            finish('tool_use')
+            return
+          }
+        }
+        const workspace = /^[ \t]*(?:- )?(?:Primary working directory|Working directory|CWD): (.+)$/mi.exec(systemText)?.[1]
+        const designPath = workspace && join(realpathSync(workspace), 'app-design.json')
+        const drawingSkillStart = textPreview.indexOf(`<invoked_skill name="${APP_DESIGN_SKILL}"`)
+        const explicitDesign = drawingSkillStart >= 0
+        const drawingSkill = explicitDesign ? textPreview.slice(drawingSkillStart).split('</invoked_skill>', 1)[0] : ''
+        if (explicitDesign && (!designPath || !drawingSkill.includes(JSON.stringify({ designPath })))) {
+          sendTextDelta('Mock 绘图需要宿主在 Skill 参数中提供当前设计文件路径。')
+          sendEvt('content_block_stop', { index: 0 })
+          finish('end_turn')
+          return
+        }
+        if (explicitDesign && textPreview.includes(mockDrawingClarificationPrompt)) {
+          sendEvt('content_block_stop', { index: 0 })
+          sendToolUse(1, mockDesignQuestionToolIdPrefix + randomUUID(), 'AskUserQuestion', { questions: [{
+            header: '派单方式',
+            question: '报修信息完整后，应该直接派单还是先确认？',
+            multiSelect: false,
+            options: [
+              { label: mockDrawingClarificationAnswer, description: '信息完整后直接派单' },
+              { label: '稍后确定', description: '暂缓设计，等确认派单方式后再继续' },
+            ],
+          }] })
           finish('tool_use')
           return
+        }
+        if (designQuestionResult && (designQuestionResult.is_error
+          || !JSON.stringify(designQuestionResult.content ?? '').includes(mockDrawingClarificationAnswer))) {
+          sendTextDelta('确定派单方式后再继续生成设计。')
+          sendEvt('content_block_stop', { index: 0 })
+          finish('end_turn')
+          return
+        }
+        // Exercise the same file tools that the real drawing skill calls.
+        if (!diagramResult && designPath && (explicitDesign || designQuestionResult || designFileResult)) {
+          const stage = designFileResult?.tool_use_id?.slice(mockDesignFileToolIdPrefix.length).split('_', 1)[0]
+          if (designFileResult?.is_error && !(stage === 'read' && !lstatSync(designPath, { throwIfNoEntry: false }))) {
+            sendTextDelta('应用设计文件操作失败。')
+            sendEvt('content_block_stop', { index: 0 })
+            finish('end_turn')
+            return
+          }
+          const fileRef = { path: designPath, name: 'app-design.json', mimeType: 'application/json' }
+          sendTextDelta('正在处理工作区设计文件。')
+          sendEvt('content_block_stop', { index: 0 })
+          if (stage === 'read') {
+            sendToolUse(1, mockDesignFileToolIdPrefix + 'write_' + randomUUID(), 'Write', {
+              file_path: designPath, content: JSON.stringify(mockAppDesign),
+            })
+          } else if (stage === 'edit-read') {
+            sendToolUse(1, mockDesignFileToolIdPrefix + 'edit_' + randomUUID(), 'Edit', {
+              file_path: designPath, old_string: '"label":"分派维修工单"', new_string: `"label":"${mockDrawingEditLabel}"`,
+            })
+          } else if (stage === 'verify') {
+            sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { files: [fileRef] })
+          } else {
+            const readStage = stage === 'write' || stage === 'edit' ? 'verify'
+              : textPreview.includes(mockDrawingEditPrompt) ? 'edit-read' : 'read'
+            sendToolUse(1, mockDesignFileToolIdPrefix + readStage + '_' + randomUUID(), 'Read', { file_path: designPath })
+          }
+          finish('tool_use')
+          return
+        }
+        if (!diagramResult && body.tools?.some(tool => tool.name === 'submit_result')) {
+          const design = mockDiagramResult(textPreview)
+          if (design) {
+            sendTextDelta(`正在整理「${design.title}」的流程和技能。`)
+            sendEvt('content_block_stop', { index: 0 })
+            sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { data: design })
+            finish('tool_use')
+            return
+          }
         }
         if (!outlineResult && textPreview.trim() === '用 demo-outline 技能生成交付检查提纲'
           && body.tools?.some(tool => tool.name === 'Skill')) {
@@ -312,35 +431,9 @@ async function ensureMockSseServer(): Promise<string> {
           finish('tool_use')
           return
         }
-        if (!projectActionResult) {
-          const priorInput = projectGuideResult && messages.slice(0, -1).reverse().find(message =>
-            message.role === 'user' && !mockIsToolResultOnlyUserMessage(message.content) && mockMessageText(message.content).trim().length > 0)
-          const actionPrompt = priorInput ? mockMessageText(priorInput.content).replace(mockDomainPrefix, '') : textPreview
-          const projectNavigation = mockProjectNavigation(actionPrompt, messages, smokeMode)
-          if (projectNavigation) {
-            const guideDirectory = /^- host-actions\.md(?: \| |\r?$)/m.test(domainKnowledge)
-              ? /^Directory \(read-only\): (.+)$/m.exec(domainKnowledge)?.[1] : undefined
-            if (!projectGuideResult && guideDirectory && body.tools?.some(tool => tool.name === 'Read')) {
-              sendTextDelta('正在查阅宿主动作说明。')
-              sendEvt('content_block_stop', { index: 0 })
-              sendToolUse(1, mockProjectGuideToolIdPrefix + randomUUID(), 'Read', { file_path: join(guideDirectory, 'host-actions.md') })
-              finish('tool_use')
-              return
-            }
-            if (projectGuideResult && !projectGuideResult.is_error
-              && mockHasProjectGuide(projectGuideResult.content, messages)
-              && body.tools?.some(tool => tool.name === 'submit_result')) {
-              sendTextDelta(projectNavigation.text)
-              sendEvt('content_block_stop', { index: 0 })
-              sendToolUse(1, mockProjectToolIdPrefix + randomUUID(), 'submit_result', { data: projectNavigation.data })
-              finish('tool_use')
-              return
-            }
-          }
-        }
         let reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
         if (diagramResult) {
-          reply = diagramResult.is_error ? '应用设计提交失败。' : '已提交报修派单的流程图和系统概要设计。'
+          reply = diagramResult.is_error ? '应用设计提交失败。' : '已提交流程图和系统概要设计。'
         } else if (outlineResult) {
           reply = outlineResult.is_error ? 'Mock 模型未能读取 demo-outline。' : '交付检查提纲：构建产物、校验完整性、验证运行。'
         } else if (projectActionResult) {
@@ -378,11 +471,65 @@ function stopRunBudget(chat: NonNullable<typeof liveChat>): void {
   chat.runBudget = undefined
 }
 
+function workspaceDesignStat(path: string) {
+  if (realpathSync(dirname(path)) !== dirname(path)) throw new Error('设计工作区路径已变化')
+  const info = lstatSync(path, { throwIfNoEntry: false })
+  if (info && (!info.isFile() || realpathSync(path) !== path)) {
+    throw new Error('app-design.json 必须是当前工作区内的普通文件')
+  }
+  return info
+}
+
+function readWorkspaceDesign(path: string, knowledgeDir?: string, requireV2 = false): StoredDiagram | undefined {
+  const info = workspaceDesignStat(path)
+  if (!info) return
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const opened = fstatSync(fd)
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) {
+      throw new Error('app-design.json 在读取前已变化')
+    }
+    const data = JSON.parse(readFileSync(fd, 'utf8'))
+    if (requireV2 && data?.schemaVersion !== 2) throw new Error('本轮设计文件须使用 app-design v2')
+    return buildStoredDiagram(data, knowledgeDir)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function buildStoredDiagram(data: unknown, knowledgeDir?: string): StoredDiagram {
+  return {
+    data: parseAppDesign(data),
+    skillRestrictions: knowledgeDir ? readDiagramSkillRestrictions(knowledgeDir) : undefined,
+  }
+}
+
+async function persistedDrawingWorkspace(sessionId: string, userId?: string): Promise<string> {
+  let cursor: string | undefined
+  do {
+    const page = await listSessions({ userId, cursor })
+    const found = page.sessions.find(session => session.sessionId === sessionId)
+    if (found) return found.workspaceRoot
+    cursor = page.nextCursor ?? undefined
+  } while (cursor)
+  throw new Error('找不到该项目绘图会话的工作区')
+}
+
+function prepareDrawingInput(input: RunInput): RunInput {
+  const skillName = typeof input.skill === 'string' ? input.skill : input.skill?.name
+  const chat = liveChat
+  if (chat?.scene !== 'drawing' && skillName?.trim() !== APP_DESIGN_SKILL) return input
+  if (dockerMode) throw new Error('项目绘图仅支持本机工作区')
+  if (!chat?.designPath || manager.getSession() !== chat.session) throw new Error('当前会话没有可用的设计工作区')
+  workspaceDesignStat(chat.designPath)
+  return { ...input, skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: chat.designPath }) } }
+}
+
 async function runWithBudget<Result>(submit: (session: AgentSession) => Promise<Result>): Promise<Result> {
   const session = requireSession()
   const chat = liveChat
   if (!chat || chat.session !== session || chat.runBudget || session.getState().activeRun) return submit(session)
-  const budget = new RunBudget(EXECUTION_BUDGET_MS, () => {
+  const budget = new RunBudget(executionBudgetMs(), () => {
     if (liveChat !== chat || chat.runBudget !== budget) return
     void session.cancel().then(async ({ confirmed }) => {
       if (!confirmed && liveChat === chat && chat.runBudget === budget) await session.dispose()
@@ -399,6 +546,15 @@ async function runWithBudget<Result>(submit: (session: AgentSession) => Promise<
 
 function forwardEventToRenderer(event: AgentEvent): void {
   if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
+  const { designPath } = liveChat
+  if (designPath && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
+    && typeof event.input.file_path === 'string'
+    && resolve(dirname(designPath), event.input.file_path) === designPath) {
+    liveChat.designSave = { runId: event.runId, toolUseId: event.toolUseId }
+  } else if (event.type === 'tool.completed' && liveChat.designSave?.runId === event.runId
+    && liveChat.designSave.toolUseId === event.toolUseId) {
+    liveChat.designSave.succeeded = !event.isError
+  }
   const toolActivities = liveChat.toolActivity.observe(event)
   let executionBudgetMessage: string | undefined
   if (event.type === 'run.state' && event.status === 'cancelling') {
@@ -408,12 +564,11 @@ function forwardEventToRenderer(event: AgentEvent): void {
     if (event.phase === 'waiting_interaction') liveChat.runBudget?.pause()
     else liveChat.runBudget?.resume()
   }
-  let skillRestrictions: DiagramSkillRestrictions | undefined
+  let diagram: StoredDiagram | undefined
+  let diagramError: string | undefined
   let hostActions: HostActionResult | undefined
-  if (event.type !== 'tool.progress') {
-    for (const toolActivity of toolActivities ?? []) {
-      liveChat.history.set(toolActivity.id, { id: toolActivity.id, role: 'system', text: '', runId: event.runId, toolActivity })
-    }
+  for (const toolActivity of toolActivities ?? []) {
+    liveChat.history.set(toolActivity.id, { id: toolActivity.id, role: 'system', text: '', runId: event.runId, toolActivity })
   }
   if (event.type === 'run.state' && event.status === 'started' && event.userMessage) {
     const { messageId: id, text } = event.userMessage
@@ -438,12 +593,18 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
   } else if (event.type === 'run.completed') {
     if (liveChat.runBudget?.exceeded) {
-      executionBudgetMessage = `本轮执行达到 ${EXECUTION_BUDGET_MS / 1_000} 秒预算，已停止。`
+      executionBudgetMessage = `本轮执行达到 ${executionBudgetMs() / 1_000} 秒预算，已停止。`
     }
     stopRunBudget(liveChat)
     liveChat.streamingTimestamps.clear()
-    const { data, invokedSkills, status } = event.result
-    hostActions = status === 'completed' ? readHostActionResult(data) : undefined
+    const { data, files, invokedSkills, status } = event.result
+    const designData = data && typeof data === 'object' && 'kind' in data && data.kind === 'app-design'
+    const designSave = liveChat.designSave?.runId === event.runId ? liveChat.designSave : undefined
+    if (designSave) liveChat.designSave = undefined
+    const invokedDesign = invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)
+    const fileDesign = designPath !== undefined && invokedDesign && (files.length > 0 || designSave || designData)
+    const structuredDesign = designData && (!dockerProfile || invokedDesign)
+    hostActions = status === 'completed' && !fileDesign ? readHostActionResult(data, liveChat.allowedHostActions) : undefined
     if (hostActions) {
       const id = `ui-action-${event.runId}`
       liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, hostActions })
@@ -451,18 +612,30 @@ function forwardEventToRenderer(event: AgentEvent): void {
       if (persistence && persistence.mode !== 'disabled') {
         resultHistory.save(event.sessionId, liveChat.userId, event.runId, { hostActions })
       }
-    } else if (status === 'completed' && data && typeof data === 'object' && 'kind' in data && data.kind === 'app-design'
-      && invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)) {
-      const { domainKnowledge: knowledge, persistence } = liveChat.session.getState()
-      if (!dockerProfile && knowledge && knowledge.status !== 'error') {
-        skillRestrictions = readDiagramSkillRestrictions(knowledge.directory)
+    } else if (status === 'completed' && (fileDesign || structuredDesign)) {
+      try {
+        const state = liveChat.session.getState()
+        const knowledgeDir = !dockerProfile && state.domainKnowledge?.status !== 'error' ? state.domainKnowledge?.directory : undefined
+        if (fileDesign) {
+          if (files.length !== 1 || files[0]?.path !== designPath) {
+            throw new Error('本轮未交付当前工作区的 app-design.json')
+          }
+          if (designSave?.succeeded === false) throw new Error('本轮保存 app-design.json 失败，请查看工具结果')
+          if (!designSave?.succeeded) throw new Error('本轮未通过 Write 或 Edit 成功保存 app-design.json')
+          diagram = readWorkspaceDesign(designPath, knowledgeDir, true)
+          if (!diagram) throw new Error('找不到已交付的 app-design.json')
+        } else {
+          diagram = buildStoredDiagram(data, knowledgeDir)
+        }
+        const id = `design-${event.runId}`
+        liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
+        if (state.persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
+      } catch (error) {
+        diagramError = `设计结果无法绘制：${error instanceof Error ? error.message : String(error)}`
+        const id = `design-error-${event.runId}`
+        liveChat.history.set(id, { id, role: 'system', text: diagramError, runId: event.runId })
       }
-      const diagram = { data, skillRestrictions }
-      const id = `design-${event.runId}`
-      liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
-      if (persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
     }
-    liveChat.skillRestrictions = skillRestrictions
     if (event.result.status !== 'completed') {
       liveChat.history.set(`status-${event.runId}`, {
         id: `status-${event.runId}`,
@@ -481,8 +654,8 @@ function forwardEventToRenderer(event: AgentEvent): void {
   }
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
-    const uiEvent: DemoAgentEvent = toolActivities || skillRestrictions || hostActions || executionBudgetMessage
-      ? { ...event, toolActivities, skillRestrictions, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
+    const uiEvent: DemoAgentEvent = toolActivities || diagram || diagramError || hostActions || executionBudgetMessage
+      ? { ...event, toolActivities, diagram, diagramError, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
       : event
     mainWindow.webContents.send('agent:event', uiEvent)
   }
@@ -503,10 +676,10 @@ function captureSessionView(): SessionView {
     sessionState,
     history: [...liveChat.history.values()],
     streamingTimestamps: Object.fromEntries(liveChat.streamingTimestamps),
-    skillRestrictions: liveChat.skillRestrictions,
     nextCursor: liveChat.nextCursor,
     userId: liveChat.userId,
     initialSkills: liveChat.initialSkills,
+    scene: liveChat.scene,
   }
 }
 
@@ -585,12 +758,29 @@ function readMaxContextTokens(value: unknown, maxOutputTokens: number): number {
 async function configureSession(config: SessionStartInput, persistSettings: boolean): Promise<ConfiguredSessionState> {
   assertOptionalUserIdInput(config.userId)
   assertOptionalSessionIdInput(config.sessionId)
-  const { sessionId, userId } = config
-  const domainKnowledgeDir = dockerProfile
-    ? (config.domainKnowledgeDir ?? dockerProfile.domainKnowledgeDir)?.trim() || undefined
-    : config.domainKnowledgeDir?.trim() || defaultDomainKnowledgeDir
-  const platformKnowledge = !dockerProfile && domainKnowledgeDir ? readPlatformKnowledge(domainKnowledgeDir) : undefined
-  const configuredSkills = config.skillsDirs ?? dockerProfile?.skillsDirs
+  const { userId } = config
+  // The host records the project drawing profile in the ID it allocates. Resuming
+  // a session always reuses that profile, regardless of the new-session selector.
+  const existingDrawingSession = config.sessionId !== undefined && drawingSessionIdPattern.test(config.sessionId)
+  if (dockerMode && (existingDrawingSession || config.scene === 'drawing')) {
+    throw new Error('项目绘图仅支持本机工作区')
+  }
+  if (dockerMode && config.scene === 'assistant') throw new Error('Docker 工作区用于开发模组技能')
+  if (!dockerMode && config.scene === 'hardware-skill-development') throw new Error('开发模组技能需使用 Docker 配置启动')
+  if (config.scene === 'drawing' && config.sessionId !== undefined && !existingDrawingSession) {
+    throw new Error('项目绘图需新建会话，或继续已有的项目绘图会话')
+  }
+  const scene = existingDrawingSession || config.scene === 'drawing' ? 'drawing' : defaultScene
+  const sessionId = config.sessionId ?? (scene === 'drawing' ? 'drawing-' + randomUUID() : undefined)
+  const workspaceRoot = dockerProfile?.workspaceRoot ?? (existingDrawingSession && config.persistence === 'resume_only'
+    ? await persistedDrawingWorkspace(config.sessionId!, userId)
+    : config.workspaceRoot)
+  const knowledge = exampleKnowledgeOptions(hostActionGuide, scene, sceneInstructions)
+  const domainKnowledgeDir = hardwareImportMode ? dockerProfile?.domainKnowledgeDir
+    : dockerProfile ? (config.domainKnowledgeDir ?? dockerProfile.domainKnowledgeDir)?.trim() || undefined
+    : scene === 'drawing' ? bundledDomainKnowledgeDir : assistantDomainKnowledgeDir(config.domainKnowledgeDir)
+  const configuredSkills = hardwareImportMode ? dockerProfile?.skillsDirs
+    : scene === 'drawing' ? [demoSkillsDir] : config.skillsDirs ?? dockerProfile?.skillsDirs
   const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
   const requestId = config.startupRequestId ?? randomUUID()
@@ -600,12 +790,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
   const options: SessionOptions = {
-    workspaceRoot: dockerProfile?.workspaceRoot ?? config.workspaceRoot,
+    workspaceRoot,
     outputDir: dockerProfile?.outputDir,
-    ...targetOptions,
+    ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
-    instructions: [config.instructions?.trim(), platformKnowledge].filter(Boolean).join('\n\n') || undefined,
+    instructions: [knowledge.instructions, config.instructions?.trim()].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
     permissionMode: config.permissionMode,
@@ -635,10 +825,10 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     onEvent: forwardEventToRenderer,
   }
   const persistence = config.persistence ?? (smokeMode ? 'disabled' : 'create_or_resume')
-  if (persistence === 'resume_only' && sessionId === undefined) {
+  if (persistence === 'resume_only' && config.sessionId === undefined) {
     throw new Error('持久化续聊须提供 sessionId')
   }
-  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions, signal: startupShutdown.signal }) : undefined
+  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions(), signal: startupShutdown.signal }) : undefined
   const resumed = persistence === 'resume_only'
     ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
     : undefined
@@ -648,27 +838,40 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     // A normal create_or_resume call can also open an existing journal. Explicit resume
     // already supplied this page while holding the journal lock.
     const page = resumed ?? (session.getState().persistence?.restored
-      ? await getSessionMessages({ sessionId: session.sessionId, userId, limitTurns: 50, ...historyOptions }).catch(() => ({ turns: [], nextCursor: null }))
+      ? await getSessionMessages({ sessionId: session.sessionId, userId, limitTurns: 50, ...historyOptions() }).catch(() => ({ turns: [], nextCursor: null }))
       : { turns: [], nextCursor: null })
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
     const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
+    const designPath = dockerProfile ? undefined : join(realpathSync(workspaceRoot), 'app-design.json')
+    if (designPath) {
+      try {
+        const { domainKnowledge } = sessionState
+        const diagram = readWorkspaceDesign(designPath,
+          domainKnowledge?.status !== 'error' ? domainKnowledge?.directory : undefined)
+        if (diagram) history.set('design-workspace', { id: 'design-workspace', role: 'system', text: '', runId: 'workspace', diagram })
+      } catch (error) {
+        const text = `读取工作区设计失败：${error instanceof Error ? error.message : String(error)}`
+        history.set('design-workspace-error', { id: 'design-workspace-error', role: 'system', text })
+      }
+    }
     const saved = persistSettings && saveSettings({
       baseUrl: config.baseUrl,
       model: config.model,
       apiKey: config.apiKey,
-      workspaceRoot: config.workspaceRoot,
+      workspaceRoot,
       domainKnowledgeDir: config.domainKnowledgeDir,
       skillsDirs: config.skillsDirs,
       maxContextTokens: config.maxContextTokens,
     }, { allowEphemeralKey: true })
     liveChat = {
-      session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills,
+      session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
+      allowedHostActions: knowledge.allowedHostActions, designPath,
       streamingTimestamps: new Map(),
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
     }
     return {
-      sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills,
+      sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills, scene, workspaceRoot,
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
@@ -706,10 +909,10 @@ function saveSettings(next: SettingsUpdate, { allowEphemeralKey = false } = {}):
     model: next.model?.trim() || prev.model,
     apiKey: next.apiKey?.trim() || prev.apiKey,
     encryptedApiKey: prev.encryptedApiKey,
-    workspaceRoot: (!dockerProfile && next.workspaceRoot?.trim()) || prev.workspaceRoot,
+    workspaceRoot: (!dockerMode && next.workspaceRoot?.trim()) || prev.workspaceRoot,
     domainKnowledgeDir:
-      !dockerProfile && next.domainKnowledgeDir !== undefined ? next.domainKnowledgeDir.trim() : prev.domainKnowledgeDir,
-    skillsDirs: dockerProfile ? prev.skillsDirs : next.skillsDirs ?? prev.skillsDirs,
+      !dockerMode && next.domainKnowledgeDir !== undefined ? next.domainKnowledgeDir.trim() : prev.domainKnowledgeDir,
+    skillsDirs: dockerMode ? prev.skillsDirs : next.skillsDirs ?? prev.skillsDirs,
     maxContextTokens: next.maxContextTokens === null ? undefined : next.maxContextTokens ?? prev.maxContextTokens,
   }
   if (process.platform === 'win32' && merged.apiKey) {
@@ -790,11 +993,13 @@ function readRunInput(value: unknown): RunInput {
 function registerIpc(): void {
   ipcMain.handle('agent:bootstrap', async (evt) => {
     assertTrustedIpcSender(evt)
+    if (hardwareOperation) await hardwareOperation.catch(() => undefined)
     const saved = loadSavedSettings()
-    const defaultWorkspace =
-      dockerProfile?.workspaceRoot || (smokeDirectory ? join(smokeDirectory, 'workspace') : undefined) ||
+    const project = hardwareProject?.info
+    const defaultWorkspace = dockerMode ? project?.workspaceRoot ?? dockerProfile?.workspaceRoot ?? '' :
+      (smokeDirectory ? join(smokeDirectory, 'workspace') : undefined) ||
       saved.workspaceRoot || process.env.LOOM_WORKSPACE_ROOT || join(app.getPath('temp'), 'loom-electron-chat-ws')
-    if (!dockerProfile) mkdirSync(defaultWorkspace, { recursive: true })
+    if (!dockerMode) mkdirSync(defaultWorkspace, { recursive: true })
     const baseUrl = useMock
       ? await ensureMockSseServer()
       : saved.baseUrl || process.env.DEEPSEEK_ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic'
@@ -810,12 +1015,16 @@ function registerIpc(): void {
         apiKeyMask: maskApiKey(presetKey),
         hasPresetKey: useMock || Boolean(presetKey),
         workspaceRoot: defaultWorkspace,
-        domainKnowledgeDir: dockerProfile
-          ? dockerProfile.domainKnowledgeDir ?? ''
-          : saved.domainKnowledgeDir?.trim() || defaultDomainKnowledgeDir,
-        skillsDirs: (dockerProfile ? dockerProfile.skillsDirs : saved.skillsDirs) ?? [],
-        demoSkillsDir: dockerProfile ? '' : demoSkillsDir,
-        ...(executionTarget ? { dockerContainer: executionTarget.containerId } : {}),
+        scene: defaultScene,
+        domainKnowledgeDir: dockerMode
+          ? project?.domainKnowledgeDir ?? dockerProfile?.domainKnowledgeDir ?? ''
+          : assistantDomainKnowledgeDir(saved.domainKnowledgeDir),
+        skillsDirs: (dockerMode ? project?.skillsDirs ?? dockerProfile?.skillsDirs : saved.skillsDirs) ?? [],
+        demoSkillsDir: dockerMode ? '' : demoSkillsDir,
+        dockerContainer: dockerProfile?.executionTarget.containerId,
+        hardwareImportMode,
+        hardwareProject: project,
+        hardwareDockerContext,
         mockMode: useMock,
       },
       ...captureSessionView(),
@@ -826,6 +1035,41 @@ function registerIpc(): void {
       await action(view)
     }
     return view
+  })
+
+  ipcMain.handle('hardware:importZip', async (evt) => {
+    assertTrustedIpcSender(evt)
+    return requestHardwareSetup(async () => {
+      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow!, {
+        title: '导入硬件项目 ZIP',
+        properties: ['openFile'],
+        filters: [{ name: '硬件项目 ZIP', extensions: ['zip'] }],
+      })
+      if (canceled || quitting) return undefined
+      const project = await importHardwareProject(filePaths[0], join(app.getPath('userData'), 'hardware-projects'))
+      hardwareProject = project
+      return project.info
+    })
+  })
+
+  ipcMain.handle('hardware:listDockerContexts', async (evt) => {
+    assertTrustedIpcSender(evt)
+    if (!hardwareImportMode) throw new Error('当前窗口不支持选择 Docker context')
+    return listHardwareDockerContexts(startupShutdown.signal)
+  })
+
+  ipcMain.handle('hardware:prepareDocker', async (evt, context: unknown) => {
+    assertTrustedIpcSender(evt)
+    return requestHardwareSetup(async () => {
+      if (!hardwareProject) throw new Error('请先导入硬件项目 ZIP')
+      if (typeof context !== 'string' || !context.trim()) throw new Error('请选择 Docker context')
+      const profile = await prepareHardwareDocker(hardwareProject, context, startupShutdown.signal)
+      startupShutdown.signal.throwIfAborted()
+      resultHistory = createResultHistory(profile)
+      dockerProfile = profile
+      hardwareDockerContext = context
+      return { containerId: profile.executionTarget.containerId, context }
+    })
   })
 
   ipcMain.handle('agent:saveSettings', async (evt, input: SettingsUpdate) => {
@@ -845,9 +1089,10 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:listSkills', async (evt, paths: unknown) => {
     assertTrustedIpcSender(evt)
-    const skillsDirs = readSkillsDirs(paths)
+    const target = targetOptions()
+    const skillsDirs = hardwareImportMode ? dockerProfile?.skillsDirs : readSkillsDirs(paths)
     if (!skillsDirs?.length) throw new Error('请至少填写一个技能目录')
-    return listSkills({ skillsDirs, ...targetOptions })
+    return listSkills({ skillsDirs, ...target })
   })
 
   ipcMain.handle('agent:copyMessage', (evt, text: unknown) => {
@@ -883,6 +1128,7 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:configure', async (evt, input: SessionStartInput) => {
     assertTrustedIpcSender(evt)
+    if (dockerMode && !dockerProfile) throw new Error('请先导入项目并准备 Docker 环境')
     const raw = assertPlainRecord(input, 'configure payload')
     if (raw.startupRequestId !== undefined &&
       (typeof raw.startupRequestId !== 'string' || !/^[a-f0-9-]{36}$/.test(raw.startupRequestId))) {
@@ -893,6 +1139,10 @@ function registerIpc(): void {
     }
     if (typeof raw.workspaceRoot !== 'string' || !raw.workspaceRoot.trim()) {
       throw new Error('请填写有效的工作区目录')
+    }
+    if (raw.scene !== undefined && raw.scene !== 'assistant' && raw.scene !== 'drawing'
+      && raw.scene !== 'hardware-skill-development') {
+      throw new Error('无效的会话场景')
     }
     const permissionMode = raw.permissionMode
     if (permissionMode !== undefined && permissionMode !== 'default' && permissionMode !== 'bypassPermissions') {
@@ -928,6 +1178,7 @@ function registerIpc(): void {
   ipcMain.handle('demo:resolveProject', (evt, input: unknown, userId?: string) => {
     assertTrustedIpcSender(evt)
     assertOptionalUserIdInput(userId)
+    if (!(liveChat?.allowedHostActions ?? defaultAllowedHostActions).has('host-action.enter-project')) throw new Error('当前场景不允许进入项目')
     const locator = projectLocatorSchema.safeParse(input)
     if (!locator.success) throw new Error('无效的项目定位信息')
     return resolveDemoProject(locator.data, userId)
@@ -937,19 +1188,19 @@ function registerIpc(): void {
     assertTrustedIpcSender(evt)
     assertOptionalUserIdInput(userId)
     const action = dialogActionSchema.safeParse(input)
-    if (!action.success) throw new Error('无效的宿主动作')
+    if (!action.success || !(liveChat?.allowedHostActions ?? defaultAllowedHostActions).has(action.data.kind)) throw new Error('无效或超出当前场景的宿主动作')
     return previewDemoAction(action.data, userId)
   })
 
   ipcMain.handle('agent:send', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    const runInput = readRunInput(input)
+    const runInput = prepareDrawingInput(readRunInput(input))
     return runWithBudget(session => session.send(runInput))
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    const runInput = readRunInput(input)
+    const runInput = prepareDrawingInput(readRunInput(input))
     return runWithBudget(session => session.run(runInput))
   })
 
@@ -972,10 +1223,26 @@ function registerIpc(): void {
     return getSessionViewState()
   })
 
+  ipcMain.handle('agent:readProjectDesign', async (evt, options: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (dockerMode) throw new Error('项目绘图仅支持本机工作区')
+    const { sessionId, userId } = assertPlainRecord(options, 'readProjectDesign options')
+    if (typeof sessionId !== 'string' || !drawingSessionIdPattern.test(sessionId)) throw new Error('无效的项目绘图会话')
+    assertOptionalUserIdInput(userId)
+    const chat = liveChat
+    const path = chat?.designPath && chat.scene === 'drawing' && chat.session.sessionId === sessionId && chat.userId === userId
+      ? chat.designPath
+      : join(await persistedDrawingWorkspace(sessionId, userId as string | undefined), 'app-design.json')
+    const diagram = readWorkspaceDesign(path, bundledDomainKnowledgeDir)
+    if (!diagram) throw new Error('当前项目还没有 app-design.json')
+    return diagram
+  })
+
   ipcMain.handle('agent:listSessions', async (evt, options?: { limit?: number; cursor?: string; userId?: string }) => {
     assertTrustedIpcSender(evt)
     if (options !== undefined) assertPlainRecord(options, 'listSessions options')
-    return listSessions({ limit: options?.limit, cursor: options?.cursor, userId: options?.userId, ...historyOptions })
+    if (hardwareImportMode && !dockerProfile) return { sessions: [], nextCursor: null }
+    return listSessions({ limit: options?.limit, cursor: options?.cursor, userId: options?.userId, ...historyOptions() })
   })
 
   ipcMain.handle(
@@ -988,7 +1255,7 @@ function registerIpc(): void {
       }
       if (smokeMode) smokeHistoryPageReads++
       const { sessionId, userId, before, limitTurns } = options
-      const page = await getSessionMessages({ sessionId, userId, before, limitTurns, ...historyOptions })
+      const page = await getSessionMessages({ sessionId, userId, before, limitTurns, ...historyOptions() })
       return { ...page, turns: resultHistory.withResults(options.sessionId, options.userId, page.turns) }
     },
   )
@@ -999,7 +1266,7 @@ function registerIpc(): void {
     if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
       throw new Error('Expected non-empty sessionId')
     }
-    return hasPersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions })
+    return hasPersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions() })
   })
 
   ipcMain.handle('agent:deletePersistedSession', async (evt, options: { sessionId: string; userId?: string }) => {
@@ -1008,7 +1275,7 @@ function registerIpc(): void {
     if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
       throw new Error('Expected non-empty sessionId')
     }
-    const deleted = await deletePersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions })
+    const deleted = await deletePersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions() })
     if (deleted) resultHistory.delete(options.sessionId, options.userId)
     return deleted
   })
@@ -1541,6 +1808,7 @@ app.on('before-quit', async (event) => {
   quitting = true
   startupShutdown.abort()
   try {
+    await hardwareOperation?.catch(() => undefined)
     await manager.dispose()
   } catch (err) {
     quitCode = 1
