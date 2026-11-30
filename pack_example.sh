@@ -27,8 +27,8 @@ git -C "$repo_root" ls-files -z -- "$source_dir/" |
     cp -pP -- "$repo_root/$file" "$destination"
   done
 
-for file in package.json package-lock.json "$knowledge_dir/README.md" \
-  "$knowledge_dir/host-actions.md" "$knowledge_dir/cethik_skills_cascade.json"; do
+for file in package.json package-lock.json host-actions.md scene-instructions.md "$knowledge_dir/README.md" \
+  "$knowledge_dir/cethik_skills_cascade.json"; do
   if [[ ! -f "$staged_example/$file" ]]; then
     printf '示例归档缺少必需文件：%s/%s。请确认文件已纳入 Git 跟踪。\n' "$source_dir" "$file" >&2
     exit 1

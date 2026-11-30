@@ -171,7 +171,7 @@ Docker 的容器架构、绑定挂载、宿主代理和 ROS 日志问题见 [12 
 - 出于隔离安全，SDK 会剔除宿主代理与 `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` 变量。企业内网代理或私有 CA 须将根证书安装到系统信任库或走系统级透明网关并在目标环境实测。
 
 ### Q8：Windows 报错拒绝访问路径
-- Windows 下硬拦截 UNC（`\\server\share`）、设备命名空间（`\\?\`、`\\.\`）、冒号备用流、尾部点/空格（含 `...` 段）、DOS 保留名与任何 symlink/junction；`8.3` 短路径（`~1`）会触发人工审批。请保证工作区与系统账户 `.loom` 目录均位于真实本地盘符（如 `D:\projects\my-app`）。
+- Windows 下硬拦截 UNC（`\\server\share`）、设备命名空间（`\\?\`、`\\.\`）、冒号备用流、尾部点/空格（含 `...` 段）、DOS 保留名与任何 symlink/junction。`8.3` 短路径（`~1`）的审批规则见[路径安全与受保护文件明细](06-tools-and-permissions.md#3-路径安全与受保护文件明细)。请保证工作区与系统账户 `.loom` 目录均位于真实本地盘符（如 `D:\projects\my-app`）。
 
 ### Q9：新建/恢复/删除历史会话时触发 `session_busy`
 - **原因**：同一账户下的同一个 `sessionId` 同时只允许一个持久化进程持有 OS 排他锁；正在关闭收尾或删除操作期间再次打开/删除同一会话也会报 `session_busy`。

@@ -23,11 +23,12 @@ function beginReply(res: ServerResponse): void {
   } })
 }
 
-function reply(res: ServerResponse, text: string, opts?: { toolPath: string } | { partial: true } | { keepOpen: true }): void {
+function reply(res: ServerResponse, text: string, opts?: { toolPath: string; toolUseId?: string } | { partial: true } | { keepOpen: true }): void {
   const toolPath = opts && 'toolPath' in opts ? opts.toolPath : undefined
+  const toolUseId = opts && 'toolPath' in opts ? opts.toolUseId ?? 'grep_fixture' : undefined
   beginReply(res)
   frame(res, 'content_block_start', { index: 0, content_block: toolPath
-    ? { type: 'tool_use', id: 'grep_fixture', name: 'Grep', input: {} }
+    ? { type: 'tool_use', id: toolUseId, name: 'Grep', input: {} }
     : { type: 'text', text: '' } })
   frame(res, 'content_block_delta', { index: 0, delta: toolPath
     ? { type: 'input_json_delta', partial_json: JSON.stringify({ pattern: 'match fixture', path: toolPath, output_mode: 'content' }) }
@@ -39,10 +40,37 @@ function reply(res: ServerResponse, text: string, opts?: { toolPath: string } | 
   if (!opts || !('keepOpen' in opts)) res.end()
 }
 
+function replyWithTools(res: ServerResponse, tools: Array<{ name: string; id: string; input: object }>): void {
+  beginReply(res)
+  tools.forEach(({ name, id, input }, index) => {
+    frame(res, 'content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } })
+    frame(res, 'content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } })
+    frame(res, 'content_block_stop', { index })
+  })
+  frame(res, 'message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 1 } })
+  frame(res, 'message_stop')
+  res.end()
+}
+
 interface RequestBody {
   stream: boolean
   thinking?: unknown
-  messages: Array<{ content: string | Array<{ type: string; content?: string; is_error?: boolean }> }>
+  messages: Array<{ content: string | Array<{ type: string; text?: string; content?: string; is_error?: boolean }> }>
+}
+
+interface InterruptedRequest {
+  previousUserRequest: string
+  completedTools: Array<{ toolUseId: string; name: string }>
+  requestTruncated?: true
+}
+
+function readInterruptedRequests(body: RequestBody | undefined): InterruptedRequest[] {
+  const evidence = body?.messages
+    .flatMap(({ content }) => typeof content === 'string' ? [content] : content.map(block => block.text ?? ''))
+    .flatMap(text => text.split('\n'))
+    .find(line => line.startsWith('{') && line.includes('"interruptedRequests":'))
+  if (!evidence) throw new Error('Model request did not contain interrupted request evidence')
+  return (JSON.parse(evidence) as { interruptedRequests: InterruptedRequest[] }).interruptedRequests
 }
 
 async function withRuntimeFixture(
@@ -107,6 +135,145 @@ async function withRuntimeFixture(
     }
   }
 }
+
+it.each(['model_timeout', 'stream_interrupted'] as const)('carries completed tools into the next live turn after %s', async code => {
+  let count = 0
+  const previousUserRequest = 'Find the fixture match and then report the next step.'
+  await withRuntimeFixture({ timeouts: { streamIdleMs: 300 } }, ({ res, workspace }) => {
+    count += 1
+    if (count === 1) return reply(res, '', { toolPath: workspace })
+    if (count === 3) return reply(res, '', { toolPath: workspace, toolUseId: 'grep_second_step' })
+    if (count === 2 || count === 4) {
+      reply(res, 'Partial output to discard.', { partial: true })
+      if (code === 'stream_interrupted') res.end()
+      return
+    }
+    reply(res, count === 5 ? 'Continued from completed searches.' : 'Separate task.')
+  }, async (session, events, requests) => {
+    await expect(session.run({ text: previousUserRequest })).resolves.toMatchObject({ status: 'failed', error: { code } })
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool.completed', toolUseId: 'grep_fixture', isError: false,
+    }))
+    expect(session.getState().lifecycle).toBe('ready')
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject({ status: 'failed', error: { code } })
+    const followUp = JSON.stringify(requests[2]?.messages)
+    expect(followUp).toContain(previousUserRequest)
+    expect(followUp).toContain('grep_fixture')
+    expect(followUp).toContain('Grep')
+    expect(followUp).toContain('继续')
+    expect(followUp).not.toContain('Partial output to discard.')
+    expect(requests[2]?.messages.some(message =>
+      Array.isArray(message.content) && message.content.some(block => block.type === 'tool_result'),
+    )).toBe(false)
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject({ status: 'completed' })
+    const secondFollowUp = JSON.stringify(requests[4]?.messages)
+    expect(secondFollowUp).toContain(previousUserRequest)
+    expect(secondFollowUp).toContain('grep_fixture')
+    expect(secondFollowUp).toContain('grep_second_step')
+
+    await expect(session.run({ text: 'Separate task.' })).resolves.toMatchObject({ status: 'completed' })
+    expect(JSON.stringify(requests[5]?.messages)).not.toContain(previousUserRequest)
+  })
+})
+
+it('keeps newer user restrictions after a continuation times out before executing any tool', async () => {
+  let count = 0
+  const originalRequest = '先搜索匹配项，然后将结果写入输出文件。'
+  const followUpStart = '继续上一个任务。'
+  const readOnlyConstraint = '第二步只读验证，不得写入。'
+  const restriction = `${followUpStart}${'补充背景信息。'.repeat(250)}${readOnlyConstraint}`
+  const timeout = { status: 'failed', error: { code: 'model_timeout' } }
+
+  await withRuntimeFixture({ timeouts: { streamIdleMs: 300 } }, ({ res, workspace }) => {
+    count += 1
+    if (count === 1) return reply(res, '', { toolPath: workspace, toolUseId: 'initial_search' })
+    if (count === 4) return reply(res, '', { toolPath: workspace, toolUseId: 'read_only_check' })
+    if (count === 2 || count === 3 || count === 5) return reply(res, 'Partial output.', { partial: true })
+    reply(res, 'Read-only verification complete.')
+  }, async (session, events, requests) => {
+    await expect(session.run({ text: originalRequest })).resolves.toMatchObject(timeout)
+    await expect(session.run({ text: restriction })).resolves.toMatchObject(timeout)
+    expect(JSON.stringify(requests[2]?.messages)).toContain(restriction)
+    expect(events.filter(event => event.type === 'tool.completed')).toEqual([
+      expect.objectContaining({ toolUseId: 'initial_search', isError: false }),
+    ])
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject(timeout)
+    const afterRestriction = readInterruptedRequests(requests[3])
+    expect(afterRestriction).toMatchObject([
+      { previousUserRequest: originalRequest, completedTools: [{ toolUseId: 'initial_search' }] },
+      { previousUserRequest: expect.stringContaining(readOnlyConstraint), completedTools: [], requestTruncated: true },
+    ])
+    expect(afterRestriction[1]?.previousUserRequest.startsWith(followUpStart)).toBe(true)
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject({ status: 'completed' })
+    expect(readInterruptedRequests(requests[5])).toMatchObject([
+      { previousUserRequest: originalRequest, completedTools: [{ toolUseId: 'initial_search' }] },
+      { previousUserRequest: expect.stringContaining(readOnlyConstraint), completedTools: [{ toolUseId: 'read_only_check' }], requestTruncated: true },
+    ])
+  })
+})
+
+it('keeps completed tools attributable to their own interrupted tasks', async () => {
+  let count = 0
+  const oldTask = '搜索并标记独立任务 A。'
+  const newTask = '开始一个新任务，先搜索并标记独立任务 B。'
+  const timeout = { status: 'failed', error: { code: 'model_timeout' } }
+
+  await withRuntimeFixture({ timeouts: { streamIdleMs: 300 } }, ({ res, workspace }) => {
+    count += 1
+    if (count === 1) return reply(res, '', { toolPath: workspace, toolUseId: 'task_a_search' })
+    if (count === 3) return reply(res, '', { toolPath: workspace, toolUseId: 'task_b_search' })
+    if (count === 2 || count === 4) return reply(res, 'Partial output.', { partial: true })
+    reply(res, 'Task B complete.')
+  }, async (session, events, requests) => {
+    await expect(session.run({ text: oldTask })).resolves.toMatchObject(timeout)
+    await expect(session.run({ text: newTask })).resolves.toMatchObject(timeout)
+    expect(events.filter(event => event.type === 'tool.completed')).toEqual([
+      expect.objectContaining({ toolUseId: 'task_a_search', isError: false }),
+      expect.objectContaining({ toolUseId: 'task_b_search', isError: false }),
+    ])
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject({ status: 'completed' })
+    expect(readInterruptedRequests(requests[4])).toMatchObject([
+      { previousUserRequest: oldTask, completedTools: [{ toolUseId: 'task_a_search' }] },
+      { previousUserRequest: newTask, completedTools: [{ toolUseId: 'task_b_search' }] },
+    ])
+  })
+})
+
+it('reserves evidence for the newest interrupted task when older writes fill the budget', async () => {
+  let count = 0
+  const oldTask = 'Write the files for task A.'
+  const newTask = 'Perform independent searches for task B.'
+  const timeout = { status: 'failed', error: { code: 'model_timeout' } }
+  const searchIds = ['task_b_search_0', 'task_b_search_1', 'task_b_search_2', 'task_b_search_3']
+
+  await withRuntimeFixture({ timeouts: { streamIdleMs: 300 } }, ({ res, workspace }) => {
+    count += 1
+    if (count === 1) return replyWithTools(res, Array.from({ length: 12 }, (_, index) => ({
+      name: 'Write', id: `task_a_write_${index}`, input: { file_path: join(workspace, `task-a-${index}.txt`), content: 'task A' },
+    })))
+    if (count === 3) return replyWithTools(res, searchIds.map(id => ({
+      name: 'Grep', id, input: { pattern: 'match fixture', path: workspace, output_mode: 'content' },
+    })))
+    if (count === 2 || count === 4) return reply(res, 'Partial output.', { partial: true })
+    reply(res, 'Task B complete.')
+  }, async (session, events, requests) => {
+    await expect(session.run({ text: oldTask })).resolves.toMatchObject(timeout)
+    await expect(session.run({ text: newTask })).resolves.toMatchObject(timeout)
+    expect(events.filter(event => event.type === 'tool.completed' && !event.isError)).toHaveLength(16)
+
+    await expect(session.run({ text: '继续' })).resolves.toMatchObject({ status: 'completed' })
+    const evidence = readInterruptedRequests(requests[4])
+    expect(evidence.map(request => request.previousUserRequest)).toEqual([oldTask, newTask])
+    expect(evidence[0]?.completedTools).toHaveLength(8)
+    expect(evidence[0]?.completedTools.every(tool => tool.name === 'Write')).toBe(true)
+    expect(evidence[1]?.completedTools.map(tool => tool.toolUseId)).toEqual(searchIds)
+  })
+})
 
 it.each([
   [401, 'authentication_error', 'model_auth_error'],

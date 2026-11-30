@@ -1,8 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
+import { readDiagramSkillRestrictions } from '../../examples/electron/diagram-availability.js'
+import { mockAppDesign } from '../../examples/electron/diagram-mock.js'
+import { readHostActionResult } from '../../examples/electron/host-actions.js'
+import { exampleKnowledgeOptions, loadHostActionGuide, loadSceneInstructions } from '../../examples/electron/platform-knowledge.js'
 import { type AgentEvent, type AgentSession } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 import { createDirectoryLink } from '../helpers/directoryLink.js'
@@ -243,6 +248,403 @@ afterEach(() => {
 })
 
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
+  it.each([
+    ['assistant', '常驻助手'],
+    ['drawing', '项目内绘图'],
+    ['hardware-skill-development', '开发模组技能'],
+  ] as const)('uses the scoped action guide in the first model request for %s', async (scene, sceneLabel) => {
+    const root = realpathSync(makeTempDir('e2e-electron-action-scope-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    const example = join(process.cwd(), 'examples/electron')
+    const domainKnowledgeDir = join(example, 'domainKnowledge')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const sceneInstructions = loadSceneInstructions(join(example, 'scene-instructions.md'))
+    const { instructions, allowedHostActions } = exampleKnowledgeOptions(
+      loadHostActionGuide(join(example, 'host-actions.md')), scene, sceneInstructions,
+    )
+    const listPrompt = '列出当前场景可用的宿主 actions，只列可点击入口，不列 SDK 工具，也不要提交动作。'
+    const listProjectsPrompt = '列出项目'
+    const createPrompt = '我想创建一个项目'
+    const deletePrompt = '删除项目'
+    const currentProjectId = 'scope-test-project'
+    const unsupportedText = '当前场景不支持该项目管理动作。'
+    const create = { kind: 'host-action.create-project', schemaVersion: 1, payload: { name: '' } }
+    const remove = { kind: 'host-action.delete-project', schemaVersion: 1, payload: { projectId: currentProjectId } }
+    const requests = new Map<string, Record<string, unknown>>()
+    const events: AgentEvent[] = []
+    let prompt = listPrompt
+    const designPath = join(workspaceRoot, 'app-design.json')
+    const drawingSkill = scene === 'drawing'
+      ? { skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath }) } } : {}
+    const designContent = JSON.stringify(mockAppDesign)
+    writeFileSync(designPath, designContent)
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST' || !req.url?.startsWith('/anthropic/v1/messages')) {
+        res.writeHead(404).end()
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!requests.has(prompt)) requests.set(prompt, body)
+      const messages = body.messages as Array<{ content: unknown }>
+      const latest = JSON.stringify(messages.at(-1)?.content ?? '')
+      const systemText = JSON.stringify(body.system)
+      const guide = /<host_action_guide>([\s\S]*?)<\/host_action_guide>/.exec(systemText)?.[1] ?? ''
+      const visibleActions = [...guide.matchAll(/## (host-action\.[a-z-]+)/g)].map(match => match[1])
+      if (prompt === listPrompt) {
+        sendAnthropicSseText(res, JSON.stringify(visibleActions))
+        return
+      }
+      if (prompt === listProjectsPrompt) {
+        sendAnthropicSseText(res, systemText.includes('当前场景不支持项目管理') ? unsupportedText : '项目列表不可用。')
+        return
+      }
+      const action = prompt === createPrompt ? create : remove
+      if (!visibleActions.includes(action.kind)) {
+        sendAnthropicSseText(res, unsupportedText)
+        return
+      }
+      const toolId = prompt === createPrompt ? 'tu_scoped_create' : 'tu_scoped_delete'
+      if (latest.includes('"tool_use_id":"' + toolId + '"')) {
+        sendAnthropicSseText(res, '已提供操作入口，尚未执行。')
+      } else {
+        sendAnthropicSseToolUse(res, [{ id: toolId, name: 'submit_result', input: { data: action } }])
+      }
+    })
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        domainKnowledgeDir,
+        instructions: instructions + '\n当前项目 ID：' + currentProjectId,
+        workspaceRoot, persistence: 'disabled',
+        ...(scene === 'drawing' ? { skillsDirs: [join(process.cwd(), 'examples/electron/skills')] } : {}),
+        model: {
+          protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:' + port + '/anthropic',
+          model: 'deepseek-chat', apiKey: 'e2e-local', maxContextTokens: 64000, maxOutputTokens: 8192,
+        },
+        onEvent: event => events.push(event),
+      }, { homeDir, runtimePath: HOST_RUNTIME })
+
+      const listed = await session.run({ text: listPrompt })
+      expect(listed.status).toBe('completed')
+      expect(listed.data).toBeUndefined()
+      expect(listed.referenceFiles).toEqual([])
+      const resourceActions = [
+        'host-action.import-module', 'host-action.delete-module', 'host-action.import-skill',
+        'host-action.delete-skill', 'host-action.create-skill', 'host-action.edit-skill',
+      ]
+      const expected = scene === 'assistant'
+        ? [create.kind, 'host-action.enter-project', remove.kind, ...resourceActions] : resourceActions
+      expect(JSON.parse(listed.text)).toEqual(expected)
+      if (scene !== 'assistant') {
+        prompt = listProjectsPrompt
+        const result = await session.run({ text: prompt, ...drawingSkill })
+        expect(result).toMatchObject({ status: 'completed', text: unsupportedText, files: [] })
+        expect(result.data).toBeUndefined()
+      }
+      for (const [userText, action] of [[createPrompt, create], [deletePrompt, remove]] as const) {
+        prompt = userText
+        const result = await session.run({ text: userText, ...drawingSkill })
+        expect(result.status).toBe('completed')
+        if (scene === 'assistant') {
+          expect(result.data).toEqual(action)
+          expect(readHostActionResult(result.data, allowedHostActions)).toEqual(action)
+          expect(result.text).toBe('已提供操作入口，尚未执行。')
+        } else {
+          expect(result.data).toBeUndefined()
+          expect(result.text).toBe(unsupportedText)
+          expect(readHostActionResult(action, allowedHostActions)).toBeUndefined()
+          expect(events.filter(event => event.type === 'tool.started')).toEqual([])
+        }
+      }
+      expect(events.some(event => event.type === 'interaction.requested')).toBe(false)
+      expect(readFileSync(designPath, 'utf8')).toBe(designContent)
+      for (const userText of [listPrompt, ...(scene === 'assistant' ? [] : [listProjectsPrompt]), createPrompt, deletePrompt]) {
+        const received = requests.get(userText)
+        const system = JSON.stringify(received?.system)
+        expect(system).toContain('当前场景为' + sceneLabel)
+        expect(system).toContain(JSON.stringify(sceneInstructions.common).slice(1, -1))
+        expect(system).toContain('host-action.edit-skill')
+        const domainReference = /<domain_knowledge_reference>[\s\S]*?<\/domain_knowledge_reference>/.exec(system)?.[0]
+        expect(domainReference).toContain('群衍万象知识入口')
+        expect(domainReference).not.toContain('host-actions.md')
+        expect(domainReference).not.toContain('scene-instructions.md')
+        if (scene !== 'assistant') {
+          expect(system).toContain('不要调用工具、询问目标或提交任何宿主动作及成果')
+          expect(system).not.toContain('host-action.delete-project')
+        }
+        expect(JSON.stringify(received?.messages)).toContain(userText)
+      }
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
+  it.each(['consultation', 'assistant-action', 'project-action', 'drawing'] as const)(
+    'loads the Electron knowledge view and checks the host result for %s',
+    async scenario => {
+      const root = realpathSync(makeTempDir('e2e-electron-knowledge-'))
+      const workspace = join(root, 'workspace')
+      const homeDir = join(root, 'home')
+      mkdirSync(workspace)
+      mkdirSync(homeDir)
+      const example = join(process.cwd(), 'examples', 'electron')
+      const domainKnowledgeDir = join(example, 'domainKnowledge')
+      const drawing = scenario === 'drawing'
+      const project = drawing || scenario === 'project-action'
+      const { instructions, allowedHostActions } = exampleKnowledgeOptions(
+        loadHostActionGuide(join(example, 'host-actions.md')), project ? 'drawing' : 'assistant',
+        loadSceneInstructions(join(example, 'scene-instructions.md')),
+      )
+      const events: AgentEvent[] = []
+      const requests: Record<string, unknown>[] = []
+      const lookupPath = join(domainKnowledgeDir, 'cethik_skills_cascade.json')
+      const action = { kind: 'host-action.create-project', schemaVersion: 1, payload: { name: '' } }
+      const designPath = join(workspace, 'app-design.json')
+      const designArgs = JSON.stringify({ designPath })
+      const existingDesign = { ...mockAppDesign, title: '用户在界面保存的标题' }
+      const updatedDesign = {
+        ...existingDesign,
+        workflow: {
+          ...existingDesign.workflow,
+          nodes: existingDesign.workflow.nodes.map(node =>
+            node.id === 'dispatch' ? { ...node, data: { ...node.data, label: '复核后分派维修工单' } } : node),
+        },
+      }
+      if (drawing) writeFileSync(designPath, JSON.stringify(existingDesign))
+      const readKnowledge = { id: 'tu_electron_read', name: 'Read', input: { file_path: lookupPath } }
+      const tools = drawing ? [
+        { id: 'tu_design_read', name: 'Read', input: { file_path: designPath } },
+        readKnowledge,
+        { id: 'tu_design_write', name: 'Write', input: { file_path: designPath, content: JSON.stringify(updatedDesign) } },
+        { id: 'tu_design_verify', name: 'Read', input: { file_path: designPath } },
+        { id: 'tu_electron_submit', name: 'submit_result', input: { files: [{ path: designPath, mimeType: 'application/json' }] } },
+      ] : scenario === 'consultation' ? [] : [
+        { id: 'tu_electron_submit', name: 'submit_result', input: { data: action } },
+      ]
+      const server = createServer(async (req, res) => {
+        if (req.method !== 'POST' || !req.url?.startsWith('/anthropic/v1/messages')) {
+          res.writeHead(404).end()
+          return
+        }
+        requests.push(await readJsonBody(req))
+        const tool = tools[requests.length - 1]
+        if (tool) {
+          sendAnthropicSseToolUse(res, [tool])
+        } else {
+          sendAnthropicSseText(res, 'Mock response')
+        }
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as { port: number }
+      let session: AgentSession | undefined
+      try {
+        session = await SessionOwner.create({
+          domainKnowledgeDir, instructions,
+          workspaceRoot: workspace,
+          skillsDirs: [join(example, 'skills')],
+          persistence: 'disabled',
+          model: {
+            protocol: 'anthropic-messages',
+            baseUrl: `http://127.0.0.1:${port}/anthropic`,
+            model: 'deepseek-chat',
+            apiKey: 'e2e-local',
+            maxContextTokens: 64000,
+            maxOutputTokens: 8192,
+          },
+          onEvent: event => events.push(event),
+        }, { homeDir, runtimePath: HOST_RUNTIME })
+        const result = await session.run(drawing
+          ? { text: '将分派维修工单这一步改为「复核后分派维修工单」', skill: { name: APP_DESIGN_SKILL, args: designArgs } }
+          : { text: scenario === 'consultation' ? '模组是什么？' : '帮我创建一个项目。' })
+
+        expect(result.status).toBe('completed')
+        expect(session.getState().domainKnowledge?.entryFiles).toEqual([join(domainKnowledgeDir, 'README.md')])
+        const initialPrompt = JSON.stringify(requests[0]?.system)
+        expect(initialPrompt).toContain('群衍万象知识入口')
+        expect(initialPrompt).not.toContain('操控小型、中型、大型')
+        if (project) expect(initialPrompt).not.toContain('host-action.create-project')
+        else expect(initialPrompt).toContain('host-action.create-project')
+        if (scenario === 'consultation') {
+          expect(result.data).toBeUndefined()
+          expect(result.referenceFiles).toEqual([])
+          expect(result.invokedSkills).toEqual([])
+          expect(events.some(event => event.type === 'tool.started')).toBe(false)
+        } else {
+          if (drawing) {
+            expect(result.referenceFiles).toEqual([])
+            expect(result.invokedSkills).toContainEqual(expect.objectContaining({ name: APP_DESIGN_SKILL, trigger: 'explicit' }))
+            expect(initialPrompt.replaceAll('\\\\', '/')).toContain(workspace.replaceAll('\\', '/'))
+            expect(JSON.stringify(requests[0]?.messages)).not.toContain('Arguments:')
+            expect(JSON.stringify(requests[0]?.messages)).toContain(JSON.stringify(designArgs).slice(1, -1))
+            expect(JSON.stringify(requests[1]?.messages)).toContain(existingDesign.title)
+            expect(JSON.stringify(requests[4]?.messages)).toContain('复核后分派维修工单')
+            expect(events.filter(event => event.type === 'tool.completed').map(event => [event.toolUseId, event.isError]))
+              .toEqual(tools.map(tool => [tool.id, false]))
+            expect(result.data).toBeUndefined()
+            expect(result.files).toEqual([{ path: designPath, name: 'app-design.json', mimeType: 'application/json' }])
+            expect(parseAppDesign(JSON.parse(readFileSync(designPath, 'utf8')))).toEqual(updatedDesign)
+            const restrictions = readDiagramSkillRestrictions(domainKnowledgeDir)
+            expect(restrictions?.['UAV-01.UAV-PATROL.basic.return-to-base']).toBe('unavailable')
+            expect(restrictions?.['UAV-01.UAV-PATROL.business.area-patrol']).toBe('blocked')
+          } else {
+            expect(result.referenceFiles).toEqual([])
+            expect(result.data).toEqual(action)
+            expect(initialPrompt).toContain('host-action.edit-skill')
+            expect(readHostActionResult(result.data, allowedHostActions)).toEqual(project ? undefined : action)
+          }
+        }
+      } finally {
+        await session?.dispose()
+        server.close()
+      }
+    },
+  )
+
+  it.each(['create', 'replace', 'disjoint-edit', 'overlapping-edit'] as const)(
+    'protects a shared project diagram after another session saves first (%s)',
+    async scenario => {
+      const root = realpathSync(makeTempDir('e2e-shared-diagram-'))
+      const workspace = join(root, 'workspace')
+      const homeDir = join(root, 'home')
+      mkdirSync(workspace)
+      mkdirSync(homeDir)
+      const path = join(workspace, 'app-design.json')
+      const baseline = mockAppDesign
+      if (scenario !== 'create') writeFileSync(path, JSON.stringify(baseline))
+
+      const bDesign = structuredClone(baseline)
+      const bNode = scenario === 'overlapping-edit' ? 'complete' : 'end'
+      bDesign.workflow.nodes.find(node => node.id === bNode)!.data.label =
+        scenario === 'overlapping-edit' ? '是否需要人工复核？' : '上报派单结果并通知申请人'
+      const withReviewBranch = (source: typeof baseline) => {
+        const design = structuredClone(source)
+        design.workflow.nodes.push({
+          id: 'review', position: { x: 440, y: 330 }, data: { kind: 'task', label: '人工复检' },
+        })
+        design.workflow.edges.push(
+          { id: 'review-needed', source: 'complete', target: 'review', label: '需要复检' },
+          { id: 'review-dispatch', source: 'review', target: 'dispatch' },
+        )
+        return design
+      }
+      const aDesign = withReviewBranch(baseline)
+      const merged = withReviewBranch(bDesign)
+      const read = (id: string) => ({ id, name: 'Read', input: { file_path: path } })
+      const skillsDir = join(process.cwd(), 'examples', 'electron', 'skills')
+      const examples = join(skillsDir, APP_DESIGN_SKILL, 'references', 'authoring.md')
+      const drawingSkill = { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: path }) }
+      const readExamples = { id: 'a-read-examples', name: 'Read', input: { file_path: examples } }
+      const write = (id: string, design: typeof baseline) => ({
+        id, name: 'Write', input: { file_path: path, content: JSON.stringify(design) },
+      })
+      const submit = (id: string) => ({ id, name: 'submit_result', input: { files: [{ path }] } })
+      const confirm = {
+        id: 'confirm-a-replacement', name: 'AskUserQuestion', input: { questions: [{
+          header: '替换当前图', question: '是否用新增复检分支的候选图替换当前报修派单应用图？',
+          multiSelect: false,
+          options: [
+            { label: '替换此版本', description: '按刚才看到的版本进行整图替换' },
+            { label: '保留当前图', description: '放弃本次替换' },
+          ],
+        }] },
+      }
+      const staleWrite = write('a-stale-write', aDesign)
+      const aTools = [
+        read('a-read-baseline'), ...(scenario === 'replace' ? [readExamples, confirm] : []), staleWrite, read('a-read-latest'),
+        ...(scenario === 'disjoint-edit' ? [write('a-rebased-write', merged), read('a-verify'), submit('a-submit')] : []),
+      ]
+      const bTools = [read('b-read-baseline'), write('b-write', bDesign), read('b-verify'), submit('b-submit')]
+      let releaseWrite!: () => void
+      // B lands a save after A reads (and, for replacement, confirms), but before A attempts its write.
+      const bSaved = new Promise<void>(resolve => { releaseWrite = resolve })
+      let aCalls = 0
+      let bCalls = 0
+      let aInitialPrompt = ''
+      const server = createServer(async (req, res) => {
+        const side = /^\/([ab])\/v1\/messages/.exec(req.url ?? '')?.[1]
+        if (req.method !== 'POST' || !side) {
+          res.writeHead(404).end()
+          return
+        }
+        const body = await readJsonBody(req)
+        if (side === 'a' && aCalls === 0) aInitialPrompt = JSON.stringify(body.messages)
+        const tool = side === 'a' ? aTools[aCalls++] : bTools[bCalls++]
+        if (tool === staleWrite) await bSaved
+        if (tool) sendAnthropicSseToolUse(res, [tool])
+        else sendAnthropicSseText(res, '处理完成。')
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as { port: number }
+      const open = (side: 'a' | 'b', events: AgentEvent[]) => SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled',
+        skillsDirs: [skillsDir],
+        model: {
+          protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${port}/${side}`, model: 'deepseek-chat',
+          apiKey: 'e2e-local', maxContextTokens: 64000, maxOutputTokens: 8192,
+        },
+        onEvent: event => events.push(event),
+      }, { homeDir, runtimePath: HOST_RUNTIME })
+      const aEvents: AgentEvent[] = []
+      const bEvents: AgentEvent[] = []
+      let a: AgentSession | undefined
+      let b: AgentSession | undefined
+      try {
+        a = await open('a', aEvents)
+        b = await open('b', bEvents)
+        expect(a.sessionId).not.toEqual(b.sessionId)
+        const aText = scenario === 'create' ? '新建报修派单图'
+          : scenario === 'replace' ? '用带复检分支的版本替换整张图' : '给完整性检查增加复检分支'
+        await a.send({ text: aText, skill: drawingSkill })
+        const aRead = await waitForEvent(aEvents, event => event.type === 'tool.completed' && event.toolUseId === 'a-read-baseline')
+        expect(aRead).toMatchObject({ isError: scenario === 'create' })
+        if (scenario === 'replace') {
+          const request = await waitForEvent(aEvents, event => event.type === 'interaction.requested')
+          expect(aInitialPrompt).toContain('references/authoring.md')
+          expect(aEvents).toContainEqual(expect.objectContaining({
+            type: 'tool.completed', toolUseId: readExamples.id, isError: false,
+          }))
+          if (request.type !== 'interaction.requested' || request.interaction.kind !== 'question') {
+            throw new Error('Expected confirmation of the replacement baseline')
+          }
+          const { interactionId, questions } = request.interaction
+          await expect(a.respond({ interactionId, kind: 'question', answers: { [questions[0].id]: '替换此版本' } }))
+            .resolves.toMatchObject({ status: 'applied' })
+        }
+        const bResult = await b.run({
+          text: scenario === 'create' ? '新建维修工单图' : '保存我对现有图的修改', skill: drawingSkill,
+        })
+        expect(bResult).toMatchObject({ status: 'completed', files: [{ path }] })
+        expect(bEvents).toContainEqual(expect.objectContaining({
+          type: 'tool.completed', toolUseId: 'b-read-baseline', isError: scenario === 'create',
+        }))
+        expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(bDesign)
+        releaseWrite()
+
+        const aResult = await waitForEvent(aEvents, event => event.type === 'run.completed')
+        expect(aEvents).toContainEqual(expect.objectContaining({
+          type: 'tool.completed', toolUseId: 'a-stale-write', isError: true,
+        }))
+        expect(aEvents).toContainEqual(expect.objectContaining({
+          type: 'tool.completed', toolUseId: 'a-read-latest', isError: false,
+        }))
+        const rebased = scenario === 'disjoint-edit'
+        expect(aResult).toMatchObject({ result: { status: 'completed', files: rebased ? [{ path }] : [] } })
+        expect(aEvents.filter(event => event.type === 'tool.completed' && event.toolName === 'Write')).toHaveLength(rebased ? 2 : 1)
+        expect(parseAppDesign(JSON.parse(readFileSync(path, 'utf8')))).toEqual(rebased ? merged : bDesign)
+      } finally {
+        releaseWrite()
+        await Promise.allSettled([a?.dispose(), b?.dispose()])
+        server.close()
+      }
+    },
+  )
+
   it('completes tool loop, domain knowledge read, submit_result, symlink rejection, and zero JSONL persistence', async () => {
     const root = makeTempDir('e2e-main-')
     const workspace = join(root, 'workspace')

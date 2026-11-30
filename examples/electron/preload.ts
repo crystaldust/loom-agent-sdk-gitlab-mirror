@@ -1,8 +1,9 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, SessionStartInput, SettingsUpdate } from './main'
-import type { DemoTurn } from './result-history'
+import type { DemoTurn, StoredDiagram } from './result-history'
 import type { DiagramView } from './app-design'
 import type { DialogAction, ProjectLocator } from './host-actions'
+import type { HardwareProjectInfo } from './hardware-project'
 import type { HostActionPreview, ProjectResolution } from './host-catalog'
 import type {
   InteractionResponse,
@@ -16,6 +17,11 @@ import type {
 
 contextBridge.exposeInMainWorld('agentChat', {
   bootstrap: () => ipcRenderer.invoke('agent:bootstrap'),
+  importHardwareZip: (): Promise<HardwareProjectInfo | undefined> => ipcRenderer.invoke('hardware:importZip'),
+  listHardwareDockerContexts: (): Promise<{ names: string[]; current?: string }> =>
+    ipcRenderer.invoke('hardware:listDockerContexts'),
+  prepareHardwareDocker: (context: string): Promise<{ containerId: string; context: string }> =>
+    ipcRenderer.invoke('hardware:prepareDocker', context),
   saveSettings: (config: SettingsUpdate):
     Promise<{ hasSavedApiKey: boolean; apiKeyMask: string }> =>
     ipcRenderer.invoke('agent:saveSettings', config),
@@ -34,6 +40,8 @@ contextBridge.exposeInMainWorld('agentChat', {
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),
   getState: (): Promise<SessionState | null> => ipcRenderer.invoke('agent:getState'),
+  readProjectDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
+    ipcRenderer.invoke('agent:readProjectDesign', options),
   listSessions: (options?: {
     limit?: number
     cursor?: string

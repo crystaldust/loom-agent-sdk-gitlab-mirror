@@ -4,10 +4,12 @@ import { describe, expect, it } from 'vitest'
 import { CONTAINER_BRIDGE_TARGETS, DELIVERY_TARGETS, FORBIDDEN_INTERNAL_DOMAINS, RUNTIME_TARGETS } from '../../scripts/runtime-targets.mjs'
 
 const ROOT = process.cwd()
+const ELECTRON_DIR = join(ROOT, 'examples', 'electron')
+const ELECTRON_LOCAL_RUNS_DIR = join(ELECTRON_DIR, '.tb3-local')
 
 const SCAN_DIRS = [
   join(ROOT, 'src'),
-  join(ROOT, 'examples', 'electron'),
+  ELECTRON_DIR,
   join(ROOT, 'scripts'),
   join(ROOT, 'runtime', 'icode', 'src'),
   join(ROOT, 'runtime', 'packages'),
@@ -112,7 +114,8 @@ function listSourceFiles(dir: string): string[] {
     if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'dist-cjs') continue
     const full = join(dir, entry.name)
     if (entry.isDirectory()) {
-      out.push(...listSourceFiles(full))
+      // The Demo stores ignored local test workspaces and drivers here.
+      if (full !== ELECTRON_LOCAL_RUNS_DIR) out.push(...listSourceFiles(full))
     } else if (
       /\.(ts|tsx|js|mjs|cjs)$/.test(entry.name) &&
       !entry.name.includes('.test.')
@@ -138,7 +141,7 @@ describe('Brand cleanliness gates (P5)', () => {
         let text = file === join(ROOT, 'src', 'env.ts')
           ? original.replace("  'CLAUDECODE',", '') : original
         // Allow the Electron example's documented DeepSeek Anthropic-compatible base URL env var.
-        if (file === join(ROOT, 'examples', 'electron', 'main.ts')) {
+        if (file === join(ELECTRON_DIR, 'main.ts')) {
           text = text.replace(/process\.env\.DEEPSEEK_ANTHROPIC_BASE_URL/g, '')
         }
         // Allow the forbidden-domain gate list and build-time strip plugin patterns themselves.

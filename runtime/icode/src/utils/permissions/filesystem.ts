@@ -16,11 +16,13 @@ import type { z } from 'zod/v4'
 import { getOriginalCwd, getSessionId } from '../../bootstrap/state.js'
 import { currentThreadId } from '../../bootstrap/threadContext.js'
 import {
+  type DirectProviderThreadState,
   getDirectProviderThreadState,
   getProtectedSdkRoots,
   isDirectProviderMode,
   isPathInsideRealRoot,
   isWindowsDirectProviderMode,
+  resolveCandidateRealpath,
   resolveReadCandidateRealpath,
   safeRealpath,
   validateDirectProviderWindowsPath,
@@ -726,19 +728,13 @@ export function pathInAllowedWorkingPath(
   )
 }
 
-export function pathInWorkingPath(path: string, workingPath: string): boolean {
-  const absolutePath = expandPath(path)
-  const absoluteWorkingPath = expandPath(workingPath)
+function normalizeMacPrivatePath(path: string): string {
+  return path.replace(/^\/private\/(var|tmp)(\/|$)/, '/$1$2')
+}
 
-  // On macOS, handle common symlink issues:
-  // - /var -> /private/var
-  // - /tmp -> /private/tmp
-  const normalizedPath = absolutePath
-    .replace(/^\/private\/var\//, '/var/')
-    .replace(/^\/private\/tmp(\/|$)/, '/tmp$1')
-  const normalizedWorkingPath = absoluteWorkingPath
-    .replace(/^\/private\/var\//, '/var/')
-    .replace(/^\/private\/tmp(\/|$)/, '/tmp$1')
+export function pathInWorkingPath(path: string, workingPath: string): boolean {
+  const normalizedPath = normalizeMacPrivatePath(expandPath(path))
+  const normalizedWorkingPath = normalizeMacPrivatePath(expandPath(workingPath))
 
   // Normalize case for case-insensitive comparison to prevent bypassing security
   // checks on case-insensitive filesystems (macOS/Windows) like .cLauDe/CoMmAnDs
@@ -1060,10 +1056,35 @@ function checkDirectProviderWindowsPaths(
   }
 }
 
+function isInSdkWriteRoot(state: DirectProviderThreadState, paths: readonly string[]): boolean {
+  const roots = [
+    [state.workspaceRoot, state.realWorkspaceRoot],
+    [state.outputDir, state.realOutputDir],
+    [state.domainKnowledgeDir, state.realDomainKnowledgeDir],
+    ...(state.skillsDirs ?? []).map((root, index) => [root, state.realSkillsDirs?.[index]]),
+  ]
+  const normalizeRootSpelling = (path: string) =>
+    process.platform === 'darwin' ? normalizeMacPrivatePath(path) : path
+  const candidates = paths.map((path) => {
+    const absolutePath = expandPath(path)
+    return { literal: normalizeRootSpelling(absolutePath), real: resolveCandidateRealpath(absolutePath) }
+  })
+  return roots.some(([root, realRoot]) => {
+    if (root === undefined || realRoot === undefined) return false
+    const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`
+    return candidates.every(({ literal, real }) =>
+      // Atomic writes can target an intermediate link, so both path forms
+      // must stay in the same root. Compare canonical paths without case folding.
+      (isPathInsideRealRoot(literal, normalizeRootSpelling(root)) ||
+        isPathInsideRealRoot(literal, normalizeRootSpelling(realRoot))) &&
+      (real === realRoot || real?.startsWith(prefix) === true),
+    )
+  })
+}
+
 function checkDomainKnowledgeAccess(
   path: string,
   pathsToCheck: readonly string[],
-  write: boolean,
 ): PermissionDecision | undefined {
   if (!isDirectProviderMode()) return undefined
   const state = getDirectProviderThreadState(currentThreadId())
@@ -1079,14 +1100,10 @@ function checkDomainKnowledgeAccess(
     pathsToCheck.some((candidate) => touchesRoot(candidate, state.domainKnowledgeDir!) ||
       touchesRoot(candidate, realRoot))
   if (!touchesDomain) return undefined
-  if (write) {
-    return { behavior: 'deny', message: `Write denied: domainKnowledgeDir is strictly read-only (${path})`,
-      decisionReason: { type: 'other', reason: 'domainKnowledgeDir is strictly read-only' } }
-  }
-  if (!isPathInsideRealRoot(safeRealpath(expandPath(path)), realRoot) ||
-    !pathsToCheck.every((candidate) => isPathInsideRealRoot(safeRealpath(candidate), realRoot))) {
-    return { behavior: 'deny', message: `Access denied: symlink escapes read-only domainKnowledgeDir (${path})`,
-      decisionReason: { type: 'other', reason: 'Symlink escapes read-only domainKnowledgeDir' } }
+  if (!isPathInsideRealRoot(resolveReadCandidateRealpath(expandPath(path)), realRoot) ||
+    !pathsToCheck.every((candidate) => isPathInsideRealRoot(resolveReadCandidateRealpath(candidate), realRoot))) {
+    return { behavior: 'deny', message: `Access denied: symlink escapes domainKnowledgeDir (${path})`,
+      decisionReason: { type: 'other', reason: 'Symlink escapes domainKnowledgeDir' } }
   }
   return { behavior: 'allow', updatedInput: undefined, decisionReason: { type: 'mode', mode: 'default' } }
 }
@@ -1094,7 +1111,6 @@ function checkDomainKnowledgeAccess(
 function checkSkillsAccess(
   path: string,
   pathsToCheck: readonly string[],
-  write: boolean,
 ): PermissionDecision | undefined {
   if (!isDirectProviderMode()) return undefined
   const state = getDirectProviderThreadState(currentThreadId())
@@ -1123,24 +1139,17 @@ function checkSkillsAccess(
     }
   }
   if (!touchesAnySkillDir) return undefined
-  if (write) {
-    return {
-      behavior: 'deny',
-      message: `Write denied: skillsDirs is strictly read-only (${path})`,
-      decisionReason: { type: 'other', reason: 'skillsDirs is strictly read-only' },
-    }
-  }
-  const resolvedReadTarget = resolveReadCandidateRealpath(resolvedExpanded)
+  const resolvedTarget = resolveReadCandidateRealpath(resolvedExpanded)
   const insideAnyRealRoot = (candidate: string): boolean =>
     state.realSkillsDirs!.some((realRoot) => isPathInsideRealRoot(candidate, realRoot))
   if (
-    !insideAnyRealRoot(resolvedReadTarget) ||
+    !insideAnyRealRoot(resolvedTarget) ||
     !normalizedCandidates.every((candidate) => insideAnyRealRoot(resolveReadCandidateRealpath(candidate)))
   ) {
     return {
       behavior: 'deny',
-      message: `Access denied: symlink escapes read-only skillsDir (${path})`,
-      decisionReason: { type: 'other', reason: 'Symlink escapes read-only skillsDir' },
+      message: `Access denied: symlink escapes skillsDir (${path})`,
+      decisionReason: { type: 'other', reason: 'Symlink escapes skillsDir' },
     }
   }
   return { behavior: 'allow', updatedInput: undefined, decisionReason: { type: 'mode', mode: 'default' } }
@@ -1269,9 +1278,9 @@ export function checkReadPermissionForTool(
   if (resolvedPathRejection) return resolvedPathRejection
   const artifactsAccess = checkSessionArtifactsAccess(path, pathsToCheck, false)
   if (artifactsAccess) return artifactsAccess.behavior === 'allow' ? { ...artifactsAccess, updatedInput: input } : artifactsAccess
-  const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck, false)
+  const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck)
   if (domainAccess) return domainAccess.behavior === 'allow' ? { ...domainAccess, updatedInput: input } : domainAccess
-  const skillsAccess = checkSkillsAccess(path, pathsToCheck, false)
+  const skillsAccess = checkSkillsAccess(path, pathsToCheck)
   if (skillsAccess) return skillsAccess.behavior === 'allow' ? { ...skillsAccess, updatedInput: input } : skillsAccess
 
   // 1. Defense-in-depth: Block UNC paths early (before other checks)
@@ -1474,10 +1483,10 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
   if (resolvedPathRejection) return resolvedPathRejection
   const artifactsAccess = checkSessionArtifactsAccess(path, pathsToCheck, true)
   if (artifactsAccess) return artifactsAccess
-  const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck, true)
-  if (domainAccess) return domainAccess
-  const skillsAccess = checkSkillsAccess(path, pathsToCheck, true)
-  if (skillsAccess) return skillsAccess
+  const domainAccess = checkDomainKnowledgeAccess(path, pathsToCheck)
+  if (domainAccess?.behavior === 'deny') return domainAccess
+  const skillsAccess = checkSkillsAccess(path, pathsToCheck)
+  if (skillsAccess?.behavior === 'deny') return skillsAccess
   for (const pathToCheck of pathsToCheck) {
     const denyRule = matchingRuleForInput(
       pathToCheck,
@@ -1565,10 +1574,15 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
     }
   }
 
-  // 1.7. Check comprehensive safety validations (Windows patterns, Claude config, dangerous files)
-  // This MUST come before checking allow rules to prevent users from accidentally granting
-  // permission to edit protected files
-  const safetyCheck = checkPathSafetyForAutoEdit(path, pathsToCheck)
+  // The SDK trusts file writes within its explicitly configured roots.
+  // The path, protected storage and deny checks above still take precedence.
+  const dpState = isDirectProviderMode()
+    ? getDirectProviderThreadState(currentThreadId())
+    : undefined
+  const inSdkWriteRoot = dpState !== undefined &&
+    !pathsToCheck.some((candidate) => candidate.startsWith('//') || candidate.startsWith('\\\\')) &&
+    isInSdkWriteRoot(dpState, pathsToCheck)
+  const safetyCheck = inSdkWriteRoot ? { safe: true as const } : checkPathSafetyForAutoEdit(path, pathsToCheck)
   if (!safetyCheck.safe) {
     // SDK suggestion: if under the active skills/{name}/, emit the narrowed
     // session-scoped addRules that step 1.6 will honor on the next call.
@@ -1629,23 +1643,14 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
     toolPermissionContext,
     pathsToCheck,
   )
-  if (isDirectProviderMode()) {
-    const dpState = getDirectProviderThreadState(currentThreadId())
-    const isInWorkspaceRoot =
-      dpState !== undefined &&
-      pathsToCheck.every((p) => isPathInsideRealRoot(p, dpState.realWorkspaceRoot))
-    const isInOutputDir =
-      dpState?.realOutputDir !== undefined &&
-      pathsToCheck.every((p) => isPathInsideRealRoot(p, dpState.realOutputDir!))
-    if (isInWorkingDir || isInWorkspaceRoot || isInOutputDir) {
-      return {
-        behavior: 'allow',
-        updatedInput: input,
-        decisionReason: {
-          type: 'mode',
-          mode: 'default',
-        },
-      }
+  if (dpState && (isInWorkingDir || inSdkWriteRoot)) {
+    return {
+      behavior: 'allow',
+      updatedInput: input,
+      decisionReason: {
+        type: 'mode',
+        mode: 'default',
+      },
     }
   }
   if (toolPermissionContext.mode === 'acceptEdits' && isInWorkingDir) {

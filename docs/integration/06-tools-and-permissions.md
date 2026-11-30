@@ -7,7 +7,7 @@
 为确保桌面宿主环境下的行为可控且可审计，SDK 在启动与 `thread/start` 阶段强制执行严格工具白名单：
 
 - **固定启用的 8 个基础内置工具**：`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`AskUserQuestion`、`submit_result`。
-- **按配置启用的受控 `Skill` 工具**：仅当 `SessionOptions.skillsDirs` 配置了非空本地只读技能目录时，Runtime 额外开放受控 `Skill` 工具（只读加载授权目录内的 `SKILL.md` 正文，跳过 `disable-model-invocation: true` 且禁用越权 frontmatter 与内联 `!` shell 宏，详见 § 4.9 与 [08 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)）。未配置 `skillsDirs` 时不开放该工具。
+- **按配置启用的受控 `Skill` 工具**：配置非空 `SessionOptions.skillsDirs` 后，Runtime 开放 `Skill` 工具，只读加载授权目录内的 `SKILL.md` 正文，跳过 `disable-model-invocation: true`，过滤越权 frontmatter 和内联 shell 宏。详见 § 4.9 与 [08 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)。
 - **平台临时限制**：在 **Windows (`win32-x64`)** 上，`Bash` 工具当前会被 Runtime 自动从工具池移除，直到能完全验证命令后代进程在壳退出后的可靠回收。其余工具正常可用。
 - **彻底禁用的能力（fail-closed）**：
   - 子代理与团队编排工具（`Agent`、`SendMessage`、`TaskOutput`、`TaskStop`、`TodoWrite`）
@@ -19,12 +19,9 @@
 
 | 工具与目标位置 | default 模式 | bypassPermissions 模式 | 底层安全校验机制 |
 |---|---|---|---|
-| workspaceRoot 或 outputDir 内的 Read / Glob / Grep / Edit / Write | 自动允许（受保护路径除外） | 自动允许（受保护路径除外） | 字面路径与 realpath 均须落在允许根目录内，防止经符号链接逃逸 |
-| workspaceRoot 或 outputDir 内的受保护路径写入 | 一次性审批（waiting_approval） | 仍须一次性审批（bypass-immune） | 检查危险目录与危险文件列表（见第 3 节），防止借配置修改实现提权 |
-| domainKnowledgeDir 内的 Read / Glob / Grep | 自动只读允许 | 自动只读允许 | 字面与 realpath 均须位于 realpath(domainKnowledgeDir) 内；越界符号链接直接拒绝（deny），受保护 SDK 子树拦截优先 |
-| domainKnowledgeDir 内的 Edit / Write | 直接拒绝（deny） | 直接拒绝（deny） | 严格只读守卫优先于所有规则，绝不触发审批弹窗 |
-| skillsDirs 内的 Read / Glob / Grep 与 Skill 工具 | 自动只读允许 | 自动只读允许 | 仅放行显式配置的 skillsDirs 内部只读访问与 SKILL.md 加载（O_NOFOLLOW + realpath 防逃逸），不隐式读个人技能目录 |
-| skillsDirs 内的 Edit / Write | 直接拒绝（deny） | 直接拒绝（deny） | 严格只读守卫优先于所有规则，禁止模型篡改技能文件 |
+| workspaceRoot、outputDir、domainKnowledgeDir、skillsDirs 内的 Read / Glob / Grep / Edit / Write | 自动允许 | 自动允许 | 仅授权根内访问免审，SDK 内部状态及非法路径校验优先。资料和技能目录内的越界符号链接直接拒绝 |
+| 授权根之外的敏感路径写入 | 一次性审批（waiting_approval） | 仍须一次性审批 | 路径清单见第 3 节 |
+| skillsDirs 内的 Skill 工具 | 自动允许加载 | 自动允许加载 | SKILL.md 按常规文件验证并使用 O_NOFOLLOW 打开 |
 | 当前会话外置产物（tool-results 与 user-inputs） | 仅当前会话允许 Read，禁写与 Glob/Grep 枚举 | 同左（仅 Read，禁写与枚举） | 覆盖持久化 artifacts/{sessionId}/ 与 disabled 模式 tmp/thread-{sessionId}.artifacts/，禁符号链接与内部逃逸 |
 | 其余受保护 SDK 根目录（~/.loom/agent-sdk 与 ~/.loom/projects/agent-sdk） | 所有读写与提交拒绝；Glob/Grep 静默剔除 | 同左（一律拒绝与静默剔除） | 覆盖默认空间与所有 users/{accountKey}/ 子树；在父目录（如 ~）检索时静默过滤受保护子树 |
 | 允许根目录之外的文件读写与搜索 | 一次性审批（waiting_approval） | 免审放行（受保护与非法路径除外） | 包括允许根目录之外的文件访问；~/.loom 受保护状态与 Windows 非法路径仍硬拒绝 |
@@ -33,17 +30,16 @@
 | AskUserQuestion | 触发交互提问（waiting_input） | 仍触发交互提问（waiting_input） | 通过 interaction.requested 交给宿主 UI 收集答案 |
 | submit_result | 自动执行并内部校验 | 自动执行并内部校验 | 校验 JSON 可序列化与文件在允许目录内存在，无磁盘写入副作用 |
 
-> 关于 Bash 安全边界的严肃声明：
-> 获准的 `Bash` 在 Runtime 所在环境执行。宿主模式直接使用本机操作系统，Docker 模式使用指定容器的用户与挂载边界。文件工具的只读守卫不限制 Bash 子进程的系统调用，资料与 SDK 资源的容器挂载应设置相应权限。按需审批时，宿主 UI 应展示完整的 `input.command`。容器的 root 降级和可信沙箱配置见 [12 Docker 工作区接入](12-docker-workspaces.md)。
+> 获准的 `Bash` 在 Runtime 所在环境执行。宿主模式使用本机操作系统权限，Docker 模式使用指定容器的用户和挂载权限。按需审批时，宿主 UI 应展示完整的 `input.command`。容器的 root 降级和可信沙箱配置见 [12 Docker 工作区接入](12-docker-workspaces.md)。
 
 ### 2.1 `permissionMode`：`default` 与 `bypassPermissions` 边界说明
 
-- **默认模式（`'default'`）**：`workspaceRoot` 与 `outputDir` 内的常规文件读写自动放行；目录外读写、受保护敏感路径以及所有前台 `Bash` 命令每次均触发 `waiting_approval` 一次性审批。
+- **默认模式（`'default'`）**：`workspaceRoot`、`outputDir`、`domainKnowledgeDir` 和 `skillsDirs` 内的文件工具读写自动放行。其余需要授权的文件访问和所有前台 `Bash` 命令逐次审批。
 - **免审批模式（`'bypassPermissions'`）**：创建会话时传入 `permissionMode: 'bypassPermissions'` 后，结构化文件工具（`Read` / `Write` / `Edit` / `Glob` / `Grep`）在工作区及目录外的常规访问，以及前台 `Bash` 命令（Windows 下 `Bash` 仍固定禁用）将跳过宿主审批直接执行。
 - **免审批模式下仍保持的安全机制与边界**：
-  1. 结构化文件工具 `domainKnowledgeDir` 与 `skillsDirs` 严格只读：`Read` / `Glob` / `Grep` / `Edit` / `Write` 层面继续直接拒绝（`deny`）目录内写入与目录外符号链接逃逸；注意 `Bash` 作为操作系统子进程 shell 不受文件工具层该路径守卫拦截。
+  1. 结构化文件工具继续拒绝通过 `domainKnowledgeDir` 或 `skillsDirs` 下的符号链接访问目录外目标。工具放行后的实际读写由执行用户和文件系统权限决定。
   2. 结构化文件工具 `~/.loom` 内部状态硬拒绝：`Read` / `Glob` / `Grep` / `Edit` / `Write` 继续直接拒绝（`deny`）对 `~/.loom/agent-sdk`、`~/.loom/projects/agent-sdk` 及各账户隔离存档/锁/未放行临时目录的读写，仅允许读取本会话合法的 `artifacts/tool-results` 与 `user-inputs`（`Bash` 子进程不受此路径钩子逐条拦截）。
-  3. `safetyCheck` 敏感路径：`Edit` / `Write` 及可静态解析路径的常规 `Bash` 写操作在命中 `.git/`、`.vscode/`、`.idea/`、`.loom/`、`.claude/settings*.json`、`.gitconfig`、`.bashrc` 等高危路径时仍强制触发一次性审批（`bypass-immune`）；若 `Bash` 含变量展开（`$VAR`）、命令替换或 `eval` 等不可静态解析语法，免审批模式下同样跳过审批直接执行。
+  3. `safetyCheck` 敏感路径：`Edit` / `Write` 在授权根以外命中敏感路径时仍需审批。可静态解析的 `Bash` 写入按其命令审批规则处理。
   4. 用户提问交互：`AskUserQuestion` 继续正常挂起并推送 `interaction.requested` (`kind: 'question'`)。
   5. POSIX `root` 安全降级：当进程以 `uid === 0` 运行且未显式标记 `IS_SANDBOX=1` 时，Runtime 按 `fail-closed` 自动将该会话降级为 `'default'`，`session.getState().permissionMode` 同步反映 `'default'`，并在 `session.state` (`ready`) 之后发出一条 `diagnostic` (`level: 'warn'`) 告警。
   6. 固定边界不变：会话创建后不支持通过私有 RPC 在运行期热切换 `permissionMode`，也不支持永久放行规则编辑（`allow-always`）或自定义工具注入。
@@ -52,7 +48,7 @@
 
 ### 3.1 禁止自动写入的危险目录与文件
 
-即使目标路径位于 `workspaceRoot` 或 `outputDir` 内，一旦涉及以下目录或文件（大小写不敏感匹配），`Edit` / `Write` 不会自动放行，而是转为需要显式审批（或对 `domainKnowledgeDir` 直接拒绝）：
+在 `workspaceRoot`、`outputDir`、`domainKnowledgeDir` 和 `skillsDirs` 之外，`Edit` / `Write` 对以下目录或文件逐次审批，匹配不区分大小写。
 
 - **受保护目录与配置路径**：`.git`、`.vscode`、`.idea`、`.loom`（豁免外层 `.loom/worktrees` 托管工作树本身）、以及 `.claude/settings.json` 与 `.claude/settings.local.json`
 - **受保护文件**：`.gitconfig`、`.gitmodules`、`.bashrc`、`.bash_profile`、`.zshrc`、`.zprofile`、`.profile`、`.ripgreprc`、`.mcp.json`、`.loom.json`
@@ -65,7 +61,7 @@
   - NTFS 备用数据流（包含非盘符冒号 `:`）与尾部带点或空格路径（含 `...` 等连续点路径段）
   - DOS 保留设备名（`CON`、`CONIN$`、`CONOUT$`、`PRN`、`AUX`、`NUL`、`COM1-9`、`LPT1-9` 及其上标/带扩展名变体）
   - 经过任何符号链接（symlink）或目录联接点（junction）的路径（逐级 `lstatSync` 检测）
-- **8.3 短文件名可疑路径审批（全平台检测）**：命中 Windows `8.3` 短文件名模式（`~数字`）时，全平台均执行拦截——其中 `Edit` / `Write` 走 `safetyCheck` 强制审批（`bypassPermissions` 下仍不可绕过），`Read` / `Glob` / `Grep` 在 `default` 模式下触发审批（`bypassPermissions` 下放行；`domainKnowledgeDir` 与 `skillsDirs` 合法只读路径优先放行）。与第 09 章 Q8 一致。
+- **8.3 短文件名可疑路径审批（全平台检测）**：在授权根之外，`Edit` / `Write` 对命中 Windows `8.3` 短文件名模式（`~数字`）的路径强制审批。该模式下的 `Read` / `Glob` / `Grep` 在 `default` 下可触发审批，资料与技能目录内的合法读取优先放行。
 
 ## 4. 内置工具 Schema 与可见输出边界
 

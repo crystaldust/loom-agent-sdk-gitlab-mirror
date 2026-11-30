@@ -5,6 +5,8 @@ import {
   mapRuntimeErrorCode,
   scrubApiKey,
   scrubDetailsRecord,
+  scrubToolOutput,
+  ToolOutputRedactor,
 } from '../../src/errors.js'
 import type { AgentErrorCode } from '../../src/types.js'
 
@@ -148,4 +150,38 @@ describe('private bridge error mapping', () => {
     expect(mapRuntimeErrorCode('invalid_request', 'unsupported protocol parameter')).toBe('model_request_error')
     expect(mapRuntimeErrorCode('api_error', 'TLS protocol error')).toBe('model_request_error')
   })
+})
+it('masks recognized credential formats split across Bash output frames', () => {
+  const redactor = new ToolOutputRedactor('configured-key')
+  const parts = [
+    'line 1\nBea', 'rer synthetic-', 'credential\nline 2\nx-api-',
+    'key: "another-', 'fixture"\nline 3\nsk-', 'fictional', '-token\n',
+  ]
+  expect(parts.map(part => redactor.push('bash-1', part)).join('')).toBe('line 1\n[REDACTED]\nline 2\n[REDACTED]\nline 3\n[REDACTED]\n')
+  expect(redactor.push('bash-1', 'partial output without a line break')).toBe('partial output without a line break')
+})
+
+it('bounds an overlong credential and clears output state at tool completion', () => {
+  const redactor = new ToolOutputRedactor('configured-key')
+  expect(redactor.push('bash-1', 'Bearer ' + 'p'.repeat(5000))).toBe('[REDACTED]')
+  expect(redactor.push('bash-1', 'remaining-secret\n')).toBe('')
+  expect(redactor.push('bash-2', 'parallel output\n')).toBe('parallel output\n')
+  redactor.finish('bash-1')
+  expect(redactor.push('bash-1', 'next command\n')).toBe('next command\n')
+})
+
+it('keeps overlapping credential forms private across all chunk boundaries', () => {
+  const cases = [
+    ['different-model-key', '"X-Api-Key"\t=\n"fictional-token"\n'],
+    ['different-model-key', 'Bearer synthetic-foox-api-key:another-fixture-value\n'],
+    ['synthetic-', 'Bearer synthetic-fixture-value\n'],
+  ]
+  for (const [apiKey, text] of cases) {
+    expect(scrubToolOutput(text, apiKey)).toBe('[REDACTED]\n')
+    for (let index = 0; index <= text.length; index++) {
+      const redactor = new ToolOutputRedactor(apiKey)
+      const output = redactor.push('bash', text.slice(0, index)) + redactor.push('bash', text.slice(index))
+      expect(output).toBe('[REDACTED]\n')
+    }
+  }
 })

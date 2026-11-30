@@ -378,20 +378,25 @@ export function safeRealpath(targetPath: string): string {
 
 export function resolveReadCandidateRealpath(targetPath: string): string {
   const abs = resolve(targetPath)
+  return resolveCandidateRealpath(abs) ?? abs
+}
+
+// Resolve existing ancestors for new files. A broken link or an unknown
+// filesystem error does not establish a real destination for write permission.
+export function resolveCandidateRealpath(abs: string): string | undefined {
   const fn = realpathSync.native ?? realpathSync
   try {
     return fn(abs)
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      try {
-        if (lstatSync(abs).isSymbolicLink()) return abs
-      } catch {
-        const parent = dirname(abs)
-        if (parent !== abs) {
-          return join(resolveReadCandidateRealpath(parent), basename(abs))
-        }
-      }
-    }
-    return abs
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined
   }
+  try {
+    if (lstatSync(abs, { throwIfNoEntry: false })) return undefined
+  } catch {
+    return undefined
+  }
+  const parent = dirname(abs)
+  if (parent === abs) return undefined
+  const realParent = resolveCandidateRealpath(parent)
+  return realParent === undefined ? undefined : join(realParent, basename(abs))
 }

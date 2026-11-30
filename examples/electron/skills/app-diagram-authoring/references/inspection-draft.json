@@ -1,0 +1,37 @@
+{
+  "kind": "app-design",
+  "schemaVersion": 2,
+  "title": "设备巡检草案",
+  "workflow": {
+    "nodes": [
+      { "id": "start", "position": { "x": 0, "y": 0 }, "data": { "kind": "start", "label": "开始巡检" } },
+      { "id": "inspect", "position": { "x": 0, "y": 120 }, "data": { "kind": "task", "label": "采集巡检数据（待核实设备与技能）", "skillIds": ["pending.inspection"] } },
+      { "id": "result", "position": { "x": 0, "y": 240 }, "data": { "kind": "decision", "label": "本次采集得到什么结果？" } },
+      { "id": "review", "position": { "x": 260, "y": 360 }, "data": { "kind": "task", "label": "值班员复核疑似缺陷" } },
+      { "id": "review-result", "position": { "x": 260, "y": 480 }, "data": { "kind": "decision", "label": "值班员能否给出明确结论？" } },
+      { "id": "record", "position": { "x": 0, "y": 600 }, "data": { "kind": "task", "label": "记录巡检或人工复核结论" } },
+      { "id": "unknown", "position": { "x": 520, "y": 600 }, "data": { "kind": "task", "label": "记录结果未知及原因，标记待处理" } },
+      { "id": "end", "position": { "x": 260, "y": 720 }, "data": { "kind": "end", "label": "本次巡检结束" } }
+    ],
+    "edges": [
+      { "id": "begin", "source": "start", "target": "inspect" },
+      { "id": "assess", "source": "inspect", "target": "result" },
+      { "id": "normal", "source": "result", "target": "record", "label": "数据有效，未发现缺陷" },
+      { "id": "suspected", "source": "result", "target": "review", "label": "数据有效，发现疑似缺陷" },
+      { "id": "unavailable", "source": "result", "target": "unknown", "label": "采集失败或数据无效" },
+      { "id": "reviewed", "source": "review", "target": "review-result" },
+      { "id": "resolved", "source": "review-result", "target": "record", "label": "已确认或排除缺陷" },
+      { "id": "unresolved", "source": "review-result", "target": "unknown", "label": "仍无法确认" },
+      { "id": "recorded", "source": "record", "target": "end" },
+      { "id": "unknown-recorded", "source": "unknown", "target": "end" }
+    ],
+    "viewport": { "x": 0, "y": 0, "zoom": 1 }
+  },
+  "systemDesign": {
+    "nodes": [
+      { "id": "pending.inspection", "position": { "x": 0, "y": 0 }, "data": { "level": "basic", "label": "待核实 · 巡检采集（缺少项目技能目录）" } }
+    ],
+    "edges": [],
+    "viewport": { "x": 0, "y": 0, "zoom": 1 }
+  }
+}

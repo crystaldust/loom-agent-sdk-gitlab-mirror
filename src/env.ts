@@ -126,6 +126,7 @@ export function buildIsolatedRuntimeEnv(options: {
   ripgrepPath?: string
   model: ModelConfig
   baseEnv?: NodeJS.ProcessEnv
+  streamBashOutput?: boolean
 }): NodeJS.ProcessEnv {
   const env = buildSanitizedBaseEnv({
     runtimeConfigDir: options.runtimeConfigDir,
@@ -135,6 +136,7 @@ export function buildIsolatedRuntimeEnv(options: {
     baseEnv: options.baseEnv,
   })
   env.LOOM_MAX_RETRIES = '2'
+  if (options.streamBashOutput) env.LOOM_SDK_DOCKER_BASH_PROGRESS = '1'
 
   // Pin all model slots (including small/fast/subagent fallback) to configured model name;
   // apiKey is NOT passed via env (it is injected in-memory via thread/start RPC).

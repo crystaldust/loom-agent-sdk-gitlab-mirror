@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react'
 import type { ReactFlowJsonObject } from '@xyflow/react'
-import type { DiagramView } from './app-design'
+import type { AppDesign, DiagramView } from './app-design'
 
 const formats = {
   flow: 'React Flow JSON',
   playground: 'Playground JSX',
   mermaid: 'Mermaid',
-  original: 'Agent 原始 JSON',
+  design: '设计 JSON',
 }
 type Format = keyof typeof formats
 
@@ -54,17 +54,17 @@ function CopyDataButton({ text }: { text: string }) {
   )
 }
 
-export function DiagramDataView({ flow, mermaid, original, layoutError }: {
-  flow?: ReactFlowJsonObject; mermaid: string; original: unknown; layoutError: string
+export function DiagramDataView({ flow, mermaid, design, layoutError }: {
+  flow?: ReactFlowJsonObject; mermaid: string; design: AppDesign; layoutError: string
 }) {
   const [format, setFormat] = useState<Format>('flow')
   const text = useMemo(() => {
-    if (format === 'original') return JSON.stringify(original, null, 2)
+    if (format === 'design') return JSON.stringify(design, null, 2)
     if (format === 'mermaid') return mermaid
     if (!flow) return ''
     const json = JSON.stringify(flow, null, 2)
     return format === 'playground' ? playgroundCode(json) : json
-  }, [format, flow, mermaid, original])
+  }, [format, flow, mermaid, design])
 
   return (
     <div className="diagram-data-view">

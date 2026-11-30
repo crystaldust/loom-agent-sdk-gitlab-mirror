@@ -187,6 +187,7 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
     mkdirSync(bridgeHome, { recursive: true })
     writeFileSync(join(shadowedInstall, 'shadowed.txt'), 'stale-host-copy')
     writeFileSync(join(workingDirectory, 'out.txt'), 'different file with the same name')
+    writeFileSync(join(workingDirectory, 'progress-fixture.txt'), 'sk-e2e-real-secret')
 
     writeFileSync(
       setupScript,
@@ -235,6 +236,19 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
           { id: 'tool_bash_exit_137', name: 'Bash', input: { command: 'exit 137' } },
           { id: 'tool_bash_signal', name: 'Bash', input: { command: 'kill -TERM $$' } },
           { id: 'tool_bash_timeout', name: 'Bash', input: { command: 'sleep 1', timeout: 100 } },
+          {
+            id: 'tool_bash_progress',
+            name: 'Bash',
+            input: {
+              command: [
+                "printf 'step\\n'; head -c 7 progress-fixture.txt",
+                "timeout 6 bash -c 'until test -f first-progress; do sleep 0.05; done'",
+                "tail -c +8 progress-fixture.txt; printf '\\nstep\\n'",
+                "timeout 6 bash -c 'until test -f second-progress; do sleep 0.05; done'",
+                "printf 'terminal-only-结束行\\n'",
+              ].join(' && '),
+            },
+          },
         ])
         return
       }
@@ -312,7 +326,12 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
             networkMode: 'host-proxy',
             assumeSandbox: true,
           },
-          onEvent: (ev) => events.push(ev),
+          onEvent: (ev) => {
+            events.push(ev)
+            if (ev.type !== 'tool.progress' || ev.toolUseId !== 'tool_bash_progress') return
+            const marker = ev.outputDelta.includes('[REDACTED]') ? 'second-progress' : 'first-progress'
+            writeFileSync(join(workingDirectory, marker), '')
+          },
         },
         { adapter, explicitBundleDir: fakeBundle },
       )
@@ -448,6 +467,15 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
         { toolUseId: 'tool_bash_signal', execution: { exitCode: null, signal: 'SIGTERM' } },
         { toolUseId: 'tool_bash_timeout', execution: expect.objectContaining({ exitCode: null, timedOut: true }) },
       ]))
+      const progress = events.filter((event): event is Extract<AgentEvent, { type: 'tool.progress' }> =>
+        event.type === 'tool.progress' && event.toolUseId === 'tool_bash_progress')
+      const finished = bashCompleted.find(event => event.toolUseId === 'tool_bash_progress')
+      expect(finished?.execution).toEqual({ exitCode: 0 })
+      expect(progress.map(event => event.outputDelta).join('')).toBe('step\n[REDACTED]\nstep\nterminal-only-结束行\n')
+      expect(progress.length).toBeGreaterThanOrEqual(2)
+      expect(progress.every(event => event.sequence < finished!.sequence)).toBe(true)
+      expect(finished?.outputPreview).toContain('[REDACTED]')
+      expect(finished?.outputPreview).not.toContain('sk-e2e-real-secret')
     } finally {
       if (session) await session.dispose().catch(() => {})
       server.closeAllConnections()

@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto'
 import { readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { parseAppDesign, type AppDesign } from './app-design'
 import type { DiagramSkillRestrictions } from './diagram-availability'
 import { hostActionResultSchema, type HostActionResult } from './host-actions'
 import { writePrivateJsonFile } from './settings'
 
 export interface StoredDiagram {
-  data: unknown
+  data: AppDesign
   skillRestrictions?: DiagramSkillRestrictions
 }
 
@@ -22,7 +23,7 @@ const storedDiagram = z.object({
 type StoredResult = StoredDiagram | { hostActions: HostActionResult }
 
 const storedResult = z.union([
-  storedDiagram.transform(diagram => ({ diagram })),
+  storedDiagram.transform(diagram => ({ diagram: { ...diagram, data: parseAppDesign(diagram.data) } })),
   z.strictObject({ hostActions: hostActionResultSchema }),
   z.strictObject({ projectActions: hostActionResultSchema }).transform(({ projectActions }) => ({ hostActions: projectActions })),
   z.strictObject({ projectAction: z.literal('project.create.open') }).transform(() => ({

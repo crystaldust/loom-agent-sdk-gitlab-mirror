@@ -96,8 +96,8 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 | 打包与运行环境 | electron-builder 产物在目标 Linux（CPU、glibc、ELF 策略、noexec）与目标 Electron 版本正常启动；app.asar.unpacked 下 loom-runtime 与 rg 权限 0755 且可执行 |
 | 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩。官方 DeepSeek 生成请求显式关闭 thinking，其余兼容端点省略 thinking，均省略非标字段。SSE 中断报 stream_interrupted，鉴权、限流、请求错误与超时映射准确 |
 | 凭证与隔离 | 个人 ~/.loom、~/.claude 及宿主环境变量不污染会话；环境变量与诊断日志无 apiKey 明文；Windows/Linux 配置加密或 0600 权限 |
-| 基础权限与只读守卫 | workspaceRoot 与 outputDir 自动放行；domainKnowledgeDir 与 skillsDirs 严格只读且越界符号链接拒绝；受保护 ~/.loom 子树不可穿透，skillsDirs 指向受保护 ~/.loom 目录时启动/枚举直接拒绝；未配 skillsDirs 时不开放 Skill 工具 |
-| default 与 bypassPermissions | default 下 Bash 每次必审、目录外写与受保护路径审批；bypassPermissions 下常规读写与 Bash 免审，且 AskUserQuestion、safetyCheck 敏感路径、只读目录写拒、~/.loom 保护与 POSIX root 无 sandbox 降级仍生效 |
+| 目录权限 | workspaceRoot、outputDir、domainKnowledgeDir 与 skillsDirs 内的文件工具读写免审批。拒绝资料和技能目录的越界符号链接及访问 SDK 内部状态 |
+| default 与 bypassPermissions | default 下 Bash 每次必审，常规目录外读写需审批。bypassPermissions 免除常规审批，保留范围外敏感路径审批、SDK 状态保护和 POSIX root 无沙箱降级 |
 | 行业资料完整链路 | domainKnowledgeDir 每轮更新生效、8KiB/16KiB 截断标记、缺失/入口异常报 domain_knowledge_unavailable、entryFiles 与 referenceFiles 清晰区分 |
 | 本地技能完整链路 | listSkills 免 Runtime 枚举、context.skills 每轮重扫、Skill 工具与 input.skill 显式触发（含 disable-model-invocation）、RunResult.invokedSkills、skills_unavailable、越权 frontmatter 忽略、内联 ! shell 禁用与 extraResources 可读 |
 | 交互与两阶段取消 | AskUserQuestion（单选/多选/重复 header）与审批回填状态；待交互并发 send 报 session_busy；cancel 窗口内确认与超时返回 confirmed 为 false |

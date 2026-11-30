@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChildProcess } from 'node:child_process'
 import { HostLlmProxy } from '../../src/container/hostLlmProxy.js'
 import {
@@ -29,6 +29,7 @@ import {
 import { AgentSdkError } from '../../src/errors.js'
 import { computeProjectKey, deriveSdkStoragePathsFromLoomRoot, getSessionJournalPath, realpathCanonical } from '../../src/internalDeps.js'
 import { JOURNAL_FORMAT, JOURNAL_VERSION } from '../../src/journalSchema.js'
+import type { SessionOptions } from '../../src/types.js'
 import { SDK_VERSION } from '../../src/version.js'
 
 const createdDirs: string[] = []
@@ -511,6 +512,212 @@ describe('Docker workspace preflight', () => {
     await expect(checkDockerWorkspaceOnTarget({ ...f.input, signal: controller.signal }, f.deps))
       .rejects.toMatchObject({ code: 'session_closed' })
     expect(f.child.exitCode).toBe(0)
+  })
+
+  describe('Docker session startup deadlines', () => {
+    type Request = { id: number; method: string; params: { sessionId: string } }
+
+    function simulateStartup(
+      onOpen: (req: Request, child: FakeChildProcess) => void,
+      onInitialize?: (req: Request, child: FakeChildProcess) => void,
+    ) {
+      const f = fixture((child) => {
+        child.stdin.on('data', (chunk: Buffer) => {
+          for (const line of chunk.toString('utf8').split('\n').filter(Boolean)) {
+            const req: Request = JSON.parse(line)
+            if (req.method === 'bridge/initialize') {
+              if (onInitialize) onInitialize(req, child)
+              else replyInitialized(child, req)
+            } else {
+              onOpen(req, child)
+            }
+          }
+        })
+        child.stdin.on('end', () => {
+          if (child.exitCode !== null || child.signalCode !== null) return
+          child.exitCode = 0
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        })
+      })
+      const options: SessionOptions = {
+        ...f.input,
+        workspaceRoot: f.hostWs,
+        model: {
+          protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:1', model: 'fixture',
+          apiKey: 'fixture', maxContextTokens: 1000, maxOutputTokens: 100,
+        },
+        onEvent: () => {},
+      }
+      return { ...f, options }
+    }
+
+    function reply(child: FakeChildProcess, id: number, result: unknown): void {
+      child.stdout.write(JSON.stringify({ kind: 'res', id, ok: true, result }) + '\n')
+    }
+
+    function replyInitialized(child: FakeChildProcess, req: Request): void {
+      reply(child, req.id, { protocolVersion: 'v1', sdkVersion: SDK_VERSION, capabilities: [], platform: 'linux', arch: 'x64' })
+    }
+
+    function replyReady(child: FakeChildProcess, req: Request): void {
+      reply(child, req.id, {
+        sessionId: req.params.sessionId,
+        initialState: {
+          sessionId: req.params.sessionId, sessionInstanceId: 'fixture-instance', sequence: 1,
+          lifecycle: 'ready', permissionMode: 'default', activeRun: null,
+          persistence: { mode: 'disabled', restored: false, restoredMessageCount: 0, locked: false },
+        },
+      })
+    }
+
+    beforeEach(() => vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] }))
+    afterEach(() => vi.useRealTimers())
+
+    it('lets a configured Runtime initialize finish beyond the old outer deadline', async () => {
+      const f = simulateStartup((req, child) => {
+        if (req.method === 'session/create') setTimeout(() => replyReady(child, req), 45_000)
+        if (req.method === 'session/dispose') reply(child, req.id, {})
+      })
+      const opening = ContainerSessionProxy.create({
+        ...f.options, persistence: 'disabled', runtimeTimeouts: { initializeMs: 60_000, threadStartMs: 1_000 },
+      }, f.deps)
+      void opening.catch(() => {})
+      await vi.advanceTimersByTimeAsync(45_000)
+      const session = await opening
+      expect(session.sessionId).toEqual(expect.any(String))
+      await session.dispose()
+      expect(f.child.exitCode).toBe(0)
+    })
+
+    it.each([
+      ['new session', 'create_or_resume', undefined, 7_000, 'thread_start', 'session/create'],
+      ['ambiguous startup with a saved ID', 'create_or_resume', 'saved_ambiguous', 14_000, 'thread_start', 'session/create'],
+      ['explicit resume-only creation', 'resume_only', 'saved_create', 14_000, 'restore', 'session/create'],
+      ['explicit resume RPC', 'resume_only', 'saved_resume', 14_000, 'restore', 'session/resume'],
+    ] as const)('applies the complete outer budget for %s', async (_label, persistence, sessionId, budgetMs, phase, method) => {
+      const onOpen = vi.fn()
+      const f = simulateStartup(onOpen)
+      const options = { ...f.options, persistence, runtimeTimeouts: { initializeMs: 1_000, threadStartMs: 1_000, resumeMs: 8_000 } }
+      const opening = method === 'session/resume'
+        ? ContainerSessionProxy.resume({ ...options, sessionId: sessionId! }, f.deps)
+        : ContainerSessionProxy.create({ ...options, sessionId }, f.deps)
+      void opening.catch(() => {})
+      await vi.advanceTimersByTimeAsync(0)
+      expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ method }), f.child)
+      await vi.advanceTimersByTimeAsync(budgetMs - 1)
+      expect(f.child.exitCode).toBeNull()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(f.child.exitCode).toBe(0)
+      await expect(opening).rejects.toMatchObject({
+        code: 'model_timeout', message: expect.stringContaining(`Container RPC ${method} timed out after ${budgetMs}ms`),
+        timeout: { phase, budgetMs, elapsedMs: budgetMs },
+      })
+    })
+
+    it('preserves the full bound when the budget exceeds the maximum Node timer interval', async () => {
+      const maxTimerMs = 2_147_483_647
+      const budgetMs = 2 * maxTimerMs + 5_000
+      const f = simulateStartup(() => {})
+      const opening = ContainerSessionProxy.create({
+        ...f.options, runtimeTimeouts: { initializeMs: maxTimerMs, threadStartMs: maxTimerMs },
+      }, f.deps)
+      void opening.catch(() => {})
+      await vi.advanceTimersByTimeAsync(budgetMs - 1)
+      expect(f.child.exitCode).toBeNull()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(f.child.exitCode).toBe(0)
+      await expect(opening).rejects.toMatchObject({
+        code: 'model_timeout', timeout: { phase: 'thread_start', budgetMs, elapsedMs: budgetMs },
+      })
+    })
+
+    it('stops forwarding late startup frames when startup is aborted', async () => {
+      const controller = new AbortController()
+      const onStartupProgress = vi.fn()
+      const f = simulateStartup((req, child) => {
+        child.stdin.on('end', () => {
+          replyReady(child, req)
+          child.stdout.write(JSON.stringify({
+            kind: 'evt', channel: 'startup.progress', payload: { phase: 'ready', status: 'completed', elapsedMs: 0 },
+          }) + '\n')
+        })
+      })
+      const opening = ContainerSessionProxy.create({
+        ...f.options, onStartupProgress, signal: controller.signal,
+      }, f.deps)
+      const result = expect(opening).rejects.toMatchObject({ code: 'session_closed' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(f.child.exitCode).toBeNull()
+      controller.abort()
+      await result
+      expect(f.child.exitCode).toBe(0)
+      expect(onStartupProgress).not.toHaveBeenCalledWith(expect.objectContaining({ phase: 'ready' }))
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('retains the Runtime phase details when the inner deadline expires first', async () => {
+      const timeout = { phase: 'initialize', elapsedMs: 61_000, budgetMs: 60_000 }
+      const f = simulateStartup((req, child) => {
+        child.stdout.write(JSON.stringify({
+          kind: 'res', id: req.id, ok: false,
+          error: { code: 'model_timeout', message: 'Runtime initialize timed out', timeout },
+        }) + '\n')
+      })
+      await expect(ContainerSessionProxy.create({
+        ...f.options, runtimeTimeouts: { initializeMs: timeout.budgetMs },
+      }, f.deps)).rejects.toMatchObject({ code: 'model_timeout', timeout })
+      expect(f.child.exitCode).toBe(0)
+    })
+
+    it.each(['session/create', 'session/resume'])('releases the workspace lease when %s replies and the Bridge exits before publication', async (method) => {
+      const sessionId = method === 'session/create' ? 'exit_create' : 'exit_resume'
+      const failed = simulateStartup((req, child) => {
+        replyReady(child, req)
+        child.fail()
+      })
+      const options = { ...failed.options, sessionId }
+      const opening = method === 'session/create'
+        ? ContainerSessionProxy.create(options, failed.deps)
+        : ContainerSessionProxy.resume(options, failed.deps)
+      await expect(opening).rejects.toMatchObject({
+        code: 'runtime_unavailable', message: expect.stringContaining('Container bridge exited during startup (code=1'),
+      })
+      expect(failed.child.exitCode).toBe(1)
+
+      // A failed publication must release the same container session ID for retry.
+      const retry = simulateStartup((req, child) => {
+        if (req.method === 'session/dispose') reply(child, req.id, {})
+        else replyReady(child, req)
+      })
+      const session = await ContainerSessionProxy.create({ ...retry.options, sessionId }, retry.deps)
+      expect(session.getState().lifecycle).toBe('ready')
+      await session.dispose()
+      expect(retry.child.exitCode).toBe(0)
+    })
+
+    it.each([true, false])('rejects an initialize reply (ok=%s) past the deadline before the timer callback runs', async (ok) => {
+      let monotonicMs = 0
+      const f = simulateStartup((req, child) => replyReady(child, req), (req, child) => {
+        monotonicMs += 15
+        if (ok) replyInitialized(child, req)
+        else child.stdout.write(JSON.stringify({
+          kind: 'res', id: req.id, ok: false, error: { code: 'runtime_unavailable', message: 'late failure' },
+        }) + '\n')
+      })
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => monotonicMs)
+      try {
+        await expect(ContainerSessionProxy.create({
+          ...f.options, persistence: 'disabled', runtimeTimeouts: { initializeMs: 2 },
+        }, f.deps)).rejects.toMatchObject({
+          code: 'model_timeout', timeout: { phase: 'initialize', budgetMs: 2, elapsedMs: 15 },
+        })
+        expect(f.child.exitCode).toBe(0)
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        clock.mockRestore()
+      }
+    })
   })
 })
 

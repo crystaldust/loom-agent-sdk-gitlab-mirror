@@ -131,7 +131,7 @@ export async function submitQuestionAnswers(
 }
 ```
 
-- **单次授权原则**：只接受 `'allow'`（允许本次执行）或 `'deny'`（拒绝本次执行）。SDK 不支持「本会话始终允许」、「永久规则保存」或「在审批中改写工具入参」。若创建会话时配置了 `permissionMode: 'bypassPermissions'`，常规文件读写与 `Bash` 命令不再触发审批，但 `.git/` 等 `safetyCheck` 敏感路径以及提问类交互 `AskUserQuestion`（`kind: 'question'`）仍会挂起并等待宿主回填。
+- **单次授权原则**。只接受 `'allow'` 或 `'deny'`，决定仅用于当前操作。`bypassPermissions` 免除常规文件读写与 `Bash` 审批。授权目录之外的敏感路径仍需审批，`AskUserQuestion` 仍等待宿主回填。详见[工具权限矩阵](06-tools-and-permissions.md#2-默认权限决策矩阵)。
 - **`reason` 字段说明**：请求侧 `interaction.reason` 当前恒为 `undefined`（风险与原因文案需 UI 结合 `toolName` 和 `input` 自行构造）；响应侧用户传入的 `reason` 仅作日志备注并原样透传给 `interaction.resolved.reason`，不会篡改工具参数。
 - **拒绝后的行为**：决策为 `'deny'` 时，该次工具调用立即返回权限拒绝错误给模型（`tool.completed` 标记 `isError: true`），模型通常会在同一 Run 中向用户说明受限原因或尝试无需越权的替代方案，并不会自动导致整个 Run 崩溃。
 
