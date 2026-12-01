@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,9 @@ import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { readDockerProfile } from '../../examples/electron/docker-profile.js'
 import * as appDesign from '../../examples/electron/app-design.js'
+import * as projectDesign from '../../examples/electron/project-design.js'
+import * as drawingRun from '../../examples/electron/drawing-run.js'
+import * as drawingResult from '../../examples/electron/drawing-result.js'
 import * as diagramMock from '../../examples/electron/diagram-mock.js'
 import * as hostActions from '../../examples/electron/host-actions.js'
 import * as hostCatalog from '../../examples/electron/host-catalog.js'
@@ -45,6 +48,7 @@ async function fixture(
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
   const exampleDistDir = join(dir, 'dist')
+  mkdirSync(join(dir, 'skills'))
   cpSync(join(exampleDir, 'domainKnowledge'), join(dir, 'domainKnowledge'), { recursive: true })
   writeFileSync(join(dir, 'host-actions.md'), readFileSync(join(exampleDir, 'host-actions.md')))
   writeFileSync(join(dir, 'scene-instructions.md'), readFileSync(join(exampleDir, 'scene-instructions.md')))
@@ -147,7 +151,9 @@ async function fixture(
       : name === './settings' ? settings
       : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
       : name === './app-design' ? appDesign
-      : name === './diagram-availability' ? { readDiagramSkillRestrictions: () => undefined }
+      : name === './project-design' ? projectDesign
+      : name === './drawing-run' ? drawingRun
+      : name === './drawing-result' ? drawingResult
       : name === './result-history' ? {
           ResultHistory: class {
             withResults(_sid: string, _uid: unknown, turns: PersistedTurn[]) { return turns }
@@ -206,7 +212,7 @@ async function fixture(
     baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
   })
   return {
-    configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
+    dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
     prepareHardwareDocker, listSkills, saved: () => settings.loadSettings(settingsPath),
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
@@ -648,6 +654,160 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('本轮保存 app-design.json 失败') }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
     ])
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('preserves allowed host actions when result validation is active in drawing mode', async () => {
+  const action = { kind: 'host-action.import-module', schemaVersion: 1, payload: { hint: '巡检' } }
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    return {
+      sessionId: options.sessionId,
+      getState: () => ({ lifecycle: 'ready', sessionId: options.sessionId, sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+      send: async () => {
+        const runId = 'import-module'
+        const event = { sessionId: options.sessionId!, sessionInstanceId: 'instance', runId, timestamp: Date.now() }
+        options.onEvent({ ...event, sequence: 1, type: 'run.state', status: 'started' })
+        const validate = (data: unknown, filesCount = 0) => options.validateSubmittedResult!({
+          runId, data, filesCount, signal: new AbortController().signal,
+        })
+        expect(await validate({ kind: 'host-action.create-project', schemaVersion: 1, payload: { name: '另一个项目' } }))
+          .toMatchObject({ ok: false })
+        expect(await validate(action, 1)).toMatchObject({ ok: false })
+        expect(await validate(action)).toEqual({ ok: true })
+        options.onEvent({ ...event, sequence: 2, type: 'run.completed', result: {
+          runId, status: 'completed', text: '', data: action, files: [], referenceFiles: [], invokedSkills: [],
+        } })
+        return { runId }
+      },
+      dispose: async () => {},
+    }
+  })
+  try {
+    const workspace = join(f.dir, 'drawing-workspace')
+    mkdirSync(workspace)
+    await f.configure('fixture', { scene: 'drawing', workspaceRoot: workspace })
+    await f.handlers.get('agent:send')!(f.trustedEvent, '导入模组')
+    expect(f.sentEvents.map(item => item.event)).toContainEqual(expect.objectContaining({
+      type: 'run.completed', hostActions: action, diagram: undefined, diagramError: undefined,
+    }))
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('saves final project designs and binds changes to the proposal shown in the question', async () => {
+  let requestCount = 0
+  let answer: (apply: boolean) => Promise<void> = async () => {}
+  const deniedApprovals: string[] = []
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    expect(options.permissionMode).toBe('default')
+    return {
+      sessionId: options.sessionId,
+      getState: () => ({ lifecycle: 'ready', sessionId: options.sessionId, sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+      send: async (request: RunInput) => {
+        const runId = `design-${++requestCount}`
+        const { currentDesignPath, proposalPath } = JSON.parse((request.skill as { args: string }).args)
+        const current = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
+        const data = diagramMock.mockDrawingResult(current, requestCount === 2)
+        const eventBase = { sessionId: options.sessionId!, sessionInstanceId: 'instance', runId, timestamp: Date.now() }
+        options.onEvent({ ...eventBase, sequence: 1, type: 'run.state', status: 'started' })
+        const complete = () => {
+          options.onEvent({
+            ...eventBase, sequence: 5, type: 'run.completed',
+            result: { runId, status: 'completed', text: '', data, files: [], referenceFiles: [],
+              invokedSkills: [{ name: appDesign.APP_DESIGN_SKILL, trigger: 'explicit', skillDir: '', skillFile: '' }] },
+          })
+        }
+        if (requestCount === 1) {
+          for (const toolName of ['Write', 'Edit', 'Bash']) {
+            options.onEvent({ ...eventBase, sequence: 2, type: 'interaction.requested',
+              interaction: { interactionId: toolName, runId, kind: 'approval', toolName, toolUseId: toolName, input: {} } })
+          }
+          complete()
+        } else if (requestCount === 2) {
+          complete()
+        } else {
+          const goal = { ...data.goals[0], acceptance: '人工确认后才派单' }
+          data.goals = [goal]
+          if (requestCount === 3) {
+            // 模型提交了未取得用户确认的目标。
+            complete()
+          } else {
+            const question = '是否将验收条件改为人工确认后才派单？'
+            const proposal = { baseRevision: current.revision, question, options: [
+              { label: '调整目标', changes: [{ goalId: goal.id, after: goal }] },
+              { label: '保留目标', changes: [] },
+            ] }
+            writeFileSync(proposalPath, JSON.stringify(proposal))
+            options.onEvent({ ...eventBase, sequence: 2, type: 'interaction.requested',
+              interaction: { interactionId: 'goal-change', runId, kind: 'question', questions: [
+                { id: 'goal', question, options: proposal.options.map(({ label }) => ({ label })) },
+              ] } })
+            writeFileSync(proposalPath, JSON.stringify({ ...proposal, options: [
+              { label: '调整目标', changes: [{ goalId: goal.id, after: null }] },
+              proposal.options[1],
+            ] }))
+            answer = async (apply) => {
+              options.onEvent({ ...eventBase, sequence: 3, type: 'interaction.resolved',
+                interactionId: 'goal-change', resolution: apply ? 'responded' : 'cancelled' })
+              complete()
+            }
+          }
+        }
+        return { runId }
+      },
+      respond: async (response: { interactionId: string; decision?: string; answers?: Record<string, string> }) => {
+        if (response.decision === 'deny') deniedApprovals.push(response.interactionId)
+        else await answer(response.answers?.goal === '调整目标')
+        return { status: 'applied', interactionId: response.interactionId }
+      },
+      dispose: async () => {},
+    }
+  })
+  try {
+    const workspace = join(f.dir, 'drawing-workspace')
+    mkdirSync(workspace)
+    await f.configure('fixture', { scene: 'drawing', workspaceRoot: workspace, permissionMode: 'bypassPermissions' })
+    const send = f.handlers.get('agent:send')!
+    const respond = f.handlers.get('agent:respond')!
+    await send(f.trustedEvent, '生成报修设计')
+    expect(deniedApprovals).toEqual(['Write', 'Edit', 'Bash'])
+    await expect(respond(f.trustedEvent, { interactionId: 'Write', kind: 'approval', decision: 'allow' }))
+      .rejects.toThrow('项目绘图不允许开启额外工具权限')
+    await send(f.trustedEvent, '改派单步骤的说明')
+    await send(f.trustedEvent, '改验收要求')
+    await send(f.trustedEvent, '改验收要求，先确认')
+    expect(f.sentEvents.map(item => item.event)).toContainEqual(expect.objectContaining({
+      type: 'interaction.requested',
+      interaction: expect.objectContaining({
+        questions: [expect.objectContaining({ question: '是否将验收条件改为人工确认后才派单？' })],
+        goalChangeDetails: [{ label: '调整目标', changes: [{
+          before: { id: 'dispatch-complete', condition: '报修信息完整', source: '报修信息完整后自动派单', acceptance: '结束前经过派单任务' },
+          after: { id: 'dispatch-complete', condition: '报修信息完整', source: '报修信息完整后自动派单', acceptance: '人工确认后才派单' },
+        }] }],
+      }),
+    }))
+    await respond(f.trustedEvent, { interactionId: 'goal-change', kind: 'question', answers: { goal: '调整目标' } })
+    const completed = f.sentEvents.map(item => item.event).filter(event => (event as { type: string }).type === 'run.completed')
+    expect(completed).toEqual([
+      expect.objectContaining({ diagram: expect.any(Object) }),
+      expect.objectContaining({ diagram: expect.any(Object) }),
+      expect.objectContaining({
+        diagram: undefined,
+        diagramError: expect.stringContaining('与本轮用户确认不一致'),
+        result: expect.objectContaining({ status: 'completed' }),
+      }),
+      expect.objectContaining({ diagram: expect.any(Object) }),
+    ])
+    const store = new projectDesign.ProjectDesignStore(
+      projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), realpathSync(workspace)),
+      join(realpathSync(workspace), 'app-design.json'),
+    )
+    expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
   } finally {
     f.cleanup()
   }

@@ -55,6 +55,7 @@ import {
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SKILLS,
   SDK_SERVER_CAPABILITY_THINKING,
+  SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
 } from '../../../../src/protocol/v1.js'
 
 /**
@@ -331,6 +332,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_SKILLS,
                   SDK_SERVER_CAPABILITY_OBSERVABILITY,
                   SDK_SERVER_CAPABILITY_THINKING,
+                  SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
@@ -451,6 +453,7 @@ export async function runAppServerDispatch(
               : cwd
           const outputDir = typeof req.params?.outputDir === 'string' ? req.params.outputDir : undefined
           const verifySubmittedFiles = req.params?.verifySubmittedFiles === true
+          const validateSubmittedResult = req.params?.validateSubmittedResult === true
           const disablePersistence = typeof req.params?.disablePersistence === 'boolean' ? req.params.disablePersistence : isDirectProviderMode()
           const persistenceMode = (typeof req.params?.persistenceMode === 'string'
             ? req.params.persistenceMode
@@ -599,6 +602,7 @@ export async function runAppServerDispatch(
                   artifactsDir,
                   disablePersistence,
                   verifySubmittedFilesEnabled: verifySubmittedFiles,
+                  validateSubmittedResultEnabled: validateSubmittedResult,
                   allowedTools,
                   modelConfig: rawModelConfig,
                   emit: (ev) => {

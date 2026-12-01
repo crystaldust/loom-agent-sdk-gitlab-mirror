@@ -83,4 +83,13 @@ describe('Electron Bash tool activity', () => {
     expect(terminal?.outputPreview).toMatch(/^Exit code 7\n.*command tail\n$/s)
     expect(terminal?.outputPreview).not.toContain(head)
   })
+
+  it('shows each submit_result rejection reason with credential redaction', () => {
+    const tracker = new ToolActivityTracker('fixture-key')
+    const result = { ...base, type: 'tool.completed' as const, toolUseId: 'submit-call', toolName: 'submit_result' }
+    expect(tracker.observe({ ...result, isError: true, outputPreview: '技能证据缺失 fixture-key' })?.[0])
+      .toMatchObject({ status: 'failed', outputPreview: '技能证据缺失 [已隐藏]' })
+    expect(tracker.observe({ ...result, isError: false, outputPreview: '不在卡片展示正式提交的内容' })?.[0]?.outputPreview)
+      .toBeUndefined()
+  })
 })

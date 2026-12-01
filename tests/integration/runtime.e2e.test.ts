@@ -858,6 +858,96 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     }
   })
 
+  it.each([true, false])('returns a business submission error, then corrects it or cancels the change (%s)', async (correct) => {
+    const workspace = makeTempDir('e2e-submit-validation-')
+    const correction = { mustVisit: { nodeId: 'record' } }
+    const attempts: { runId: string; data: unknown }[] = []
+    const requests: Record<string, unknown>[] = []
+    const server = createServer(async (req, res) => {
+      requests.push(await readJsonBody(req))
+      if (requests.length === 1 || (correct && requests.length === 2)) {
+        const data = requests.length === 1 ? { mustVisit: { viaNodeIds: ['record'] } } : correction
+        sendAnthropicSseToolUse(res, [{ id: 'submit-' + requests.length, name: 'submit_result', input: { data } }])
+      } else if (!correct && requests.length === 2) {
+        sendAnthropicSseToolUse(res, [{ id: 'confirm-cancel', name: 'AskUserQuestion', input: { questions: [{
+          header: '修改记录', question: '保留记录步骤，还是取消这次变更？',
+          options: [{ label: '保留记录', description: '修复记录步骤' }, { label: '取消本次变更', description: '停止本轮修改' }],
+        }] } }])
+      } else {
+        sendAnthropicSseText(res, correct ? '双图已提交。' : '已取消本次变更。')
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    let session: AgentSession | undefined
+    let answer: Promise<unknown> | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled',
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-chat', apiKey: 'sk-e2e-validation', maxContextTokens: 64000, maxOutputTokens: 8192 },
+        validateSubmittedResult: ({ runId, data }) => {
+          attempts.push({ runId, data })
+          return attempts.length === 1 ? { ok: false, error: 'mustVisit.viaNodeIds 未定义，请改用 nodeId' } : { ok: true }
+        },
+        onEvent: (event) => {
+          if (event.type === 'interaction.requested' && event.interaction.kind === 'question') {
+            const { interactionId, questions } = event.interaction
+            answer = session!.respond({ kind: 'question', interactionId, answers: { [questions[0].id]: '取消本次变更' } })
+          }
+        },
+      }, { homeDir: workspace, runtimePath: HOST_RUNTIME })
+      const result = await session.run({ text: '生成结构化巡检图' })
+      await answer
+      expect(result.status).toBe('completed')
+      expect(result.data).toEqual(correct ? correction : undefined)
+      expect(result.files).toEqual([])
+      expect(attempts).toEqual([
+        { runId: result.runId, data: { mustVisit: { viaNodeIds: ['record'] } } },
+        ...(correct ? [{ runId: result.runId, data: correction }] : []),
+      ])
+      expect(JSON.stringify(requests[1]?.messages)).toContain('mustVisit.viaNodeIds 未定义')
+      if (!correct) expect(result.text).toContain('已取消本次变更')
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
+  it('cancels a run promptly while its submitted result validator is waiting', async () => {
+    const workspace = makeTempDir('e2e-submit-cancel-')
+    const server = createServer(async (req, res) => {
+      await readJsonBody(req)
+      sendAnthropicSseToolUse(res, [{ id: 'submit-cancel', name: 'submit_result', input: { data: { design: true } } }])
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    let session: AgentSession | undefined
+    try {
+      let entered!: (signal: AbortSignal) => void
+      const validating = new Promise<AbortSignal>(resolve => { entered = resolve })
+      session = await SessionOwner.create({
+        workspaceRoot: workspace,
+        persistence: 'disabled',
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-chat', apiKey: 'sk-e2e-validation', maxContextTokens: 64000, maxOutputTokens: 8192 },
+        validateSubmittedResult: ({ signal }) => {
+          entered(signal)
+          return new Promise(resolve => {
+            signal.addEventListener('abort', () => resolve({ ok: false, error: 'cancelled' }), { once: true })
+          })
+        },
+        onEvent: () => {},
+      }, { homeDir: workspace, runtimePath: HOST_RUNTIME, cancelSettleTimeoutMs: 2000 })
+      const running = session.run({ text: '生成结构化巡检图' })
+      const signal = await validating
+      expect(await session.cancel()).toEqual({ confirmed: true })
+      expect(signal.aborted).toBe(true)
+      expect(await running).toMatchObject({ status: 'cancelled' })
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
   it('handles tool approval, AskUserQuestion, submit_result retry recovery, and race-free ready event', async () => {
     const root = makeTempDir('e2e-interact-')
     const workspace = join(root, 'workspace')

@@ -62,6 +62,8 @@ export type {
   SkillSummary,
   SkillWarning,
   SkillWarningCode,
+  SubmittedResultValidationInput,
+  SubmittedResultValidationOutcome,
   ThinkingBlock,
   TokenUsageCounters,
   ToolExecutionOutcome,

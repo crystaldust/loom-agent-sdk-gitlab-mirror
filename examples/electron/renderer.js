@@ -929,6 +929,33 @@
     if (followMessages) scrollToBottom()
   }
 
+  /** 展示实际绑定的目标前后值。展开详情不提交回答。 */
+  function renderGoalChangeDetails(options) {
+    const details = document.createElement('details')
+    details.className = 'goal-change-details'
+    const summary = document.createElement('summary')
+    summary.textContent = '查看目标变更详情'
+    details.append(summary)
+    for (const { label, changes } of options) {
+      const title = document.createElement('strong')
+      title.textContent = label
+      const list = document.createElement('ul')
+      for (const { before, after } of changes) {
+        const item = document.createElement('li')
+        for (const [stage, goal] of [['变更前', before], ['变更后', after]]) {
+          const row = document.createElement('p')
+          row.textContent = goal
+            ? `${stage}｜${goal.condition}。${goal.acceptance}。依据：${goal.source}`
+            : `${stage}｜${before ? '移除此目标' : '无此目标'}`
+          item.append(row)
+        }
+        list.append(item)
+      }
+      details.append(title, list)
+    }
+    return details
+  }
+
   function appendInteractionCard(interaction) {
     removeEmptyState()
     const existingCard = messagesEl.querySelector(
@@ -1021,6 +1048,9 @@
           const title = document.createElement('strong')
           title.textContent = q.header ? `${q.header}: ${q.question}` : q.question
           qBlock.appendChild(title)
+          if (idx === 0 && interaction.goalChangeDetails?.length) {
+            qBlock.append(renderGoalChangeDetails(interaction.goalChangeDetails))
+          }
 
           const selectedSet = new Set()
           const optionBtns = []

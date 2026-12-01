@@ -135,9 +135,13 @@ Runtime 在工具执行时执行以下严格校验（`runId` 由宿主侧直接�
    - 任何指向允许目录之外的符号链接或 `..` 路径越界都会被直接拒绝。
 4. **文件名归一化**：若省略 `name` 或为空白，默认取 `path.basename(absPath)`。
 
+本机会话可设置 `SessionOptions.validateSubmittedResult`。通过基础校验后，Runtime 等待回调判定，再把工具结果返回给 Agent。回调接收 `runId`、`data`、`filesCount` 和 `signal`，返回 `{ ok: true }` 或 `{ ok: false, error }`。回调错误、超时或无效判定拒绝本次提交。Docker 会话不支持这一选项。
+
+回调拒绝时，Agent 可在同一轮修正并重新提交，也可解释取舍并请用户选择。用户取消本次变更时，Agent 可直接结束回复。业务校验拒绝不会新增终态失败锁定，本轮也没有结构化成果可供宿主保存。基础 JSON 和文件校验仍遵循下文的失败锁定规则。
+
 ### 3.2 同轮自愈与失败锁定状态机
 
-`submit_result` 设计了确定性的容错与安全收敛状态机，防止模型在交付失败后用一段「我已成功生成」的自然语言文本蒙混过关：
+基础 JSON 和文件校验的结果决定本轮是否因未解决的提交错误而失败：
 
 ```mermaid
 stateDiagram-v2
@@ -163,7 +167,7 @@ stateDiagram-v2
 
 - **普通工具（如 `Bash`、`Read`、`Edit`）**：执行期间即便发生 `isError: true`，只要 Agent 随后自我修正并完成后续步骤，最终 `RunResult.status` 仍可以是 `'completed'`（原报错保留在 `tool.completed` 事件历史中）。
 - **后一次成功提交覆盖前值**：若同一轮内先成功提交了 `{ data, files }`，随后模型再次调用空参 `submit_result({})`，工具校验同样通过且会将先前记录的 `candidateData` 清空为 `undefined`、`candidateFiles` 置为 `[]`（并清除先前的失败锁定标记）。
-- **`submit_result` 失败锁定与终态优先级**：只要本轮发生过 `submit_result` 校验失败且无后续校验通过的调用覆盖它，正常收敛时会**强制**将本轮置为 `status: 'failed'`（`error.code: 'invalid_result_submission'`，保留 `text` 以便排障）；但如果同时发生用户 `cancel()`、宿主 `dispose()` 中断或真实致命错误（`runtime_crashed` / 模型错误），这些终态优先级高于 `invalid_result_submission`。
+- **`submit_result` 失败锁定与终态优先级**：基础 JSON 或文件校验失败后，若本轮没有通过后续提交清除错误，正常收敛时将本轮置为 `status: 'failed'`（`error.code: 'invalid_result_submission'`，保留 `text` 以便排障）。用户 `cancel()`、宿主 `dispose()` 中断或真实致命错误（`runtime_crashed` / 模型错误）的终态优先级更高。
 
 ## 4. `referenceFiles` 与 `entryFiles` 的语义区分
 

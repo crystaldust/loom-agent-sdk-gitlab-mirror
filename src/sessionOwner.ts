@@ -29,6 +29,7 @@ import {
   SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
+  SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
   SessionRuntimeTimeoutsSchema,
   type ServerEvent,
 } from './protocol/v1.js'
@@ -74,6 +75,7 @@ import type {
   SessionState,
   SessionUsageSnapshot,
   SkillsStatus,
+  SubmittedResultValidationOutcome,
   ThinkingBlock,
   TokenUsageCounters,
   UsageUpdatePhase,
@@ -138,6 +140,7 @@ interface ActiveRunState {
   turnFinished?: TurnFinishedSnapshot
   deadline?: ReturnType<typeof setTimeout>
   cancelPromise?: Promise<{ confirmed: boolean }>
+  submissionValidation?: AbortController
 }
 
 const TOOL_PREVIEW_LENGTH = 1000
@@ -390,6 +393,9 @@ export function validateSessionOptions(options: SessionOptions, homeDir?: string
   }
   if (options.onStartupProgress !== undefined && typeof options.onStartupProgress !== 'function') {
     throw new AgentSdkError('invalid_config', 'SessionOptions.onStartupProgress must be a function')
+  }
+  if (options.validateSubmittedResult !== undefined && typeof options.validateSubmittedResult !== 'function') {
+    throw new AgentSdkError('invalid_config', 'SessionOptions.validateSubmittedResult must be a function')
   }
   validateSignal(options.signal, 'SessionOptions.signal')
   throwIfStartupAborted(options.signal)
@@ -784,6 +790,9 @@ export class SessionOwner implements AgentSession {
       owner.client = client
 
       await client.start(signal)
+      if (options.validateSubmittedResult && !client.capabilities.includes(SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION)) {
+        throw new AgentSdkError('protocol_mismatch', 'Runtime does not support submitted result validation')
+      }
       const threadDeadline = persistedPlan?.existing
         ? { phase: 'restore' as const, budgetMs: runtimeTimeouts?.resumeMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS }
         : { phase: 'thread_start' as const, budgetMs: runtimeTimeouts?.threadStartMs ?? DEFAULT_THREAD_START_TIMEOUT_MS }
@@ -801,6 +810,7 @@ export class SessionOwner implements AgentSession {
         ...(skillsDirs ? { skillsDirs } : {}),
         outputDir,
         ...(internalDeps?.verifySubmittedFiles ? { verifySubmittedFiles: true } : {}),
+        ...(options.validateSubmittedResult ? { validateSubmittedResult: true } : {}),
         persistenceMode,
         ...(sdkPaths.accountKey ? { accountKey: sdkPaths.accountKey } : {}),
         ...(persistedPlan
@@ -1307,6 +1317,7 @@ export class SessionOwner implements AgentSession {
     run.status = 'cancelling'
     run.cancelRequested = true
     run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled, deadline))
+    run.submissionValidation?.abort()
     if (admittedWhenCancelled) {
       this.expireInteractions(run.runId, 'run_cancelled')
     }
@@ -1361,6 +1372,7 @@ export class SessionOwner implements AgentSession {
       throw err
     })
     this.disposePromise = pending
+    this.activeRun?.submissionValidation?.abort()
     if (this.startupSettled && !wasClosing) {
       this.emit({
         type: 'session.state',
@@ -1721,6 +1733,53 @@ export class SessionOwner implements AgentSession {
         message: scrubApiKey(detail, this.options.model.apiKey),
       },
     }
+  }
+
+  /** 在工具仍运行时回送业务判定，迟到结果不能影响下一轮。 */
+  private async validateSubmission(
+    run: ActiveRunState, event: Extract<ServerEvent, { type: 'submission_validate_request' }>,
+  ): Promise<void> {
+    const controller = new AbortController()
+    run.submissionValidation = controller
+    const stop = () => controller.abort()
+    const timer = setTimeout(stop, 12_000)
+    timer.unref?.()
+    void run.settledPromise.then(() => {
+      if (run.submissionValidation === controller) stop()
+    })
+    let onAbort: (() => void) | undefined
+    let outcome: SubmittedResultValidationOutcome = { ok: false, error: 'Submitted result validator is unavailable' }
+    try {
+      const validate = this.options.validateSubmittedResult
+      if (validate && !run.cancelRequested) {
+        const expired = new Promise<SubmittedResultValidationOutcome>(resolve => {
+          onAbort = () => resolve({
+            ok: false, error: 'Submitted result validation timed out or was cancelled',
+          })
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+        })
+        const checked = await Promise.race([
+          validate({ runId: run.runId, data: event.data, filesCount: event.filesCount, signal: controller.signal }),
+          expired,
+        ])
+        if (checked?.ok === true) outcome = { ok: true }
+        else if (checked?.ok === false && typeof checked.error === 'string' && checked.error.trim()) {
+          outcome = { ok: false, error: scrubApiKey(checked.error.trim(), this.options.model.apiKey).slice(0, 2000) }
+        } else outcome = { ok: false, error: 'Submitted result validator returned an invalid decision' }
+      }
+    } catch {
+      outcome = { ok: false, error: 'Submitted result validator failed' }
+    } finally {
+      clearTimeout(timer)
+      if (run.submissionValidation === controller) run.submissionValidation = undefined
+      if (onAbort) controller.signal.removeEventListener('abort', onAbort)
+    }
+    if (this.activeRun !== run || this.lifecycle !== 'ready') return
+    if (run.cancelRequested) outcome = { ok: false, error: 'Submitted result validation was cancelled' }
+    await this.client.respondArtifactVerify({
+      threadId: this.threadId, requestId: event.requestId, ok: outcome.ok,
+      ...(!outcome.ok && { error: outcome.error }),
+    }).catch(() => {})
   }
 
   private handleServerEvent(threadId: string, event: ServerEvent): void {
@@ -2125,6 +2184,16 @@ export class SessionOwner implements AgentSession {
       case 'submit_result_failed': {
         if (!run) break
         run.unresolvedSubmitError = event.reason
+        break
+      }
+
+      case 'submission_validate_request': {
+        if (run) {
+          // 以最后一次提交为准，校验未通过时不能交付本轮的旧结果。
+          run.candidateData = undefined
+          run.candidateFiles = []
+          void this.validateSubmission(run, event)
+        }
         break
       }
 

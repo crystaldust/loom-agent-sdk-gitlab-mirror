@@ -53,6 +53,7 @@ export interface DirectProviderThreadState {
   artifactsDir?: string
   disablePersistence: boolean
   verifySubmittedFilesEnabled?: boolean
+  validateSubmittedResultEnabled?: boolean
   toolExecutionsByUseId: Map<string, DirectProviderToolExecutionOutcome>
   sdkPaths?: SdkStoragePaths
   journalPersistenceFailed?: boolean
@@ -134,6 +135,7 @@ export function setDirectProviderThreadState(state: {
   artifactsDir?: string
   disablePersistence?: boolean
   verifySubmittedFilesEnabled?: boolean
+  validateSubmittedResultEnabled?: boolean
   allowedTools?: string[]
   modelConfig?: DirectProviderModelConfig
   emit?: (event: Record<string, unknown>) => void
@@ -181,6 +183,7 @@ export function setDirectProviderThreadState(state: {
     artifactsDir,
     disablePersistence,
     verifySubmittedFilesEnabled: state.verifySubmittedFilesEnabled === true,
+    validateSubmittedResultEnabled: state.validateSubmittedResultEnabled === true,
     toolExecutionsByUseId: new Map(),
     sdkPaths,
     allowedTools: state.allowedTools ? new Set(state.allowedTools) : undefined,
@@ -234,26 +237,46 @@ export function requestDirectProviderArtifactVerification(
   files: ArtifactVerifyCandidateFile[],
   timeoutMs = DEFAULT_RUNTIME_ARTIFACT_VERIFY_TIMEOUT_MS,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  return requestResultVerification(state, { type: 'artifact_verify_request', files }, 'Host artifact verification', timeoutMs)
+}
+
+export function requestDirectProviderSubmittedResultValidation(
+  state: DirectProviderThreadState,
+  data: unknown,
+  filesCount: number,
+  signal: AbortSignal,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  return requestResultVerification(state, {
+    type: 'submission_validate_request', ...(data !== undefined && { data }), filesCount,
+  }, 'Submitted result validation', DEFAULT_RUNTIME_ARTIFACT_VERIFY_TIMEOUT_MS, signal)
+}
+
+/** 正式提交校验与 Docker 产物验证共用带请求 ID 和超时的内部回执通道。 */
+function requestResultVerification(
+  state: DirectProviderThreadState, event: Record<string, unknown>, label: string, timeoutMs: number, signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!state.emit) {
-    return Promise.resolve({ ok: false, error: 'Host artifact verification channel is unavailable' })
+    return Promise.resolve({ ok: false, error: `${label} channel is unavailable` })
   }
+  if (signal?.aborted) return Promise.resolve({ ok: false, error: `${label} was cancelled` })
   const requestId = randomUUID()
   return new Promise((resolvePromise) => {
-    const timer = setTimeout(() => {
+    const settle: PendingArtifactVerification['resolve'] = result => {
+      clearTimeout(timer)
       pendingArtifactVerifications.delete(requestId)
-      resolvePromise({ ok: false, error: `Host artifact verification timed out after ${timeoutMs}ms` })
-    }, timeoutMs)
+      signal?.removeEventListener('abort', onAbort)
+      resolvePromise(result)
+    }
+    const onAbort = () => settle({ ok: false, error: `${label} was cancelled` })
+    const timer = setTimeout(() => settle({ ok: false, error: `${label} timed out after ${timeoutMs}ms` }), timeoutMs)
     timer.unref?.()
     pendingArtifactVerifications.set(requestId, {
       threadId: state.threadId,
-      resolve: resolvePromise,
+      resolve: settle,
       timer,
     })
-    state.emit!({
-      type: 'artifact_verify_request',
-      requestId,
-      files,
-    })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    state.emit!({ ...event, requestId })
   })
 }
 

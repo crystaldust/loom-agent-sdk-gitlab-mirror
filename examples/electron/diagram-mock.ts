@@ -1,4 +1,10 @@
+/** 为 Electron Mock 和冒烟提供双图夹具，以及逐次响应绘图工具的过程。 */
+import { randomUUID } from 'node:crypto'
+import { lstatSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { APP_DESIGN_SKILL, type AppDesign } from './app-design'
+import { readDesignJson, type ProjectDesignVersion } from './project-design'
+import { mockDrawingToolProbePrompt, nextDrawingToolProbe } from './drawing-tool-probe-mock'
 
 const viewport = { x: 0, y: 0, zoom: 1 }
 
@@ -53,6 +59,185 @@ export const mockDrawingClarificationPrompt = '我要开发一个园区报修派
 export const mockDrawingClarificationAnswer = '自动派单'
 export const mockDrawingEditPrompt = '将分派维修工单节点改为先核实联系方式再派单。'
 export const mockDrawingEditLabel = '核实联系方式后派单'
+export const mockDrawingGoalPrompt = '不再自动派单，完整报修先由值班员确认。'
+export const mockDrawingGoalQuestion = '现有目标是完整报修自动派单，要改成值班员确认后再派单吗？'
+export const mockDrawingGoalChoice = '由值班员确认'
+export const mockDrawingCancelChoice = '取消本次变更'
+
+export const mockDesignToolIdPrefix = 'mock_app_design_'
+const mockDesignFileToolIdPrefix = 'mock_design_file_'
+const mockDesignQuestionToolIdPrefix = 'mock_design_question_'
+
+export function mockMessageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return JSON.stringify(content ?? '').slice(0, 120)
+  return content.filter(block => block?.type === 'text' && typeof block.text === 'string').at(-1)?.text ?? ''
+}
+
+type MockDrawingTurn = { text?: string; tool?: { id: string; name: string; input: object } }
+type MockToolResult = { type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }
+
+function drawingTool(prefix: string, name: string, input: object) {
+  return { id: prefix + randomUUID(), name, input }
+}
+
+/** 按本轮工具结果选择下一步，主进程统一负责发送 SSE。 */
+export function mockDrawingTurn({ text, systemText, messages, blocks, tools, submitted, probeProjectRoot }: {
+  text: string
+  systemText: string
+  messages: readonly { content: unknown }[]
+  blocks?: readonly MockToolResult[]
+  tools?: readonly { name: string }[]
+  submitted: boolean
+  probeProjectRoot?: () => string
+}): MockDrawingTurn | undefined {
+  const fileResult = blocks?.find(block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignFileToolIdPrefix))
+  const questionResult = blocks?.find(block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignQuestionToolIdPrefix))
+  const workspace = /^[ \t]*(?:- )?(?:Primary working directory|Working directory|CWD): (.+)$/mi.exec(systemText)?.[1]
+  const designPath = workspace && join(realpathSync(workspace), 'app-design.json')
+  const skillMarker = `<invoked_skill name="${APP_DESIGN_SKILL}"`
+  const explicitDesign = text.includes(skillMarker)
+  const drawingRequest = explicitDesign ? text
+    : (questionResult || fileResult || submitted) ? [...messages].reverse().map(message => mockMessageText(message.content))
+      .find(message => message.includes(skillMarker)) ?? '' : ''
+  const drawingSkill = drawingRequest.split('</invoked_skill>', 1)[0]
+  const projectArgs = /\x60\x60\x60json\s*({[^\r\n]*"currentDesignPath"[^\r\n]*})/.exec(drawingSkill)?.[1]
+  const { currentDesignPath, proposalPath } = projectArgs ? JSON.parse(projectArgs) as Record<string, string> : {}
+  const changeGoal = drawingRequest.includes(mockDrawingGoalPrompt)
+  const fileStage = fileResult?.tool_use_id?.slice(mockDesignFileToolIdPrefix.length).split('_', 1)[0]
+
+  if (explicitDesign && !currentDesignPath && (!designPath || !drawingSkill.includes(JSON.stringify({ designPath })))) {
+    return { text: 'Mock 绘图需要宿主在 Skill 参数中提供当前设计文件路径。' }
+  }
+  if (explicitDesign && text.includes(mockDrawingClarificationPrompt)) {
+    return { tool: drawingTool(mockDesignQuestionToolIdPrefix, 'AskUserQuestion', { questions: [{
+      header: '派单方式',
+      question: '报修信息完整后，应该直接派单还是先确认？',
+      multiSelect: false,
+      options: [
+        { label: mockDrawingClarificationAnswer, description: '信息完整后直接派单' },
+        { label: '稍后确定', description: '暂缓设计，等确认派单方式后再继续' },
+      ],
+    }] }) }
+  }
+  if (questionResult) {
+    const answer = JSON.stringify(questionResult.content ?? '')
+    if (questionResult.is_error || !answer.includes(changeGoal ? mockDrawingGoalChoice : mockDrawingClarificationAnswer)) {
+      const cancelled = changeGoal && answer.includes(mockDrawingCancelChoice)
+      return { text: cancelled ? '已取消本次变更。' : '确定派单方式后再继续生成设计。' }
+    }
+  }
+  if (probeProjectRoot && currentDesignPath && drawingRequest.includes(mockDrawingToolProbePrompt)) {
+    const probe = nextDrawingToolProbe(probeProjectRoot(), tools, fileStage, fileResult)
+    if (!probe.tool) return { text: probe.text }
+    const { name, input } = probe.tool
+    return { tool: drawingTool(`${mockDesignFileToolIdPrefix}probe-${name}_`, name, input) }
+  }
+  if (submitted) return
+  if (currentDesignPath && (explicitDesign || questionResult || fileResult)) {
+    if (fileResult?.is_error) return {}
+    if (!fileResult && !(changeGoal && questionResult)) {
+      return { tool: drawingTool(mockDesignFileToolIdPrefix + 'current_', 'Read', { file_path: currentDesignPath }) }
+    }
+    const version = JSON.parse(readDesignJson(currentDesignPath) ?? 'null') as ProjectDesignVersion
+    if (!changeGoal) {
+      return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', {
+        data: mockDrawingResult(version, drawingRequest.includes(mockDrawingEditPrompt)),
+      }) }
+    }
+    const { result, proposal } = mockDrawingGoalChange(version)
+    if (fileStage === 'current') {
+      return { tool: drawingTool(mockDesignFileToolIdPrefix + 'proposal_', 'Write', {
+        file_path: proposalPath, content: JSON.stringify(proposal),
+      }) }
+    }
+    if (fileStage === 'proposal') {
+      return { tool: drawingTool(mockDesignQuestionToolIdPrefix, 'AskUserQuestion', { questions: [{
+        question: proposal.question, header: '派单目标', multiSelect: false,
+        options: proposal.options.map(({ label }) => ({ label, description: label })),
+      }] }) }
+    }
+    return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data: result }) }
+  }
+
+  // 独立文件交付保留 Read、写入、回读、登记的顺序。
+  if (designPath && (explicitDesign || questionResult || fileResult)) {
+    if (fileResult?.is_error && !(fileStage === 'read' && !lstatSync(designPath, { throwIfNoEntry: false }))) {
+      return { text: '应用设计文件操作失败。' }
+    }
+    const progressText = '正在处理工作区设计文件。'
+    if (fileStage === 'read') {
+      return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + 'write_', 'Write', {
+        file_path: designPath, content: JSON.stringify(mockAppDesign),
+      }) }
+    }
+    if (fileStage === 'edit-read') {
+      return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + 'edit_', 'Edit', {
+        file_path: designPath, old_string: '"label":"分派维修工单"', new_string: `"label":"${mockDrawingEditLabel}"`,
+      }) }
+    }
+    if (fileStage === 'verify') {
+      return { text: progressText, tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', {
+        files: [{ path: designPath, name: 'app-design.json', mimeType: 'application/json' }],
+      }) }
+    }
+    const readStage = fileStage === 'write' || fileStage === 'edit' ? 'verify'
+      : text.includes(mockDrawingEditPrompt) ? 'edit-read' : 'read'
+    return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + readStage + '_', 'Read', { file_path: designPath }) }
+  }
+  const design = tools?.some(tool => tool.name === 'submit_result') ? mockDiagramResult(text) : undefined
+  if (design) {
+    return { text: `正在整理「${design.title}」的流程和技能。`, tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data: design }) }
+  }
+}
+
+export function mockDrawingResult(version: ProjectDesignVersion, edit: boolean) {
+  const goal = {
+    id: 'dispatch-complete', source: '报修信息完整后自动派单', condition: '报修信息完整',
+    acceptance: '结束前经过派单任务',
+  }
+  const design = structuredClone(version.design ?? mockAppDesign)
+  const review = structuredClone(version.review.length ? version.review : [
+    { goalId: goal.id, status: 'met', note: '信息完整出口通往派单任务', workflowNodeIds: ['dispatch'],
+      mustVisit: { nodeId: 'dispatch', afterEdgeIds: ['yes'] } },
+  ])
+  if (edit) {
+    design.workflow.nodes.find(node => node.id === 'dispatch')!.data.label = mockDrawingEditLabel
+    const edge = design.workflow.edges.find(edge => edge.id === 'yes')!
+    edge.id = 'ready-for-dispatch'
+    review[0].mustVisit = { nodeId: 'dispatch', afterEdgeIds: [edge.id] }
+  }
+  return {
+    kind: 'app-design-result', baseRevision: version.revision, design,
+    goals: version.goals.length ? version.goals : [goal], review,
+  }
+}
+
+/** 为 Electron 冒烟提供选项提议和正式成果，验证回执所授权的目标修改。 */
+function mockDrawingGoalChange(version: ProjectDesignVersion) {
+  const result = mockDrawingResult(version, false)
+  const current = result.goals[0]
+  const goal = { ...current, source: mockDrawingGoalPrompt, acceptance: '值班员确认后派单' }
+  const { workflow } = result.design
+  const before = workflow.nodes.find(node => node.id === 'dispatch')!
+  workflow.nodes.push({
+    id: 'operator-review', position: { x: before.position.x - 260, y: before.position.y },
+    data: { kind: 'task', label: mockDrawingGoalChoice },
+  })
+  const branch = workflow.edges.find(edge => edge.id === result.review[0].mustVisit?.afterEdgeIds?.[0])!
+  branch.target = 'operator-review'
+  workflow.edges.push({ id: 'confirmed', source: 'operator-review', target: 'dispatch' })
+  result.goals = [goal]
+  result.review = [{
+    goalId: goal.id, status: 'met', note: '完整报修先由值班员确认，再到达派单任务',
+    workflowNodeIds: ['operator-review', 'dispatch'], mustVisit: { nodeId: 'dispatch', afterEdgeIds: [branch.id] },
+  }]
+  const proposal = { baseRevision: version.revision, question: mockDrawingGoalQuestion, options: [
+    { label: mockDrawingGoalChoice, changes: [{ goalId: goal.id, after: goal }] },
+    { label: mockDrawingCancelChoice, changes: [] },
+  ] }
+  return { result, proposal }
+}
 
 const mockAppDesignRevision: AppDesign = {
   ...mockAppDesign,
@@ -134,7 +319,7 @@ const mockCatalogDesign: AppDesign = {
   },
 }
 
-export function mockDiagramResult(text: string): AppDesign | undefined {
+function mockDiagramResult(text: string): AppDesign | undefined {
   switch (text) {
     case mockAppDesignRevisionPrompt: return mockAppDesignRevision
     case mockInvalidAppDesignPrompt: return mockInvalidAppDesign

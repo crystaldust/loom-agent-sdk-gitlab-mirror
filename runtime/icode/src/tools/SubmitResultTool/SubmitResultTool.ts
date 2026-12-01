@@ -7,6 +7,7 @@ import {
   isPathInsideRealRoot,
   isProtectedSdkPath,
   requestDirectProviderArtifactVerification,
+  requestDirectProviderSubmittedResultValidation,
   safeRealpath,
   validateDirectProviderWindowsPath,
 } from '../../cli/directProviderState.js'
@@ -70,7 +71,7 @@ export const SubmitResultTool = buildTool({
   async checkPermissions(input) {
     return { behavior: 'allow', updatedInput: input }
   },
-  async call(input: Input) {
+  async call(input: Input, context) {
     const threadId = currentThreadId()
     const threadState = getDirectProviderThreadState(threadId)
 
@@ -178,6 +179,14 @@ export const SubmitResultTool = buildTool({
         threadState.emit?.({ type: 'submit_result_failed', reason: hostVerified.error })
         return { data: { ok: false, error: hostVerified.error, filesCount: 0 } }
       }
+    }
+
+    if (threadState?.validateSubmittedResultEnabled) {
+      // 业务拒绝只反馈本次工具调用，Agent 可修复、提问或结束变更。
+      const checked = await requestDirectProviderSubmittedResultValidation(
+        threadState, input.data, normalizedFiles.length, context.abortController.signal,
+      )
+      if (!checked.ok) return { data: { ok: false, error: checked.error, filesCount: 0 } }
     }
 
     if (threadState) threadState.unresolvedSubmitError = undefined
