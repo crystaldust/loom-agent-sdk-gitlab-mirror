@@ -83,19 +83,22 @@ npm run start:smoke
 - 验证应用设计 Skill 的结构化结果、两张图的切换、纵向和横向布局，以及样例流程的无重叠和连线避让。
 - 验证宿主动作的空白表单、上下文预填、对象定位、示意弹窗、批量提交和历史恢复，以及忽略无效动作。
 
-### 4. 导入硬件 ZIP 并准备 Docker
+### 4. 导入硬件项目并准备 Docker
 
-在已运行的本机 Docker 中准备项目 Compose 声明的 Linux amd64 业务镜像。镜像需要包含项目使用的 ROS 发行版、Colcon 和 C++ 工具链。然后在本目录启动：
+在已运行的本机 Docker 中准备 Profile 指定的 Linux amd64 业务镜像。镜像需要包含项目使用的 ROS 发行版、Colcon 和 C++ 工具链。然后在本目录启动：
 
 ```bash
 npm run start:docker
 ```
 
-1. 在「开发模组技能」配置中点击「导入硬件项目 ZIP」。示例支持一个 QYWX v1 Delivery Bundle，其中只有一个面向 /ros2_ws 的 Compose Profile 和一个服务。导入后界面显示项目、镜像、工作区、Agent 初始目录、领域知识和已声明的只读技能目录。
-2. 选择 Docker context 并点击「准备 Docker」。默认选中启动 Demo 时的 context，所选 context 用于创建或复用容器、核验挂载、扫描技能和创建会话，作用范围是当前 Demo 进程。项目源码在可写工作副本中，领域知识和技能从只读 Bundle 读取，选中的 Artifact 和 SDK 二进制也只读挂载。容器使用宿主设定的断网、非 root 配置。包内仿真命令由宿主留给单独的仿真流程。
-3. 点击「启动会话」，提交技能开发任务。如果包内有示例用户提示，会填到输入框供编辑。构建、测试和仿真范围由本轮消息确定。会话沿用现有的模型代理、工具审批、历史和成果展示。
+1. 在「开发模组技能」配置中点击「导入硬件项目 ZIP」或「导入项目目录」。已解压的项目可选择含 release-manifest.json 的 QYWX v1 Delivery Bundle，也可选择包含该 Bundle 的外层目录。若开发规范和示例任务位于 Bundle 旁边，请选择包含这些文件的外层目录。有多个 Profile 时，在弹窗中选择产品和 Profile，例如 go2w/dev。导入后界面显示运行方式、镜像、工作区、Agent 初始目录、领域知识和只读技能目录。
+2. 选择 Docker context 并点击「准备 Docker」。默认选中启动 Demo 时的 context，所选 context 用于创建或复用容器、核验挂载、扫描技能和创建会话，作用范围是当前 Demo 进程。项目源码在可写工作副本中，领域知识和技能从只读 Bundle 读取，选中的 Artifact 和 SDK 二进制也只读挂载。编译和业务进程由开发任务另行触发。
+3. 点击「启动会话」，提交技能开发任务。如果导入内容包含示例用户提示，会填到输入框供编辑。构建、测试和仿真范围由本轮消息确定。会话沿用现有的模型代理、工具审批、历史和成果展示。
 
-项目数据存在 Electron 用户数据目录下的 hardware-projects。再次导入同一份 ZIP 会继续使用原工作区和会话历史，退出 Demo 后其容器可供下次复用。要换项目，重新启动 Demo 后选另一个 ZIP。
+- Compose Profile 从单一服务读取镜像，使用 /ros2_ws 和 Demo 管理的容器启动参数。
+- Docker Run Profile 声明 `runtime.kind: container`，直接指定镜像、容器工作区、网络、IPC、环境变量和初始命令。Demo 管理工作区和 SDK 挂载及非 root 权限。Profile 的 `container.mounts` 可留空，交付的只读 Artifact 通过 Profile 的 `artifacts` 声明。
+
+项目数据存在 Electron 用户数据目录下的 hardware-projects。目录导入会复制 Bundle、开发提示和验证说明，跳过外层其他文件。再次导入相同内容并选择同一 Profile 时，复用原工作区和会话历史。不同 Profile 分别使用独立的工作副本。退出 Demo 后，其容器可供下次复用。要换项目，重新启动 Demo 后选择另一个 ZIP、目录或 Profile。
 
 预检错误会显示所选 context。Apple 芯片上如果 Linux amd64 Bridge 退出且握手失败，可切换到启用了 Rosetta 的 Colima context 并重试，已解析的项目目录仍可查看。
 
@@ -156,7 +159,7 @@ Runtime 预载领域知识导航，平台知识、行业参考和测试硬件目
 
 Runtime 握手默认 30 秒。部署机器确有慢启动时，可在启动示例前设置 `LOOM_DEMO_INITIALIZE_TIMEOUT_MS=90000`。PowerShell 使用 `$env:LOOM_DEMO_INITIALIZE_TIMEOUT_MS = '90000'`。启动阶段超过 5 秒后，界面会显示当前等待的阶段，用户数据目录下的 `agent-timing.jsonl` 记录阶段耗时。
 
-单轮交互执行预算默认 5 分钟。`docker:init` 生成的 TB3 配置通过 `runTimeoutMs` 设置为 15 分钟，ZIP 导入创建的 Docker 工作区使用 30 分钟。等待用户回答或审批期间暂停。预算用完时示例自动发起取消，取消无法确认时关闭当前会话。
+单轮交互执行预算默认 5 分钟。`docker:init` 生成的 TB3 配置通过 `runTimeoutMs` 设置为 15 分钟，通过导入硬件项目创建的 Docker 工作区使用 30 分钟。等待用户回答或审批期间暂停。预算用完时示例自动发起取消，取消无法确认时关闭当前会话。
 
 Docker 中执行 Bash 时，工具步骤显示当前耗时，展开后可查看收到的输出。连续 30 秒未收到输出时显示提示，命令结束后根据执行结果显示成功、失败、超时或取消。
 

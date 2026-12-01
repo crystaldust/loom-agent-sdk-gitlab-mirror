@@ -40,7 +40,7 @@ import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
 import { readDockerProfile, type DockerProfile } from './docker-profile'
-import { importHardwareProject, type HardwareProject } from './hardware-project'
+import { importHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
 
 export type DemoAgentEvent = AgentEvent & {
@@ -174,6 +174,35 @@ function requestHardwareSetup<T>(operation: () => Promise<T>): Promise<T> {
   const pending = operation().finally(() => { hardwareOperation = undefined })
   hardwareOperation = pending
   return pending
+}
+
+async function requestHardwareImport(evt: IpcMainInvokeEvent, kind: HardwareProjectSource) {
+  assertTrustedIpcSender(evt)
+  return requestHardwareSetup(async () => {
+    const { canceled, filePaths: [path] } = await dialog.showOpenDialog(mainWindow!, kind === 'zip' ? {
+      title: '导入硬件项目 ZIP',
+      properties: ['openFile'],
+      filters: [{ name: '硬件项目 ZIP', extensions: ['zip'] }],
+    } : {
+      title: '导入硬件项目目录',
+      properties: ['openDirectory'],
+    })
+    if (canceled || !path || quitting) return undefined
+    const project = await importHardwareProject(path, join(app.getPath('userData'), 'hardware-projects'), kind, async profiles => {
+      if (quitting) return undefined
+      const { response } = await dialog.showMessageBox(mainWindow!, {
+        type: 'question',
+        message: '选择开发用的 QYWX Profile',
+        buttons: [...profiles, '取消'],
+        cancelId: profiles.length,
+        noLink: true,
+      })
+      return quitting ? undefined : profiles[response]
+    })
+    if (quitting || !project) return undefined
+    hardwareProject = project
+    return project.info
+  })
 }
 const DEFAULT_MODEL = 'deepseek-flash'
 const DEFAULT_MAX_CONTEXT_TOKENS = 1024_000
@@ -1094,20 +1123,8 @@ function registerIpc(): void {
     return view
   })
 
-  ipcMain.handle('hardware:importZip', async (evt) => {
-    assertTrustedIpcSender(evt)
-    return requestHardwareSetup(async () => {
-      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow!, {
-        title: '导入硬件项目 ZIP',
-        properties: ['openFile'],
-        filters: [{ name: '硬件项目 ZIP', extensions: ['zip'] }],
-      })
-      if (canceled || quitting) return undefined
-      const project = await importHardwareProject(filePaths[0], join(app.getPath('userData'), 'hardware-projects'))
-      hardwareProject = project
-      return project.info
-    })
-  })
+  ipcMain.handle('hardware:importZip', evt => requestHardwareImport(evt, 'zip'))
+  ipcMain.handle('hardware:importDirectory', evt => requestHardwareImport(evt, 'directory'))
 
   ipcMain.handle('hardware:listDockerContexts', async (evt) => {
     assertTrustedIpcSender(evt)
@@ -1118,7 +1135,7 @@ function registerIpc(): void {
   ipcMain.handle('hardware:prepareDocker', async (evt, context: unknown) => {
     assertTrustedIpcSender(evt)
     return requestHardwareSetup(async () => {
-      if (!hardwareProject) throw new Error('请先导入硬件项目 ZIP')
+      if (!hardwareProject) throw new Error('请先导入硬件项目')
       if (typeof context !== 'string' || !context.trim()) throw new Error('请选择 Docker context')
       const profile = await prepareHardwareDocker(hardwareProject, context, startupShutdown.signal)
       startupShutdown.signal.throwIfAborted()

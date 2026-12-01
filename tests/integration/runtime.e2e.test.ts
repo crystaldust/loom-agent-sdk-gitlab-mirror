@@ -250,7 +250,7 @@ afterEach(() => {
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
   it.each([
     ['assistant', '常驻助手'],
-    ['drawing', '项目内绘图'],
+    ['drawing', '业务项目绘图'],
     ['hardware-skill-development', '开发模组技能'],
   ] as const)('uses the scoped action guide in the first model request for %s', async (scene, sceneLabel) => {
     const root = realpathSync(makeTempDir('e2e-electron-action-scope-'))
@@ -261,6 +261,7 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     mkdirSync(workspaceRoot)
     mkdirSync(homeDir)
     const sceneInstructions = loadSceneInstructions(join(example, 'scene-instructions.md'))
+    const projectRestrictions = JSON.stringify(sceneInstructions.project).slice(1, -1)
     const { instructions, allowedHostActions } = exampleKnowledgeOptions(
       loadHostActionGuide(join(example, 'host-actions.md')), scene, sceneInstructions,
     )
@@ -297,7 +298,7 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
         return
       }
       if (prompt === listProjectsPrompt) {
-        sendAnthropicSseText(res, systemText.includes('当前场景不支持项目管理') ? unsupportedText : '项目列表不可用。')
+        sendAnthropicSseText(res, systemText.includes(projectRestrictions) ? unsupportedText : '项目列表不可用。')
         return
       }
       const action = prompt === createPrompt ? create : remove
@@ -374,8 +375,12 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
         expect(domainReference).not.toContain('host-actions.md')
         expect(domainReference).not.toContain('scene-instructions.md')
         if (scene !== 'assistant') {
+          expect(system).toContain(projectRestrictions)
+          expect(system).toContain('列出或删除群衍万象平台项目')
           expect(system).toContain('不要调用工具、询问目标或提交任何宿主动作及成果')
           expect(system).not.toContain('host-action.delete-project')
+        } else {
+          expect(system).not.toContain(projectRestrictions)
         }
         expect(JSON.stringify(received?.messages)).toContain(userText)
       }
@@ -483,15 +488,14 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
             expect(JSON.stringify(requests[0]?.messages)).not.toContain('Arguments:')
             expect(JSON.stringify(requests[0]?.messages)).toContain(JSON.stringify(designArgs).slice(1, -1))
             expect(JSON.stringify(requests[1]?.messages)).toContain(existingDesign.title)
+            expect(JSON.stringify(requests[2]?.messages)).toContain('uav.patrol')
             expect(JSON.stringify(requests[4]?.messages)).toContain('复核后分派维修工单')
             expect(events.filter(event => event.type === 'tool.completed').map(event => [event.toolUseId, event.isError]))
               .toEqual(tools.map(tool => [tool.id, false]))
             expect(result.data).toBeUndefined()
             expect(result.files).toEqual([{ path: designPath, name: 'app-design.json', mimeType: 'application/json' }])
             expect(parseAppDesign(JSON.parse(readFileSync(designPath, 'utf8')))).toEqual(updatedDesign)
-            const restrictions = readDiagramSkillRestrictions(domainKnowledgeDir)
-            expect(restrictions?.['UAV-01.UAV-PATROL.basic.return-to-base']).toBe('unavailable')
-            expect(restrictions?.['UAV-01.UAV-PATROL.business.area-patrol']).toBe('blocked')
+            expect(readDiagramSkillRestrictions(domainKnowledgeDir)).toEqual({})
           } else {
             expect(result.referenceFiles).toEqual([])
             expect(result.data).toEqual(action)

@@ -37,6 +37,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const hardwareDockerContextStatus = document.getElementById('hardwareDockerContextStatus')
   const refreshHardwareDockerContextsBtn = document.getElementById('refreshHardwareDockerContextsBtn')
   const importHardwareZipBtn = document.getElementById('importHardwareZipBtn')
+  const importHardwareDirectoryBtn = document.getElementById('importHardwareDirectoryBtn')
   const prepareHardwareDockerBtn = document.getElementById('prepareHardwareDockerBtn')
   const hardwareProjectInfo = document.getElementById('hardwareProjectInfo')
   const hardwareSetupStatus = document.getElementById('hardwareSetupStatus')
@@ -1244,8 +1245,9 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
   function renderHardwareSetup() {
     hardwareSetup.hidden = !hardwareImportMode
+    const runtime = hardwareProject?.runtimeKind === 'container' ? 'Docker Run' : 'Compose Profile'
     hardwareProjectInfo.textContent = hardwareProject
-      ? `${hardwareProject.name} · ${hardwareProject.profile} · ${hardwareProject.image}`
+      ? `${hardwareProject.name} · ${hardwareProject.profile} · ${runtime} · ${hardwareProject.image}`
       : ''
     const containerLabel = hardwareImportMode ? dockerContainer?.slice(0, 12) : dockerContainer
     const locations = [
@@ -1309,13 +1311,15 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     }
   }
 
-  importHardwareZipBtn.onclick = () => {
-    void setupHardware('正在选择并导入 ZIP…', async () => {
-      const imported = await window.agentChat.importHardwareZip()
+  function importHardware(message, select) {
+    void setupHardware(message, async () => {
+      const imported = await select()
       if (imported) hardwareProject = imported
       hardwareSetupStatus.textContent = imported ? '项目已导入。请确认镜像后准备 Docker。' : ''
     })
   }
+  importHardwareZipBtn.onclick = () => importHardware('正在选择并导入 ZIP…', window.agentChat.importHardwareZip)
+  importHardwareDirectoryBtn.onclick = () => importHardware('正在选择并导入目录…', window.agentChat.importHardwareDirectory)
 
   prepareHardwareDockerBtn.onclick = () => {
     void setupHardware('正在启动容器并检查开发环境…', async () => {
@@ -1342,10 +1346,11 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (newSessionBtn) newSessionBtn.disabled = switchingSession || running
     connectBtn.disabled = switchingSession || running || preparingHardware
     startFromSettingsBtn.disabled = connectBtn.disabled || (hardwareImportMode && !dockerContainer)
-    importHardwareZipBtn.disabled = preparingHardware || Boolean(dockerContainer)
-    hardwareDockerContextSelect.disabled = importHardwareZipBtn.disabled || loadingDockerContexts
+    const hardwareSetupDisabled = preparingHardware || Boolean(dockerContainer)
+    importHardwareZipBtn.disabled = importHardwareDirectoryBtn.disabled = hardwareSetupDisabled
+    hardwareDockerContextSelect.disabled = hardwareSetupDisabled || loadingDockerContexts
     refreshHardwareDockerContextsBtn.disabled = hardwareDockerContextSelect.disabled
-    prepareHardwareDockerBtn.disabled = importHardwareZipBtn.disabled || loadingDockerContexts || !hardwareProject || !hardwareDockerContext
+    prepareHardwareDockerBtn.disabled = hardwareSetupDisabled || loadingDockerContexts || !hardwareProject || !hardwareDockerContext
     userSelect.disabled = addUserBtn.disabled = switchingSession || running
     removeUserBtn.disabled = userSelect.disabled || !currentUserId()
     addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
@@ -2091,7 +2096,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     setDrawerOpen((!hasReadyKey || (hardwareImportMode && !dockerContainer)) && !boot.sessionState)
 
     if (hardwareImportMode && !dockerContainer) {
-      setStatus('请导入硬件项目 ZIP 并准备 Docker', 'idle')
+      setStatus('请导入硬件项目 ZIP 或目录并准备 Docker', 'idle')
     } else if (boot.defaults.mockMode) {
       setStatus('Mock 模式就绪：点击「+ 新建会话」或选择左侧历史', 'idle')
     } else if (boot.defaults.hasSavedApiKey || boot.defaults.hasPresetKey) {

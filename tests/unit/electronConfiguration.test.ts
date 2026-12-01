@@ -67,6 +67,14 @@ async function fixture(
     const sample = readDockerProfile(['--docker', join(exampleDir, 'docker-profile.example.json')])!
     return { ...sample, domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs }
   })
+  const showProjectDialog = vi.fn(async (_window: unknown, options: { properties: string[] }) => {
+    const name = options.properties.includes('openDirectory') ? 'project' : 'project.zip'
+    return { canceled: false, filePaths: [join(dir, name)] }
+  })
+  const showProfileDialog = vi.fn(async (_window: unknown, _options: unknown) => ({ response: 0 }))
+  const importHardwareProject = vi.fn(async (
+    _path: string, _home: string, _source: string, _choose: (profiles: string[]) => Promise<string | undefined>,
+  ): Promise<{ info: typeof hardwareProjectInfo } | undefined> => ({ info: hardwareProjectInfo }))
   const listSkills = vi.fn(async (_options: unknown) => ({ status: 'loaded', skills: [], warnings: [] }))
   const startupExit = Symbol('startup exit')
   const logError = vi.fn()
@@ -94,7 +102,8 @@ async function fixture(
       writeText: (text: string) => { copiedTexts.push(text) },
     },
     dialog: {
-      showOpenDialog: async () => ({ canceled: false, filePaths: [join(dir, 'project.zip')] }),
+      showOpenDialog: showProjectDialog,
+      showMessageBox: showProfileDialog,
     },
     ipcMain: { handle: (channel: string, callback: (...args: any[]) => Promise<any>) => handlers.set(channel, callback) },
     safeStorage: {
@@ -170,9 +179,7 @@ async function fixture(
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
       : name === './docker-profile' ? { readDockerProfile }
-      : name === './hardware-project' ? {
-          importHardwareProject: async () => ({ info: hardwareProjectInfo }),
-        }
+      : name === './hardware-project' ? { importHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
           prepareHardwareDocker,
@@ -213,7 +220,7 @@ async function fixture(
   })
   return {
     dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
-    prepareHardwareDocker, listSkills, saved: () => settings.loadSettings(settingsPath),
+    prepareHardwareDocker, showProjectDialog, showProfileDialog, importHardwareProject, listSkills, saved: () => settings.loadSettings(settingsPath),
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
     getWebContentsListeners: () => webContentsListeners,
@@ -248,7 +255,10 @@ describe('Electron Docker startup failure', () => {
   })
 })
 
-it('keeps imported configuration on a Docker context failure and uses it for the retry and session', async () => {
+it.each([
+  ['hardware:importZip', 'zip', 'openFile', 'project.zip'],
+  ['hardware:importDirectory', 'directory', 'openDirectory', 'project'],
+] as const)('keeps configuration from %s on a Docker context failure and uses it for the retry and session', async (channel, source, property, name) => {
   const create = vi.spyOn(ContainerSessionProxy, 'create').mockResolvedValue({
     sessionId: 'test',
     getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
@@ -263,10 +273,12 @@ it('keeps imported configuration on a Docker context failure and uses it for the
     await expect(f.configure('test')).rejects.toThrow('请先导入项目并准备 Docker 环境')
     await expect(invoke('agent:listSessions')).resolves.toEqual({ sessions: [], nextCursor: null })
     expect(f.historyCalls).toEqual([])
-    await expect(invoke('hardware:prepareDocker')).rejects.toThrow('请先导入硬件项目 ZIP')
+    await expect(invoke('hardware:prepareDocker')).rejects.toThrow('请先导入硬件项目')
 
     await expect(invoke('hardware:listDockerContexts')).resolves.toEqual({ names: ['colima', 'colima-tb3-loom'], current: 'colima' })
-    await expect(invoke('hardware:importZip')).resolves.toEqual(hardwareProjectInfo)
+    await expect(invoke(channel)).resolves.toEqual(hardwareProjectInfo)
+    expect(f.showProjectDialog).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ properties: [property] }))
+    expect(f.importHardwareProject).toHaveBeenCalledWith(join(f.dir, name), join(f.dir, 'hardware-projects'), source, expect.any(Function))
     await expect(invoke('hardware:prepareDocker', 'colima')).rejects.toThrow('SDK Bridge 预检失败')
     expect((await f.bootstrap()).defaults).toMatchObject({
       workspaceRoot: hardwareProjectInfo.workspaceRoot,
@@ -279,7 +291,7 @@ it('keeps imported configuration on a Docker context failure and uses it for the
     })
     expect(f.prepareHardwareDocker.mock.calls.map(([, context]) => context)).toEqual(['colima', 'colima-tb3-loom'])
     expect((await f.bootstrap()).defaults.hardwareDockerContext).toBe('colima-tb3-loom')
-    await expect(invoke('hardware:importZip')).rejects.toThrow('当前窗口无法导入')
+    await expect(invoke(channel)).rejects.toThrow('当前窗口无法导入')
     await expect(f.configure('test', { domainKnowledgeDir: '', skillsDirs: [] })).resolves.toMatchObject({
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',
     })
@@ -292,6 +304,26 @@ it('keeps imported configuration on a Docker context failure and uses it for the
     }))
   } finally {
     create.mockRestore()
+    f.cleanup()
+  }
+})
+
+it('uses the profile selected in the native dialog and leaves the previous project selected when canceled', async () => {
+  const f = await fixture(async () => { throw new Error('Unexpected session') }, { startupArgs: () => ['--docker'] })
+  try {
+    const profiles = ['go2w/dev', 'usv_px4/dev', 'usv_px4/offline']
+    const go2w = { ...hardwareProjectInfo, profile: 'go2w/dev' }
+    f.importHardwareProject.mockImplementation(async (_path, _home, _source, choose) =>
+      await choose(profiles) === 'go2w/dev' ? { info: go2w } : undefined)
+    const selectDirectory = () => f.handlers.get('hardware:importDirectory')!(f.trustedEvent)
+    await expect(selectDirectory()).resolves.toEqual(go2w)
+    expect(f.showProfileDialog).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      buttons: [...profiles, '取消'], cancelId: profiles.length,
+    }))
+    f.showProfileDialog.mockResolvedValueOnce({ response: profiles.length })
+    await expect(selectDirectory()).resolves.toBeUndefined()
+    expect((await f.bootstrap()).defaults.hardwareProject).toEqual(go2w)
+  } finally {
     f.cleanup()
   }
 })

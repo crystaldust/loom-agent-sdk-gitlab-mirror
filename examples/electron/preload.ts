@@ -18,6 +18,7 @@ import type {
 contextBridge.exposeInMainWorld('agentChat', {
   bootstrap: () => ipcRenderer.invoke('agent:bootstrap'),
   importHardwareZip: (): Promise<HardwareProjectInfo | undefined> => ipcRenderer.invoke('hardware:importZip'),
+  importHardwareDirectory: (): Promise<HardwareProjectInfo | undefined> => ipcRenderer.invoke('hardware:importDirectory'),
   listHardwareDockerContexts: (): Promise<{ names: string[]; current?: string }> =>
     ipcRenderer.invoke('hardware:listDockerContexts'),
   prepareHardwareDocker: (context: string): Promise<{ containerId: string; context: string }> =>

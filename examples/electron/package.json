@@ -4,6 +4,10 @@
   "private": true,
   "description": "Minimal Electron desktop chat app integrating @loom/agent-sdk",
   "main": "dist/main.js",
+  "allowScripts": {
+    "electron@35.7.5": true,
+    "esbuild@0.28.2": true
+  },
   "scripts": {
     "build:ts": "tsc -p tsconfig.json",
     "build": "npm run build:ts && esbuild diagram-renderer.tsx renderer.js --bundle --minify --platform=browser --outdir=dist && node -e \"require('fs').copyFileSync('index.html','dist/index.html')\"",
@@ -39,5 +43,10 @@
     "electron": "^35.0.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "extract-zip@2.0.1": {
+      "yauzl": "$yauzl"
+    }
   }
 }

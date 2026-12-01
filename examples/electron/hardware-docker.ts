@@ -51,6 +51,7 @@ function bindArgument(source: string, target: string, readOnly: boolean) {
 
 async function prepareProjectDocker(project: HardwareProject, signal?: AbortSignal): Promise<DockerProfile> {
   const { workspaceRoot, workingDirectory, domainKnowledgeDir, skillsDirs } = project.info
+  const run = project.runOptions
   const root = await realpath(project.root)
   const hostStateDir = join(root, 'state')
   const mounts = [
@@ -59,6 +60,12 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
     ...project.artifacts.map(({ source, target }) => ({ hostPath: source, containerPath: target, readOnly: true })),
   ]
   const sdkMounts = getContainerMountSpecs({ targetArch: 'x64', hostStateDir })
+  const mountTargets = [...mounts.map(mount => mount.containerPath), ...sdkMounts.map(mount => mount.target)]
+  for (const [index, target] of mountTargets.entries()) {
+    const overlap = mountTargets.slice(0, index).find(other =>
+      target === other || target.startsWith(other + '/') || other.startsWith(target + '/'))
+    if (overlap) throw new Error(`容器挂载目标重叠：${overlap} 和 ${target}`)
+  }
   const image = await docker(['image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}', '--', project.info.image], signal)
     .catch((error: Error) => { throw new Error(`读取本地镜像 ${project.info.image} 失败：${error.message}`, { cause: error }) })
   const [imageId, platform] = image.split(' ')
@@ -66,9 +73,10 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
     throw new Error(`镜像 ${project.info.image} 须为 linux/amd64，检测到 ${platform || '未知架构'}`)
   }
   const owner = createHash('sha256').update(JSON.stringify({ root, imageId, sdkMounts })).digest('hex')
-  const containerName = `loom-hardware-${owner.slice(0, 24)}`
+  const containerName = `${run?.name ?? 'loom-hardware'}-${owner.slice(0, 24)}`
   const outputDir = posix.join(workspaceRoot, 'delivery')
   const environment = {
+    ...run?.environment,
     SDK_ROOT: workingDirectory,
     QYWX_DIR: posix.join(workingDirectory, '.qywx'),
     QYWX_WORKSPACE: workspaceRoot,
@@ -87,15 +95,17 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
       if (running !== 'true') await docker(['container', 'start', containerName], signal)
     } else {
       const args = ['container', 'run', '--detach', '--init', '--name', containerName, '--pull=never',
-        '--platform', 'linux/amd64', '--network', 'none', '--cap-drop', 'ALL',
+        '--platform', 'linux/amd64', '--network', run?.network ?? 'none', '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges', '--label', `${OWNER_LABEL}=${owner}`,
         '--user', `${process.getuid?.() || 1000}:${process.getgid?.() ?? 1000}`,
-        '--env', 'HOME=/tmp', '--workdir', workingDirectory,
-        '--entrypoint', '/bin/sleep']
+        '--env', 'HOME=/tmp', '--workdir', workingDirectory]
+      if (run?.ipc) args.push('--ipc', run.ipc)
+      if (run?.command) args.push('--interactive', '--tty')
+      else args.push('--entrypoint', '/bin/sleep')
       for (const [key, value] of Object.entries(environment)) args.push('--env', `${key}=${value}`)
       for (const mount of mounts) args.push(...bindArgument(mount.hostPath, mount.containerPath, mount.readOnly))
       for (const mount of sdkMounts) args.push(...bindArgument(mount.source, mount.target, mount.readOnly))
-      created = await docker([...args, imageId, 'infinity'], signal)
+      created = await docker([...args, imageId, ...(run?.command ?? ['infinity'])], signal)
     }
 
     const profile: DockerProfile = {

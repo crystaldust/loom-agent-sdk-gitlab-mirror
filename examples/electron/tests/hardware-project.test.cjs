@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { mkdtemp, mkdir, readFile, readdir, rm, writeFile } = require('node:fs/promises')
+const { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
-const { join } = require('node:path')
+const { dirname, join } = require('node:path')
 const { test } = require('node:test')
 const { gzipSync } = require('node:zlib')
 const tar = require('tar-stream')
@@ -60,15 +60,16 @@ async function artifactArchive(headers) {
   return gzipSync(Buffer.concat(chunks))
 }
 
-function projectZip(artifact, sha256 = createHash('sha256').update(artifact).digest('hex')) {
+function projectFiles(artifact, sha256 = createHash('sha256').update(artifact).digest('hex')) {
   const bundle = 'wrapper/bundle/'
   const profile = 'code/.qywx/products/tb3/profiles/sim/'
   const development = bundle + 'code/.qywx/development/'
-  return zipFile([
+  return [
     [bundle + 'release-manifest.json', JSON.stringify({
       id: 'test', qywxDir: 'code/.qywx', artifacts: [{ id: 'nav', manifest: 'artifacts/artifact.json' }],
     })],
     [bundle + 'code/.qywx/qywx.yaml', 'apiVersion: qywx/v1.2.1\nname: Test hardware\nvariables:\n  ROS_SETUP: /opt/ros/jazzy/setup.bash\nworkspace:\n  placement:\n    target: ${QYWX_WORKSPACE}/src/code\n'],
+    [bundle + 'code/project.txt', 'original source'],
     [bundle + profile + 'profile.yaml', 'runtime:\n  kind: compose\n  workspace: /ros2_ws\n  file: ${SOURCE_DIR}/compose.yaml\nartifacts:\n  - id: nav\n    target: /opt/nav\n    delivery: mount\n    read_only: true\n'],
     [bundle + profile + 'compose.yaml', 'services:\n  robot:\n    image: test/jazzy:1\n    privileged: true\n    network_mode: host\n'],
     [development + 'catalog.yaml', 'catalogs:\n  - path: common/catalog.yaml\n  - path: navigation/catalog.yaml\n'],
@@ -82,7 +83,15 @@ function projectZip(artifact, sha256 = createHash('sha256').update(artifact).dig
     })],
     [bundle + 'artifacts/install.tgz', artifact],
     ['wrapper/agent-prompt.md', '# Agent Prompt\n\n## 用户提示\n\n```text\n测试任务\n```\n'],
-  ])
+  ]
+}
+
+async function writeProjectDirectory(directory, files) {
+  for (const [name, data] of files) {
+    const path = join(directory, name)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, data)
+  }
 }
 
 async function temp(t) {
@@ -95,10 +104,10 @@ test('resolves the QYWX profile and declared skill directories, materializes the
   const directory = await temp(t)
   const zip = join(directory, 'fixture.zip')
   const home = join(directory, 'projects')
-  await writeFile(zip, projectZip(await artifactArchive({ name: 'install/plugin', type: 'file' })))
+  await writeFile(zip, zipFile(projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' }))))
   const project = await importHardwareProject(zip, home)
   assert.deepEqual(project.info, {
-    name: 'Test hardware', profile: 'tb3/sim', image: 'test/jazzy:1', exampleTask: '测试任务',
+    name: 'Test hardware', profile: 'tb3/sim', runtimeKind: 'compose', image: 'test/jazzy:1', exampleTask: '测试任务',
     workspaceRoot: '/ros2_ws',
     workingDirectory: '/ros2_ws/src/code',
     domainKnowledgeDir: '/qywx-bundle/code/.qywx',
@@ -114,11 +123,113 @@ test('resolves the QYWX profile and declared skill directories, materializes the
   assert.deepEqual(await readdir(home), [project.id])
 })
 
+test('imports an unpacked project with the same Docker settings and keeps edits when the source is unchanged', async t => {
+  const directory = await temp(t)
+  const source = join(directory, 'unpacked')
+  const home = join(directory, 'projects')
+  const zip = join(directory, 'fixture.zip')
+  const files = projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' }))
+  await writeProjectDirectory(source, files)
+  await symlink(directory, join(source, 'wrapper/local-build'), 'junction')
+  await writeFile(zip, zipFile(files))
+  const fromZip = await importHardwareProject(zip, home)
+  const project = await importHardwareProject(source, home, 'directory')
+  assert.deepEqual(project.info, fromZip.info)
+  assert.equal(project.setupScript, fromZip.setupScript)
+  assert.deepEqual(await readdir(join(project.root, 'source/wrapper')), ['agent-prompt.md', 'bundle'])
+  assert.equal(await readFile(join(project.artifacts[0].source, 'plugin'), 'utf8'), 'artifact content')
+  assert.equal(await readFile(join(project.root, 'workspace/.qywx-import/agent-prompt.md'), 'utf8'), files.at(-1)[1])
+
+  const original = join(source, 'wrapper/bundle/code/project.txt')
+  const edit = join(project.root, 'workspace/src/code/project.txt')
+  await writeFile(edit, 'local change')
+  assert.deepEqual(await importHardwareProject(source, home, 'directory'), project)
+  assert.equal(await readFile(original, 'utf8'), 'original source')
+  assert.equal(await readFile(edit, 'utf8'), 'local change')
+
+  await writeFile(original, 'new project revision')
+  const revised = await importHardwareProject(source, home, 'directory')
+  assert.notEqual(revised.id, project.id)
+  assert.equal(await readFile(join(revised.root, 'workspace/src/code/project.txt'), 'utf8'), 'new project revision')
+  assert.equal(await readFile(edit, 'utf8'), 'local change')
+
+  const bundle = await importHardwareProject(join(source, 'wrapper/bundle'), home, 'directory')
+  assert.deepEqual(bundle.info, { ...project.info, exampleTask: undefined })
+})
+
+test('rejects links in a project directory without publishing an import', async t => {
+  const directory = await temp(t)
+  const source = join(directory, 'unpacked')
+  const home = join(directory, 'projects')
+  const outside = join(directory, 'outside')
+  await writeProjectDirectory(source, projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' })))
+  await mkdir(outside)
+  await symlink(outside, join(source, 'wrapper/bundle/linked'), 'junction')
+  await assert.rejects(importHardwareProject(source, home, 'directory'), /只支持普通文件和目录/)
+  assert.deepEqual(await readdir(home), [])
+})
+
+test('selects a direct container profile and keeps its root workspace separate from other profiles', async t => {
+  const directory = await temp(t)
+  const source = join(directory, 'unpacked')
+  const home = join(directory, 'projects')
+  const files = projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' }))
+    .filter(([name]) => !name.includes('/products/') && !name.endsWith('/development/catalog.yaml'))
+  const sdk = files.find(([name]) => name.endsWith('/qywx.yaml'))
+  sdk[1] = sdk[1].replace('${QYWX_WORKSPACE}/src/code', '${QYWX_WORKSPACE}')
+  const products = 'wrapper/bundle/code/.qywx/products/'
+  const dev = 'runtime:\n  kind: container\n  image: agent_platform:dev\n  workspace: /workspace\n'
+  files.push(
+    [products + 'go2w/profiles/dev/profile.yaml', dev + [
+      '  container:',
+      '    name: agent_platform_go2w_dev',
+      '    network: host',
+      '    ipc: host',
+      '    environment:',
+      '      GO2W_NET_IFACE: "test0"',
+      '    mounts: []',
+      '    command: ["/bin/bash"]',
+      'build:',
+      '  command: ["./build_go2w.sh"]',
+    ].join('\n')],
+    [products + 'usv_px4/profiles/offline/profile.yaml', dev +
+      'artifacts:\n  - id: nav\n    target: /opt/agent_platform\n    delivery: mount\n    read_only: true\n'],
+  )
+  await writeProjectDirectory(source, files)
+
+  const canceled = await importHardwareProject(source, home, 'directory', async names => {
+    assert.deepEqual(names, ['go2w/dev', 'usv_px4/offline'])
+    return undefined
+  })
+  assert.equal(canceled, undefined)
+  assert.deepEqual(await readdir(home), [])
+
+  const project = await importHardwareProject(source, home, 'directory', async () => 'go2w/dev')
+  assert.equal(project.info.runtimeKind, 'container')
+  assert.equal(project.info.profile, 'go2w/dev')
+  assert.equal(project.info.image, 'agent_platform:dev')
+  assert.equal(project.info.workspaceRoot, '/workspace')
+  assert.equal(project.info.workingDirectory, '/workspace')
+  assert.deepEqual(project.runOptions, {
+    name: 'agent_platform_go2w_dev', network: 'host', ipc: 'host',
+    environment: { GO2W_NET_IFACE: 'test0' }, mounts: [], command: ['/bin/bash'],
+  })
+  assert(project.info.skillsDirs.includes('/qywx-bundle/code/.qywx/development/common'))
+  assert.equal(await readFile(join(project.root, 'workspace/project.txt'), 'utf8'), 'original source')
+  await writeFile(join(project.root, 'workspace/project.txt'), 'go2w edit')
+  assert.equal((await importHardwareProject(source, home, 'directory', async () => 'go2w/dev')).root, project.root)
+
+  const offline = await importHardwareProject(source, home, 'directory', async () => 'usv_px4/offline')
+  assert.notEqual(offline.id, project.id)
+  assert.equal(offline.artifacts[0].target, '/opt/agent_platform')
+  assert.equal(await readFile(join(offline.root, 'workspace/project.txt'), 'utf8'), 'original source')
+})
+
 test('rejects an artifact digest mismatch without publishing the project', async t => {
   const directory = await temp(t)
   const zip = join(directory, 'fixture.zip')
   const home = join(directory, 'projects')
-  await writeFile(zip, projectZip(await artifactArchive({ name: 'install/plugin', type: 'file' }), '0'.repeat(64)))
+  await writeFile(zip, zipFile(projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' }), '0'.repeat(64))))
   await assert.rejects(importHardwareProject(zip, home), /Artifact SHA-256/)
   assert.deepEqual(await readdir(home), [])
 })

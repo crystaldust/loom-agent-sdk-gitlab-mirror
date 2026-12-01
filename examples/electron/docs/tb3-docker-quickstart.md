@@ -12,15 +12,15 @@ npm install --no-save --package-lock=false /path/to/loom-agent-sdk.tgz
 
 已有开发容器时按下一节连接。第一次从甲方交付展开工作区时，直接进入[首次准备 TB3 工作区](#首次准备-tb3-工作区)。
 
-## 导入 TB3 ZIP
+## 导入 TB3 项目
 
-ZIP 导入使用项目的 `release-manifest.json`、`.qywx/qywx.yaml` 和唯一的 Compose Profile。对于 `nav2-jazzy-1.3.14-qywx-example.zip`，Profile 为 `tb3/sim`，镜像以实际的 `compose.yaml` 为准。此示例的 `tb3_nav2` Artifact 只提供演示节点清单，业务镜像提供真实开发依赖。
+ZIP 和已解压目录都通过项目的 `release-manifest.json`、`.qywx/qywx.yaml` 和唯一的 Compose Profile 导入。对于 `nav2-jazzy-1.3.14-qywx-example.zip`，Profile 为 `tb3/sim`，镜像以实际的 `compose.yaml` 为准。此示例的 `tb3_nav2` Artifact 只提供演示节点清单，业务镜像提供真实开发依赖。
 
 ```bash
 npm run start:docker
 ```
 
-在配置中点击「导入硬件项目 ZIP」，确认自动回填的目录，然后选择 Docker context 并点击「准备 Docker」。TB3 的领域知识来自容器内的 `/qywx-bundle/tb3_qywx/.qywx`，技能目录由其中的 `development/catalog.yaml` 推导。ZIP 导入的工作区每轮有 30 分钟执行预算。启动会话后，输入框会载入包内的直线规划器示例任务。运行构建和单测时，在任务末尾要求相应的 Bash 调用显式设置 `timeout: 300000`（5 分钟）。只验证开发时可以把仿真留到后续验收。 [导入结构与工作区说明](../README.md#4-导入硬件-zip-并准备-docker)
+在配置中点击「导入硬件项目 ZIP」或「导入项目目录」，确认自动回填的目录，然后选择 Docker context 并点击「准备 Docker」。TB3 的领域知识来自容器内的 `/qywx-bundle/tb3_qywx/.qywx`，技能目录由其中的 `development/catalog.yaml` 推导。导入的工作区每轮有 30 分钟执行预算。导入包含示例任务的目录或 ZIP 后，启动会话时输入框会载入直线规划器示例任务。运行构建和单测时，在任务末尾要求相应的 Bash 调用显式设置 `timeout: 300000`（5 分钟）。只验证开发时可以把仿真留到后续验收。 [导入结构与工作区说明](../README.md#4-导入硬件项目并准备-docker)
 
 ## 连接已有开发容器
 
