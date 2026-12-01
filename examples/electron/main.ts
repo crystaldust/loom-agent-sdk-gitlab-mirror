@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -25,13 +25,15 @@ import {
 } from '@loom/agent-sdk'
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
-import { APP_DESIGN_SKILL, parseAppDesign } from './app-design'
-import { readDiagramSkillRestrictions } from './diagram-availability'
+import { APP_DESIGN_SKILL } from './app-design'
+import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
+import { DrawingRun } from './drawing-run'
+import { completeDrawingResult, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission, workspaceDesignStat } from './drawing-result'
 import { ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
-import { dialogActionSchema, projectLocatorSchema, readHostActionResult, type HostActionResult } from './host-actions'
+import { dialogActionSchema, projectLocatorSchema, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
 import { exampleKnowledgeOptions, loadHostActionGuide, loadSceneInstructions, type ExampleScene } from './platform-knowledge'
-import { mockAppDesign, mockDiagramResult, mockDrawingClarificationAnswer, mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt } from './diagram-mock'
+import { mockDesignToolIdPrefix, mockDrawingTurn, mockMessageText } from './diagram-mock'
 import { checkDiagramDemo } from './diagram-smoke'
 import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-navigation-mock'
 import { checkProjectNavigation } from './project-navigation-smoke'
@@ -56,6 +58,7 @@ interface ChatRecord {
   role: 'user' | 'assistant' | 'system' | 'thinking'
   text: string
   timestamp?: number
+  thinkingFinishedAt?: number
   runId?: string
   status?: string
   toolActivity?: ToolActivity
@@ -109,6 +112,9 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
   designPath?: string
+  projectDesign?: ProjectDesignStore
+  drawingRun?: DrawingRun
+  drawingError?: string
   designSave?: { runId: string; toolUseId: string; succeeded?: boolean }
   toolActivity: ToolActivityTracker
   runBudget?: RunBudget
@@ -188,9 +194,6 @@ function assistantDomainKnowledgeDir(configured?: string): string {
     ? directory : bundledDomainKnowledgeDir
 }
 const mockOutlineToolIdPrefix = 'mock_demo_outline_'
-const mockDesignToolIdPrefix = 'mock_app_design_'
-const mockDesignFileToolIdPrefix = 'mock_design_file_'
-const mockDesignQuestionToolIdPrefix = 'mock_design_question_'
 const drawingSessionIdPattern = /^drawing-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const smokeDirectory = smokeMode ? process.env.LOOM_ELECTRON_SMOKE_DIR : undefined
 if (smokeMode && !smokeDirectory) {
@@ -224,12 +227,6 @@ function mockSystemText(system: unknown): string {
     .filter(block => block.type === 'text' && typeof block.text === 'string')
     .map(block => block.text!)
     .join('\n\n')
-}
-
-function mockMessageText(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return JSON.stringify(content ?? '').slice(0, 120)
-  return content.filter(block => block?.type === 'text' && typeof block.text === 'string').at(-1)?.text ?? ''
 }
 
 async function ensureMockSseServer(): Promise<string> {
@@ -375,12 +372,6 @@ async function ensureMockSseServer(): Promise<string> {
         const diagramResult = blocks?.find(
           block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignToolIdPrefix),
         )
-        const designFileResult = blocks?.find(
-          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignFileToolIdPrefix),
-        )
-        const designQuestionResult = blocks?.find(
-          block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignQuestionToolIdPrefix),
-        )
         const projectActionResult = blocks?.find(
           block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockProjectToolIdPrefix),
         )
@@ -410,77 +401,16 @@ async function ensureMockSseServer(): Promise<string> {
             return
           }
         }
-        const workspace = /^[ \t]*(?:- )?(?:Primary working directory|Working directory|CWD): (.+)$/mi.exec(systemText)?.[1]
-        const designPath = workspace && join(realpathSync(workspace), 'app-design.json')
-        const drawingSkillStart = textPreview.indexOf(`<invoked_skill name="${APP_DESIGN_SKILL}"`)
-        const explicitDesign = drawingSkillStart >= 0
-        const drawingSkill = explicitDesign ? textPreview.slice(drawingSkillStart).split('</invoked_skill>', 1)[0] : ''
-        if (explicitDesign && (!designPath || !drawingSkill.includes(JSON.stringify({ designPath })))) {
-          sendTextDelta('Mock 绘图需要宿主在 Skill 参数中提供当前设计文件路径。')
+        const drawing = mockDrawingTurn({
+          text: textPreview, systemText, messages, blocks, tools: body.tools, submitted: Boolean(diagramResult),
+          probeProjectRoot: smokeMode ? projectDesignRoot : undefined,
+        })
+        if (drawing) {
+          if (drawing.text) sendTextDelta(drawing.text)
           sendEvt('content_block_stop', { index: 0 })
-          finish('end_turn')
+          if (drawing.tool) sendToolUse(1, drawing.tool.id, drawing.tool.name, drawing.tool.input)
+          finish(drawing.tool ? 'tool_use' : 'end_turn')
           return
-        }
-        if (explicitDesign && textPreview.includes(mockDrawingClarificationPrompt)) {
-          sendEvt('content_block_stop', { index: 0 })
-          sendToolUse(1, mockDesignQuestionToolIdPrefix + randomUUID(), 'AskUserQuestion', { questions: [{
-            header: '派单方式',
-            question: '报修信息完整后，应该直接派单还是先确认？',
-            multiSelect: false,
-            options: [
-              { label: mockDrawingClarificationAnswer, description: '信息完整后直接派单' },
-              { label: '稍后确定', description: '暂缓设计，等确认派单方式后再继续' },
-            ],
-          }] })
-          finish('tool_use')
-          return
-        }
-        if (designQuestionResult && (designQuestionResult.is_error
-          || !JSON.stringify(designQuestionResult.content ?? '').includes(mockDrawingClarificationAnswer))) {
-          sendTextDelta('确定派单方式后再继续生成设计。')
-          sendEvt('content_block_stop', { index: 0 })
-          finish('end_turn')
-          return
-        }
-        // Exercise the same file tools that the real drawing skill calls.
-        if (!diagramResult && designPath && (explicitDesign || designQuestionResult || designFileResult)) {
-          const stage = designFileResult?.tool_use_id?.slice(mockDesignFileToolIdPrefix.length).split('_', 1)[0]
-          if (designFileResult?.is_error && !(stage === 'read' && !lstatSync(designPath, { throwIfNoEntry: false }))) {
-            sendTextDelta('应用设计文件操作失败。')
-            sendEvt('content_block_stop', { index: 0 })
-            finish('end_turn')
-            return
-          }
-          const fileRef = { path: designPath, name: 'app-design.json', mimeType: 'application/json' }
-          sendTextDelta('正在处理工作区设计文件。')
-          sendEvt('content_block_stop', { index: 0 })
-          if (stage === 'read') {
-            sendToolUse(1, mockDesignFileToolIdPrefix + 'write_' + randomUUID(), 'Write', {
-              file_path: designPath, content: JSON.stringify(mockAppDesign),
-            })
-          } else if (stage === 'edit-read') {
-            sendToolUse(1, mockDesignFileToolIdPrefix + 'edit_' + randomUUID(), 'Edit', {
-              file_path: designPath, old_string: '"label":"分派维修工单"', new_string: `"label":"${mockDrawingEditLabel}"`,
-            })
-          } else if (stage === 'verify') {
-            sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { files: [fileRef] })
-          } else {
-            const readStage = stage === 'write' || stage === 'edit' ? 'verify'
-              : textPreview.includes(mockDrawingEditPrompt) ? 'edit-read' : 'read'
-            sendToolUse(1, mockDesignFileToolIdPrefix + readStage + '_' + randomUUID(), 'Read', { file_path: designPath })
-          }
-          finish('tool_use')
-          return
-        }
-        if (!diagramResult && body.tools?.some(tool => tool.name === 'submit_result')) {
-          const design = mockDiagramResult(textPreview)
-          if (design) {
-            sendTextDelta(`正在整理「${design.title}」的流程和技能。`)
-            sendEvt('content_block_stop', { index: 0 })
-            sendToolUse(1, mockDesignToolIdPrefix + randomUUID(), 'submit_result', { data: design })
-            finish('tool_use')
-            return
-          }
         }
         if (!outlineResult && textPreview.trim() === '用 demo-outline 技能生成交付检查提纲'
           && body.tools?.some(tool => tool.name === 'Skill')) {
@@ -530,37 +460,15 @@ function stopRunBudget(chat: NonNullable<typeof liveChat>): void {
   chat.runBudget = undefined
 }
 
-function workspaceDesignStat(path: string) {
-  if (realpathSync(dirname(path)) !== dirname(path)) throw new Error('设计工作区路径已变化')
-  const info = lstatSync(path, { throwIfNoEntry: false })
-  if (info && (!info.isFile() || realpathSync(path) !== path)) {
-    throw new Error('app-design.json 必须是当前工作区内的普通文件')
-  }
-  return info
+function projectDesignRoot(): string {
+  return join(realpathSync(app.getPath('userData')), 'project-designs')
 }
 
-function readWorkspaceDesign(path: string, knowledgeDir?: string, requireV2 = false): StoredDiagram | undefined {
-  const info = workspaceDesignStat(path)
-  if (!info) return
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const opened = fstatSync(fd)
-    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) {
-      throw new Error('app-design.json 在读取前已变化')
-    }
-    const data = JSON.parse(readFileSync(fd, 'utf8'))
-    if (requireV2 && data?.schemaVersion !== 2) throw new Error('本轮设计文件须使用 app-design v2')
-    return buildStoredDiagram(data, knowledgeDir)
-  } finally {
-    closeSync(fd)
-  }
-}
-
-function buildStoredDiagram(data: unknown, knowledgeDir?: string): StoredDiagram {
-  return {
-    data: parseAppDesign(data),
-    skillRestrictions: knowledgeDir ? readDiagramSkillRestrictions(knowledgeDir) : undefined,
-  }
+function projectDesignStore(workspace: string, userId?: string): ProjectDesignStore {
+  return new ProjectDesignStore(
+    projectDesignDirectory(projectDesignRoot(), workspace, userId),
+    join(workspace, 'app-design.json'),
+  )
 }
 
 async function persistedDrawingWorkspace(sessionId: string, userId?: string): Promise<string> {
@@ -574,20 +482,43 @@ async function persistedDrawingWorkspace(sessionId: string, userId?: string): Pr
   throw new Error('找不到该项目绘图会话的工作区')
 }
 
-function prepareDrawingInput(input: RunInput): RunInput {
+function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>): RunInput {
   const skillName = typeof input.skill === 'string' ? input.skill : input.skill?.name
-  const chat = liveChat
-  if (chat?.scene !== 'drawing' && skillName?.trim() !== APP_DESIGN_SKILL) return input
+  if (chat.scene !== 'drawing' && skillName?.trim() !== APP_DESIGN_SKILL) return input
   if (dockerMode) throw new Error('项目绘图仅支持本机工作区')
-  if (!chat?.designPath || manager.getSession() !== chat.session) throw new Error('当前会话没有可用的设计工作区')
+  if (!chat.designPath || manager.getSession() !== chat.session) throw new Error('当前会话没有可用的设计工作区')
+  if (chat.projectDesign) {
+    const workspace = dirname(chat.designPath)
+    if (realpathSync(workspace) !== workspace) throw new Error('绘图工作区路径已变化')
+    const drawing = new DrawingRun(chat.projectDesign, workspace)
+    chat.drawingRun = drawing
+    const { currentDesignPath, proposalPath } = drawing
+    return { ...input, skill: { name: APP_DESIGN_SKILL,
+      args: JSON.stringify({ currentDesignPath, proposalPath, previousSaveError: chat.drawingError }) } }
+  }
   workspaceDesignStat(chat.designPath)
   return { ...input, skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: chat.designPath }) } }
 }
 
-async function runWithBudget<Result>(submit: (session: AgentSession) => Promise<Result>): Promise<Result> {
+function finishDrawingRun(chat: NonNullable<typeof liveChat>): void {
+  const drawing = chat.drawingRun
+  chat.drawingRun = undefined
+  try {
+    drawing?.dispose()
+  } catch (error) {
+    console.warn('ELECTRON_DRAWING_CLEANUP_FAILED:', (error as NodeJS.ErrnoException).code ?? 'cleanup failed')
+  }
+}
+
+async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSession, input: RunInput) => Promise<Result>): Promise<Result> {
   const session = requireSession()
   const chat = liveChat
-  if (!chat || chat.session !== session || chat.runBudget || session.getState().activeRun) return submit(session)
+  if (!chat || chat.session !== session) throw new Error('当前会话尚未就绪')
+  if (chat.runBudget || session.getState().activeRun) {
+    if (chat.projectDesign) throw new Error('当前绘图仍在进行，请等待本轮结束')
+    return submit(session, prepareDrawingInput(input, chat))
+  }
+  const prepared = prepareDrawingInput(input, chat)
   const budget = new RunBudget(executionBudgetMs(), () => {
     if (liveChat !== chat || chat.runBudget !== budget) return
     void session.cancel().then(async ({ confirmed }) => {
@@ -596,17 +527,45 @@ async function runWithBudget<Result>(submit: (session: AgentSession) => Promise<
   })
   chat.runBudget = budget
   try {
-    return await submit(session)
+    return await submit(session, prepared)
   } catch (error) {
-    if (chat.runBudget === budget) stopRunBudget(chat)
+    if (chat.runBudget === budget) {
+      stopRunBudget(chat)
+      finishDrawingRun(chat)
+    }
     throw error
   }
 }
 
 function forwardEventToRenderer(event: AgentEvent): void {
   if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
-  const { designPath } = liveChat
-  if (designPath && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
+  let uiSource: AgentEvent = event
+  const { designPath, projectDesign, drawingRun } = liveChat
+  if (drawingRun && event.type === 'run.state' && event.status === 'started') drawingRun.runId ??= event.runId
+  if (projectDesign && event.type === 'interaction.requested') {
+    if (event.interaction.kind === 'approval') {
+      // 绘图工具可以读取当前设计。拒绝额外的 Bash 和正式目录写入审批。
+      const chat = liveChat
+      const { session } = chat
+      void session.respond({
+        kind: 'approval', interactionId: event.interaction.interactionId, decision: 'deny',
+        reason: '项目绘图通过 submit_result 交付，正式版本由宿主保存',
+      }).catch(async () => {
+        if (liveChat !== chat || session.getState().activeRun?.runId !== event.runId) return
+        console.warn('ELECTRON_DRAWING_APPROVAL_DENY_FAILED')
+        const { confirmed } = await session.cancel()
+        if (!confirmed && liveChat === chat) await session.dispose()
+      }).catch(() => console.warn('ELECTRON_DRAWING_APPROVAL_CLEANUP_FAILED'))
+      return
+    }
+    if (drawingRun?.runId === event.runId) {
+      uiSource = { ...event, interaction: drawingRun.captureQuestion(event.interaction) }
+    }
+  }
+  if (drawingRun && event.type === 'interaction.resolved' && drawingRun.runId === event.runId) {
+    drawingRun.resolve(event.interactionId, event.resolution)
+  }
+  if (!projectDesign && designPath && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
     && typeof event.input.file_path === 'string'
     && resolve(dirname(designPath), event.input.file_path) === designPath) {
     liveChat.designSave = { runId: event.runId, toolUseId: event.toolUseId }
@@ -637,8 +596,12 @@ function forwardEventToRenderer(event: AgentEvent): void {
     const { blockId: id, runId } = event
     const completed = event.type === 'thinking.completed'
     if (completed || event.delta) {
-      const text = completed ? event.text : (liveChat.history.get(id)?.text ?? '') + event.delta
-      liveChat.history.set(id, { id, role: 'thinking', text, runId, status: completed ? 'completed' : 'streaming' })
+      const previous = liveChat.history.get(id)
+      const text = completed ? event.text : (previous?.text ?? '') + event.delta
+      liveChat.history.set(id, {
+        id, role: 'thinking', text, runId, status: completed ? 'completed' : 'streaming',
+        timestamp: previous?.timestamp ?? event.timestamp,
+      })
     }
   } else if (event.type === 'thinking.discarded') {
     for (const id of event.blockIds) liveChat.history.delete(id)
@@ -662,55 +625,45 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
   } else if (event.type === 'run.completed') {
     for (const [id, record] of liveChat.history) {
-      if (record.runId === event.runId && record.role === 'thinking' && record.status === 'streaming') {
-        liveChat.history.delete(id)
-      }
+      if (record.runId !== event.runId || record.role !== 'thinking') continue
+      if (record.status === 'streaming') liveChat.history.delete(id)
+      else record.thinkingFinishedAt = event.timestamp
     }
     if (liveChat.runBudget?.exceeded) {
       executionBudgetMessage = `本轮执行达到 ${executionBudgetMs() / 1_000} 秒预算，已停止。`
     }
     stopRunBudget(liveChat)
     liveChat.streamingTimestamps.clear()
-    const { data, files, invokedSkills, status } = event.result
-    const designData = data && typeof data === 'object' && 'kind' in data && data.kind === 'app-design'
-    const designSave = liveChat.designSave?.runId === event.runId ? liveChat.designSave : undefined
-    if (designSave) liveChat.designSave = undefined
-    const invokedDesign = invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)
-    const fileDesign = designPath !== undefined && invokedDesign && (files.length > 0 || designSave || designData)
-    const structuredDesign = designData && (!dockerProfile || invokedDesign)
-    hostActions = status === 'completed' && !fileDesign ? readHostActionResult(data, liveChat.allowedHostActions) : undefined
-    if (hostActions) {
-      const id = `ui-action-${event.runId}`
-      liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, hostActions })
-      const { persistence } = liveChat.session.getState()
-      if (persistence && persistence.mode !== 'disabled') {
-        resultHistory.save(event.sessionId, liveChat.userId, event.runId, { hostActions })
-      }
-    } else if (status === 'completed' && (fileDesign || structuredDesign)) {
+    const legacySave = liveChat.designSave?.runId === event.runId ? liveChat.designSave : undefined
+    if (legacySave) liveChat.designSave = undefined
+    const { status, data, files } = event.result
+    if (status === 'completed' && (data !== undefined || files.length || legacySave)) {
       try {
         const state = liveChat.session.getState()
         const knowledgeDir = !dockerProfile && state.domainKnowledge?.status !== 'error' ? state.domainKnowledge?.directory : undefined
-        if (fileDesign) {
-          if (files.length !== 1 || files[0]?.path !== designPath) {
-            throw new Error('本轮未交付当前工作区的 app-design.json')
+        const drawing = completeDrawingResult(event, liveChat, { legacySave, docker: Boolean(dockerProfile), knowledgeDir })
+        if (drawing && 'hostActions' in drawing) {
+          hostActions = drawing.hostActions
+          const id = `ui-action-${event.runId}`
+          liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, hostActions })
+          if (state.persistence && state.persistence.mode !== 'disabled') {
+            resultHistory.save(event.sessionId, liveChat.userId, event.runId, { hostActions })
           }
-          if (designSave?.succeeded === false) throw new Error('本轮保存 app-design.json 失败，请查看工具结果')
-          if (!designSave?.succeeded) throw new Error('本轮未通过 Write 或 Edit 成功保存 app-design.json')
-          diagram = readWorkspaceDesign(designPath, knowledgeDir, true)
-          if (!diagram) throw new Error('找不到已交付的 app-design.json')
-        } else {
-          diagram = buildStoredDiagram(data, knowledgeDir)
+        } else if (drawing) {
+          if (drawing.savedProject) liveChat.drawingError = undefined
+          diagram = drawing.diagram
+          const id = `design-${event.runId}`
+          liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
+          if (state.persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
         }
-        const id = `design-${event.runId}`
-        liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
-        if (state.persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
       } catch (error) {
         diagramError = `设计结果无法绘制：${error instanceof Error ? error.message : String(error)}`
+        if (projectDesign && drawingRun?.runId === event.runId) liveChat.drawingError = diagramError
         const id = `design-error-${event.runId}`
         liveChat.history.set(id, { id, role: 'system', text: diagramError, runId: event.runId })
       }
     }
-    if (event.result.status !== 'completed') {
+    if (status !== 'completed') {
       liveChat.history.set(`status-${event.runId}`, {
         id: `status-${event.runId}`,
         role: 'system',
@@ -720,8 +673,10 @@ function forwardEventToRenderer(event: AgentEvent): void {
         status: event.result.status,
       })
     }
+    if (drawingRun?.runId === event.runId) finishDrawingRun(liveChat)
   } else if (event.type === 'session.state' && event.state === 'closed') {
     stopRunBudget(liveChat)
+    finishDrawingRun(liveChat)
     liveChat = undefined
   } else if (event.type === 'session.state' && event.state !== 'ready') {
     liveChat.runBudget?.pause()
@@ -729,8 +684,8 @@ function forwardEventToRenderer(event: AgentEvent): void {
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
     const uiEvent: DemoAgentEvent = toolActivities || diagram || diagramError || hostActions || executionBudgetMessage
-      ? { ...event, toolActivities, diagram, diagramError, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
-      : event
+      ? { ...uiSource, toolActivities, diagram, diagramError, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
+      : uiSource
     mainWindow.webContents.send('agent:event', uiEvent)
   }
 }
@@ -738,7 +693,12 @@ function forwardEventToRenderer(event: AgentEvent): void {
 function getSessionViewState(): SessionState | null {
   const session = manager.getSession()
   const state = (session ?? liveChat?.session)?.getState()
-  return state && (session || state.lifecycle === 'unavailable') ? state : null
+  if (!state || (!session && state.lifecycle !== 'unavailable')) return null
+  if (!liveChat?.projectDesign || !state.activeRun) return state
+  const drawing = liveChat?.drawingRun
+  const pendingInteractions = state.activeRun.pendingInteractions.filter(item => item.kind === 'question')
+    .map(item => drawing?.display(item) ?? item)
+  return { ...state, activeRun: { ...state.activeRun, pendingInteractions, pendingInteraction: pendingInteractions[0] } }
 }
 
 function captureSessionView(): SessionView {
@@ -857,6 +817,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const configuredSkills = hardwareImportMode ? dockerProfile?.skillsDirs
     : scene === 'drawing' ? [demoSkillsDir] : config.skillsDirs ?? dockerProfile?.skillsDirs
   const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
+  const projectWorkspace = scene === 'drawing' ? realpathSync(workspaceRoot) : undefined
+  if (projectWorkspace) {
+    assertProjectDesignIsolation(projectDesignRoot(), [projectWorkspace, ...(skillsDirs ?? []),
+      ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
+  }
+  const projectDesign = projectWorkspace ? projectDesignStore(projectWorkspace, userId) : undefined
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
   const requestId = config.startupRequestId ?? randomUUID()
   const configuredInitializeMs = process.env.LOOM_DEMO_INITIALIZE_TIMEOUT_MS
@@ -865,15 +831,22 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
   const options: SessionOptions = {
-    workspaceRoot,
+    workspaceRoot: projectWorkspace ?? workspaceRoot,
     outputDir: dockerProfile?.outputDir,
     ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
-    instructions: [knowledge.instructions, config.instructions?.trim()].filter(Boolean).join('\n\n'),
+    instructions: [
+      knowledge.instructions,
+      config.instructions?.trim(),
+      config.thinking === true
+        ? '请用简体中文输出每轮的思考过程和最终回答。调用 Read 等工具前后的分析也用简体中文。代码、文件路径和工具名保留原文。'
+        : undefined,
+    ].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
-    permissionMode: config.permissionMode,
+    permissionMode: projectDesign ? 'default' : config.permissionMode,
+    ...(projectDesign && { validateSubmittedResult: submission => validateDrawingSubmission(projectDesign, liveChat, submission) }),
     model: {
       protocol: 'anthropic-messages',
       baseUrl: config.baseUrl,
@@ -919,12 +892,14 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
     const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
-    const designPath = dockerProfile ? undefined : join(realpathSync(workspaceRoot), 'app-design.json')
+    const designPath = dockerProfile ? undefined : join(projectWorkspace ?? realpathSync(workspaceRoot), 'app-design.json')
     if (designPath) {
       try {
         const { domainKnowledge } = sessionState
-        const diagram = readWorkspaceDesign(designPath,
-          domainKnowledge?.status !== 'error' ? domainKnowledge?.directory : undefined)
+        const knowledgeDir = domainKnowledge?.status !== 'error' ? domainKnowledge?.directory : undefined
+        const savedDesign = projectDesign?.read().design
+        const diagram = projectDesign ? savedDesign && storedDiagramFromDesign(savedDesign, knowledgeDir)
+          : readWorkspaceDesign(designPath, knowledgeDir)
         if (diagram) history.set('design-workspace', { id: 'design-workspace', role: 'system', text: '', runId: 'workspace', diagram })
       } catch (error) {
         const text = `读取工作区设计失败：${error instanceof Error ? error.message : String(error)}`
@@ -942,7 +917,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
-      allowedHostActions: knowledge.allowedHostActions, designPath,
+      allowedHostActions: knowledge.allowedHostActions, designPath, projectDesign,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
@@ -1275,14 +1250,12 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:send', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    const runInput = prepareDrawingInput(readRunInput(input))
-    return runWithBudget(session => session.send(runInput))
+    return runWithBudget(readRunInput(input), (session, runInput) => session.send(runInput))
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    const runInput = prepareDrawingInput(readRunInput(input))
-    return runWithBudget(session => session.run(runInput))
+    return runWithBudget(readRunInput(input), (session, runInput) => session.run(runInput))
   })
 
   ipcMain.handle('agent:respond', async (evt, response: InteractionResponse) => {
@@ -1291,7 +1264,12 @@ function registerIpc(): void {
     if (typeof raw.interactionId !== 'string' || (raw.kind !== 'approval' && raw.kind !== 'question')) {
       throw new Error('Invalid interaction response payload')
     }
-    return requireSession().respond(response)
+    const session = requireSession()
+    if (liveChat?.projectDesign && response.kind === 'approval' && response.decision !== 'deny') {
+      throw new Error('项目绘图不允许开启额外工具权限')
+    }
+    const drawing = liveChat?.drawingRun
+    return drawing ? drawing.respond(response, () => session.respond(response)) : session.respond(response)
   })
 
   ipcMain.handle('agent:cancel', async (evt) => {
@@ -1311,12 +1289,13 @@ function registerIpc(): void {
     if (typeof sessionId !== 'string' || !drawingSessionIdPattern.test(sessionId)) throw new Error('无效的项目绘图会话')
     assertOptionalUserIdInput(userId)
     const chat = liveChat
-    const path = chat?.designPath && chat.scene === 'drawing' && chat.session.sessionId === sessionId && chat.userId === userId
-      ? chat.designPath
-      : join(await persistedDrawingWorkspace(sessionId, userId as string | undefined), 'app-design.json')
-    const diagram = readWorkspaceDesign(path, bundledDomainKnowledgeDir)
-    if (!diagram) throw new Error('当前项目还没有 app-design.json')
-    return diagram
+    const store = chat?.projectDesign && chat.session.sessionId === sessionId && chat.userId === userId
+      ? chat.projectDesign
+      : projectDesignStore(realpathSync(await persistedDrawingWorkspace(sessionId, userId as string | undefined)),
+        userId as string | undefined)
+    const design = store.read().design
+    if (!design) throw new Error('当前项目还没有设计')
+    return storedDiagramFromDesign(design, bundledDomainKnowledgeDir)
   })
 
   ipcMain.handle('agent:listSessions', async (evt, options?: { limit?: number; cursor?: string; userId?: string }) => {
@@ -1508,12 +1487,16 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
   await writeFile(join(workspaceRoot, smokeThinkingFile), smokeThinkingFileData)
   const reload = () => window.loadFile(join(__dirname, 'index.html'))
   const thinkingCard = 'document.querySelector("#messages details.model-thinking")'
-  const partialVisible = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
+  const thinkingDuration = `${thinkingCard}?.querySelector("summary > time.model-thinking-duration:last-child")`
+  const durationSeconds = `Number(${thinkingDuration}?.dateTime.slice(2, -1))`
+  const partialRendered = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
+  const collapsedWithClock = `${partialRendered} && !${thinkingCard}.open && ${thinkingDuration}?.getClientRects().length > 0`
   const finalVisible = `document.querySelectorAll("#messages details.model-thinking").length === 1
-    && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] p"))
-      .map(node => node.textContent).join("|") === ${JSON.stringify([smokeThinkingFull, ...smokeThinkingAfterRead].join('|'))}
-    && Array.from(document.querySelectorAll("#messages .tool-card[data-tool-status=succeeded]"))
-      .filter(node => node.querySelector('.tool-name')?.textContent === 'Read').length === 1
+    && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] .model-thinking-flow > *"))
+      .map(node => node.matches('.tool-step[data-tool-status=succeeded]') ? node.querySelector('.tool-name').textContent : node.textContent)
+      .join("|") === ${JSON.stringify([smokeThinkingFull, 'Read', ...smokeThinkingAfterRead].join('|'))}
+    && document.querySelectorAll("#messages .tool-step").length === 1
+    && document.querySelector("#messages .tool-target")?.textContent === ${JSON.stringify(smokeThinkingFile)}
     && Array.from(document.querySelectorAll("#messages .msg.assistant .msg-text")).some(node => node.textContent === ${JSON.stringify(smokeThinkingAnswer)})`
   const canSend = '!document.getElementById("sendBtn").disabled'
   await reload()
@@ -1533,21 +1516,27 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
       prompt.dispatchEvent(new Event('input'));
       document.getElementById('sendBtn').click();
     })()`)
-    await waitForSmokeUi(window, partialVisible, 'thinking delta before tool call')
+    await waitForSmokeUi(window, collapsedWithClock, 'live thinking starts collapsed with visible duration')
+    const initialSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await waitForSmokeUi(window, `${collapsedWithClock} && ${durationSeconds} === ${initialSeconds + 1}`, 'collapsed thinking duration ticks')
     const blocks = requireSession().getState().activeRun?.thinkingBlocks
     if (blocks?.length !== 1 || blocks[0]?.text !== smokeThinkingPartial || blocks[0].completed) {
       throw new Error('SDK did not include the in-flight thinking block in its snapshot')
     }
     await reload()
     await waitForSmokeUi(window,
-      `${partialVisible} && document.getElementById("thinkingCheckbox").checked
-      && document.querySelectorAll("#messages details.model-thinking").length === 1`, 'thinking delta restored without duplication')
+      `${collapsedWithClock} && ${durationSeconds} >= ${initialSeconds + 1} && document.getElementById("thinkingCheckbox").checked
+      && document.querySelectorAll("#messages details.model-thinking").length === 1`, 'thinking delta and elapsed time restored')
+    const restoredSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await waitForSmokeUi(window, `${collapsedWithClock} && ${durationSeconds} === ${restoredSeconds + 1}`, 'restored thinking duration continues ticking')
     await window.webContents.executeJavaScript(`(() => {
       const details = ${thinkingCard};
-      details.querySelector('summary').click();
+      const summary = details.querySelector('summary');
+      summary.click();
       if (!details.open) throw new Error('Thinking did not expand');
-      details.querySelector('summary').click();
+      summary.click();
       if (details.open) throw new Error('Thinking did not collapse');
+      summary.click();
 
       const messages = document.getElementById('messages');
       const layout = document.createElement('style');
@@ -1574,7 +1563,7 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
     })()`)
     if (!releaseSmokeStream) throw new Error('Thinking stream did not reach the reload checkpoint')
     releaseSmokeStream()
-    await waitForSmokeUi(window, `${finalVisible} && ${canSend}`, 'merged thinking and successful Read card')
+    await waitForSmokeUi(window, `${finalVisible} && ${canSend} && ${thinkingCard}.open`, 'interleaved thoughts, Read step and merged thinking')
     const scroll = await window.webContents.executeJavaScript('window.smokeThinkingScroll')
     if (!scroll?.keptReadingPosition || !scroll.followedAtBottom) {
       throw new Error('Thinking scroll did not keep reading position or follow the bottom: ' + JSON.stringify(scroll))
@@ -1582,11 +1571,29 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
     if (requireSession().getState().lastResult?.text !== smokeThinkingAnswer) {
       throw new Error('Thinking leaked into the final response')
     }
+    const finalSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await window.webContents.executeJavaScript('new Promise(resolve => setTimeout(resolve, 1100))')
+    if (finalSeconds < restoredSeconds + 1 || await window.webContents.executeJavaScript(durationSeconds) !== finalSeconds) {
+      throw new Error('Thinking duration did not freeze on completion')
+    }
     await reload()
-    await waitForSmokeUi(window, finalVisible, 'merged thinking and Read card restored')
+    await waitForSmokeUi(window, `${finalVisible} && !${thinkingCard}.open && ${durationSeconds} === ${finalSeconds}`,
+      'restored process, tool step and final duration')
+    await window.webContents.executeJavaScript(`(() => {
+      const process = ${thinkingCard};
+      process.querySelector('summary').click();
+      const tool = process.querySelector('.tool-step');
+      if (tool.open) throw new Error('Tool details should start collapsed');
+      tool.querySelector('summary').click();
+      if (!tool.open || !tool.querySelector('time.tool-start[datetime]') || !tool.querySelector('time.tool-end[datetime]')) {
+        throw new Error('Tool details did not show its timing');
+      }
+    })()`)
     console.log('ELECTRON_THINKING_RESULT:', JSON.stringify({
       defaultOff: true, streamed: true, collapsedAndExpanded: true, pendingReload: true,
       completedReload: true, readToolRoundTrip: true, mergedThinking: true, toolCardsVisible: true,
+      interleavedToolSteps: true, toolDetailsExpandable: true,
+      defaultCollapsed: true, durationTicks: true, durationRestored: true, durationFrozen: true,
       scroll,
     }))
   } finally {

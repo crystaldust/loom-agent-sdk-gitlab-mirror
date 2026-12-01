@@ -147,6 +147,9 @@ export function validateContainerSessionInputs(options: SessionOptions): {
   accountKey?: string
   normalizedModel: ModelConfig
 } {
+  if (options?.validateSubmittedResult !== undefined) {
+    throw new AgentSdkError('invalid_config', 'validateSubmittedResult is supported only by local sessions')
+  }
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new AgentSdkError('invalid_config', 'SessionOptions are required')
   }

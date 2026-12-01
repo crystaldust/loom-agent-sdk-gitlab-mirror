@@ -183,7 +183,9 @@ export class ToolActivityTracker {
         const status = execution?.timedOut ? 'timed_out' : execution?.cancelled ? 'cancelled' : isError ? 'failed' : 'succeeded'
         const outputPreview = toolName === 'Bash'
           ? mergeBashOutput(previous?.outputPreview ?? '', entry?.streamedHead ?? '', this.redact(event.outputPreview))
-          : previous?.outputPreview
+          : toolName === 'submit_result' && isError
+            ? this.redact(event.outputPreview).slice(0, TOOL_OUTPUT_PREVIEW_LENGTH)
+            : previous?.outputPreview
         this.append?.({ ...base, type: 'tool.completed', toolUseId, toolName, startedAt, finishedAt: timestamp, durationMs, status })
         return [{ ...previous, id, toolName, finishedAt: timestamp, durationMs, outputPreview, status }]
       }

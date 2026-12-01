@@ -1,12 +1,14 @@
 import { app, clipboard, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
 import {
   mockAppDesign, mockAppDesignRevisionPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
-  mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt, mockInvalidAppDesignPrompt,
+  mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt, mockDrawingGoalChoice, mockDrawingCancelChoice,
+  mockDrawingGoalPrompt, mockDrawingGoalQuestion, mockInvalidAppDesignPrompt,
 } from './diagram-mock'
+import { mockDrawingToolProbePrompt, mockDrawingToolProbeResult } from './drawing-tool-probe-mock'
 
 const legacyAppDesign = {
   kind: 'app-design',
@@ -679,6 +681,10 @@ export async function checkModuleGrouping(window: BrowserWindow): Promise<void> 
 async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   const workspace = join(app.getPath('userData'), 'project-drawing-workspace')
   mkdirSync(workspace, { recursive: true })
+  const store = join(app.getPath('userData'), 'project-designs')
+  mkdirSync(store, { recursive: true })
+  const editProbe = join(store, 'edit-probe.json')
+  writeFileSync(editProbe, 'original', { flag: 'wx' })
   await window.loadFile(join(__dirname, 'index.html'))
   const { sessionId, firstRunId, editedRunId } = await window.webContents.executeJavaScript(`
     (async () => {
@@ -721,11 +727,14 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       answer.click();
       const card = await waitFor(() => node('design-' + activeRun.runId), 'design card in the original run');
       const result = await waitFor(async () => (await window.agentChat.getState()).lastResult, 'completed drawing run');
-      if (result.runId !== activeRun.runId || result.status !== 'completed' || result.data !== undefined
-        || result.files?.length !== 1 || result.files[0].name !== 'app-design.json'
+      if (result.runId !== activeRun.runId || result.status !== 'completed'
+        || result.data?.kind !== 'app-design-result' || result.files?.length !== 0
         || !result.invokedSkills.some(skill => skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'explicit')) {
-        throw new Error('The question response did not complete the original drawing run with one design file');
+        throw new Error('The question response did not complete the original drawing run with a reviewed design');
       }
+      const submissionCount = () => [...node('messages').querySelectorAll('.tool-name')]
+        .filter(item => item.textContent === 'submit_result').length;
+      if (submissionCount() !== 1) throw new Error('The first drawing did not submit exactly one final result');
       const panel = node('diagramPanel');
       button(card, '查看流程图').click();
       await waitFor(() => panel.querySelector('.react-flow__node[data-id="collect"]'), 'workflow canvas');
@@ -735,14 +744,62 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       node('closeDiagramBtn').click();
 
       const edit = await window.agentChat.run(${JSON.stringify(mockDrawingEditPrompt)});
-      await waitFor(() => node('design-' + edit.runId), 'successful Edit result card');
-      const editTool = [...node('messages').querySelectorAll('[data-tool-status="succeeded"]')]
-        .find(item => item.querySelector('.tool-name')?.textContent === 'Edit');
-      if (!editTool || edit.files?.length !== 1) throw new Error('The drawing Edit did not deliver the current file');
+      await waitFor(() => node('design-' + edit.runId), 'successful scoped edit result card');
+      if (edit.data?.kind !== 'app-design-result' || edit.data.baseRevision !== '1' || edit.files?.length !== 0
+        || edit.data.review[0].mustVisit.afterEdgeIds[0] !== 'ready-for-dispatch') {
+        throw new Error('The scoped edit did not submit a result against the saved version');
+      }
       button(card, '查看流程图').click();
       await waitFor(() => panel.querySelector('.react-flow__node[data-id="dispatch"]')?.textContent
         .includes(${JSON.stringify(mockDrawingEditLabel)}), 'first card uses the edited workflow');
       node('closeDiagramBtn').click();
+      const beforeCancel = submissionCount();
+      const cancelled = await window.agentChat.send({ text: ${JSON.stringify(mockDrawingGoalPrompt)} });
+      const cancelAnswer = await waitFor(() => Array.from(node('messages').querySelectorAll('[data-interaction-id]'))
+        .map(item => button(item, ${JSON.stringify(mockDrawingCancelChoice)})).find(Boolean), 'cancel change option');
+      cancelAnswer.click();
+      const cancelledResult = await waitFor(async () => {
+        const { lastResult } = await window.agentChat.getState();
+        return lastResult?.runId === cancelled.runId ? lastResult : null;
+      }, 'cancelled drawing change');
+      if (cancelledResult.status !== 'completed' || cancelledResult.data !== undefined || cancelledResult.files.length
+        || !cancelledResult.text.includes('已取消') || node('design-' + cancelled.runId) || submissionCount() !== beforeCancel) {
+        throw new Error('The cancelled drawing change should complete in text only');
+      }
+
+      const goal = await window.agentChat.send({ text: ${JSON.stringify(mockDrawingGoalPrompt)} });
+      const goalAnswer = await waitFor(() => Array.from(node('messages').querySelectorAll('[data-interaction-id]'))
+        .map(item => button(item, ${JSON.stringify(mockDrawingGoalChoice)})).find(Boolean), 'goal change option');
+      const goalCard = goalAnswer.closest('[data-interaction-id]');
+      const details = goalCard.querySelector('.goal-change-details');
+      if (node('design-' + goal.runId) || !details || details.open
+        || goalCard.querySelector(':scope > div > strong')?.textContent !== ${JSON.stringify(`派单目标: ${mockDrawingGoalQuestion}`)}) {
+        throw new Error('The question should show only its prompt with collapsed goal details');
+      }
+      const summary = details.querySelector(':scope > summary');
+      summary.click();
+      if (!details.open || !details.innerText.includes('变更前') || !details.innerText.includes('结束前经过派单任务')
+        || !details.innerText.includes('变更后') || !details.innerText.includes('值班员确认后派单')
+        || !details.innerText.includes(${JSON.stringify(mockDrawingGoalPrompt)}) || node('design-' + goal.runId)) {
+        throw new Error('The disclosure should show the exact before and after goals without submitting an answer');
+      }
+      const savedQuestion = (await window.agentChat.getState()).activeRun.pendingInteractions[0];
+      if (savedQuestion.questions[0].question !== ${JSON.stringify(mockDrawingGoalQuestion)}
+        || savedQuestion.goalChangeDetails[0].changes[0].after.source !== ${JSON.stringify(mockDrawingGoalPrompt)}) {
+        throw new Error('The pending question snapshot should reconstruct the same prompt and goal details');
+      }
+      summary.click();
+      if (details.open) throw new Error('The goal change disclosure should close without submitting an answer');
+      goalAnswer.click();
+      await waitFor(() => node('design-' + goal.runId), 'saved goal adjustment');
+      button(card, '查看流程图').click();
+      await waitFor(() => panel.querySelector('.react-flow__node[data-id="operator-review"]'), 'reviewed workflow');
+      node('closeDiagramBtn').click();
+      const deniedTools = await window.agentChat.run({ text: ${JSON.stringify(mockDrawingToolProbePrompt)} });
+      if (deniedTools.status !== 'completed' || deniedTools.text !== ${JSON.stringify(mockDrawingToolProbeResult)}
+        || node('design-' + deniedTools.runId)) {
+        throw new Error('The drawing tool permission probe did not finish with denied tool requests');
+      }
       for (const text of ['列出项目', '删除项目']) {
         const denied = await window.agentChat.run({ text });
         if (denied.status !== 'completed' || !denied.text.includes('当前场景不支持项目管理')
@@ -754,25 +811,18 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       return { sessionId: boot.sessionState.sessionId, firstRunId: activeRun.runId, editedRunId: edit.runId };
     })()
   `)
-  const path = join(workspace, 'app-design.json')
-  const saved = JSON.parse(readFileSync(path, 'utf8')) as AppDesign
-  if (saved.schemaVersion !== 2 || saved.title !== mockAppDesign.title
-    || saved.workflow.nodes.find(node => node.id === 'dispatch')?.data.label !== mockDrawingEditLabel) {
-    throw new Error('The drawing run did not update the v2 design in the selected workspace')
+  if (existsSync(join(store, 'write-probe.json')) || readFileSync(editProbe, 'utf8') !== 'original') {
+    throw new Error('A drawing tool modified the host project storage')
   }
-  const manualTitle = '手动保存后的报修派单图'
-  const manualSkill = '手动改名后的报修能力'
-  saved.title = manualTitle
-  saved.systemDesign.nodes.find(node => node.id === 'repair-intake')!.data.label = manualSkill
-  writeFileSync(path, JSON.stringify(saved))
+  // 正式版本存在后，工作区中另写一份旧协议文件不能替换图卡打开的设计。
+  writeFileSync(join(workspace, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '非正式图' }), { flag: 'wx' })
   const otherWorkspace = join(app.getPath('userData'), 'other-drawing-workspace')
   mkdirSync(otherWorkspace)
   writeFileSync(join(otherWorkspace, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '另一个项目' }))
   await window.webContents.executeJavaScript(`
     (async () => {
       const sessionId = ${JSON.stringify(sessionId)};
-      const manualTitle = ${JSON.stringify(manualTitle)};
-      const manualSkill = ${JSON.stringify(manualSkill)};
+      const savedTitle = ${JSON.stringify(mockAppDesign.title)};
       const node = id => document.getElementById(id);
       const panel = node('diagramPanel');
       const firstCard = () => node('design-' + ${JSON.stringify(firstRunId)});
@@ -786,9 +836,9 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       for (const runId of [${JSON.stringify(firstRunId)}, ${JSON.stringify(editedRunId)}]) {
         const card = node('design-' + runId);
         [...card.querySelectorAll('button')].find(item => item.textContent === '查看系统概要设计').click();
-        await waitFor(() => node('diagramTitle').textContent === manualTitle
-          && panel.querySelector('.react-flow__node[data-id="repair-intake"]')?.textContent.includes(manualSkill),
-        'overview card shows the current file');
+        await waitFor(() => node('diagramTitle').textContent === savedTitle
+          && panel.querySelector('.react-flow__node[data-id="repair-intake"]')?.textContent.includes('受理报修'),
+        'overview card shows the committed design');
         node('closeDiagramBtn').click();
       }
 
@@ -797,7 +847,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       await window.agentChat.configure({ ...options, scene: 'drawing', persistence: 'disabled' });
       await waitFor(() => !firstCard(), 'renderer switches to the other project');
       const historical = await window.agentChat.readProjectDesign({ sessionId });
-      if (historical.data.title !== manualTitle) throw new Error('A historical drawing read the active project by mistake');
+      if (historical.data.title !== savedTitle) throw new Error('A historical drawing read the active project by mistake');
       const restored = await window.agentChat.configure({
         ...options,
         sessionId,
@@ -806,12 +856,16 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       });
       if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
         || restored.workspaceRoot !== ${JSON.stringify(realpathSync(workspace))}
-        || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === manualTitle)) {
+        || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)) {
         throw new Error('Resuming did not preserve the drawing profile and reopen the workspace design');
       }
       await waitFor(firstCard, 'renderer restores the original project cards');
     })()
   `)
   console.log('ELECTRON_DRAWING_CLARIFICATION_OK')
+  console.log('ELECTRON_DRAWING_FINAL_SUBMISSION_OK')
+  console.log('ELECTRON_DRAWING_CANCEL_CHANGE_OK')
   console.log('ELECTRON_DRAWING_EDIT_AND_LATEST_OK')
+  console.log('ELECTRON_DRAWING_GOAL_CONFIRMATION_OK')
+  console.log('ELECTRON_DRAWING_TOOL_SCOPE_OK')
 }

@@ -497,10 +497,10 @@ export interface RunResult {
    - 校验通过后经 Runtime 类型化内部事件记录为本轮候选成果，宿主不从 `tool.completed` 的预览文本中反解 JSON。
 3. **同轮自愈与失败锁定状态机**（消除工具报错与最终文案的歧义）：
    - 普通工具（如 `Bash`、`Edit`）在执行过程中报错但随后被 Agent 修正并正常完成任务的，原失败保留在 `tool.completed` 事件历史中，最终 `RunResult.status` 仍可为 `"completed"`。
-   - 若 `submit_result` 校验不通过，Runtime 向模型返回 `is_error: true` 及明确字段级原因，允许模型在同一 Run 内生成缺失文件或修正路径后再次调用 `submit_result`；同一 Run 内多次成功调用时，以**最后一次校验通过的提交**作为最终候选成果。
-   - 若本轮曾经调用过 `submit_result` 发生校验失败，且直到模型结束回合都**没有任何后续校验通过的 `submit_result`**，Runtime 在回合收敛时强制将该轮终态置为 `status: "failed"`、`error.code: "invalid_result_submission"`（保留模型输出的 `text` 供排障，但绝不让一段自然语言成功回复掩盖成果提交失败）。
+   - 若 `submit_result` 校验不通过，Runtime 向模型返回 `is_error: true` 及明确字段级原因，允许模型在同一 Run 内生成缺失文件或修正路径后再次调用 `submit_result`；同一 Run 内后续校验通过时，以最近通过的提交记录成果。
+   - 若本轮曾经调用过 `submit_result` 发生基础 JSON 或文件校验失败，且直到模型结束回合都**没有任何后续校验通过的 `submit_result`**，Runtime 在回合收敛时强制将该轮终态置为 `status: "failed"`、`error.code: "invalid_result_submission"`（保留模型输出的 `text` 供排障，但绝不让一段自然语言成功回复掩盖成果提交失败）。
 4. **行业资料依据记录（`referenceFiles`）**：记录本轮任务期间 Agent 通过 `Read` 工具实际读取过的 `domainKnowledgeDir` 内 Markdown 文件真实绝对路径（按读取顺序去重），自动预载的入口文档单独体现在 `context.domain_knowledge.entryFiles` 中，避免闲聊或未命中任务出现假阳性引用。
-5. **业务校验职责分离**：`status: "completed"` 仅代表 Agent 运行与基础 JSON / 文件存在性校验完成；`data` 是否满足对接方特定业务图或领域规则，由宿主业务适配层执行二次校验。
+5. **业务校验职责分离**：本机会话可用 `SessionOptions.validateSubmittedResult` 在 `submit_result` 工具调用期间校验业务结构并返回具体错误。业务拒绝时清除本轮旧成果，允许 Agent 修正重提或回复取消。业务拒绝不触发基础校验的失败锁定。宿主仍以成功终态和实际返回的成果为准，负责项目版本及原子保存。
 
 ## 10. 业务适配与首版范围汇总
 

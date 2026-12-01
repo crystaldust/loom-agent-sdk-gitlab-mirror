@@ -148,6 +148,15 @@ export interface RuntimeTimeoutDetails {
   budgetMs: number
 }
 
+export interface SubmittedResultValidationInput {
+  runId: string
+  data?: unknown
+  filesCount: number
+  signal: AbortSignal
+}
+
+export type SubmittedResultValidationOutcome = { ok: true } | { ok: false; error: string }
+
 export interface SessionOptions {
   workspaceRoot: string
   outputDir?: string
@@ -164,6 +173,9 @@ export interface SessionOptions {
   runtimeTimeouts?: SessionRuntimeTimeouts
   signal?: AbortSignal
   onStartupProgress?: (progress: SessionStartupProgress) => void
+  /** 本机会话的业务校验。Runtime 在 submit_result 返回模型之前等待判定，拒绝结果允许同轮修正。 */
+  validateSubmittedResult?: (input: SubmittedResultValidationInput) =>
+    SubmittedResultValidationOutcome | Promise<SubmittedResultValidationOutcome>
   onEvent: (event: AgentEvent) => void
 }
 

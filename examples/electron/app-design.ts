@@ -150,7 +150,7 @@ function validateWorkflow({ nodes, edges }: Workflow, skills: ReadonlySet<string
     }
   }
 
-  const reachable = (startId: string, next: (nodeId: string) => string[]): number => {
+  const reachable = (startId: string, next: (nodeId: string) => string[]): Set<string> => {
     const visited = new Set<string>()
     const queue = [startId]
     for (const nodeId of queue) {
@@ -158,12 +158,20 @@ function validateWorkflow({ nodes, edges }: Workflow, skills: ReadonlySet<string
       visited.add(nodeId)
       queue.push(...next(nodeId))
     }
-    return visited.size
+    return visited
   }
   const fromStart = reachable(starts[0].id, nodeId => (outgoing.get(nodeId) ?? []).map(edge => edge.target))
   const toEnd = reachable(ends[0].id, nodeId => incoming.get(nodeId) ?? [])
-  if (fromStart !== nodes.length || toEnd !== nodes.length) {
-    throw new Error('每个流程节点均需从开始节点可达，并存在通往结束节点的路径')
+  if (fromStart.size !== nodes.length || toEnd.size !== nodes.length) {
+    const details = [
+      ['从开始节点不可达', fromStart],
+      ['无法通往结束节点', toEnd],
+    ] as const
+    const messages = details.flatMap(([reason, seen]) => {
+      const missing = nodes.filter(node => !seen.has(node.id))
+      return missing.length ? [`${reason}：${missing.slice(0, 8).map(node => node.id).join('、')}${missing.length > 8 ? ' 等' : ''}`] : []
+    })
+    throw new Error(`流程节点连接不完整。${messages.join('。')}`)
   }
 }
 

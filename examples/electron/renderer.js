@@ -103,6 +103,7 @@
   let statusHintText = ''
   let activeSessionId = null
   let activeSessionInstanceId = null
+  let activeThinkingEnabled = false
   let lastSequence = 0
   let bufferedEvents = null
   let announcedSessionInstanceId = null
@@ -419,7 +420,7 @@
     messagesEl.scrollTop = messagesEl.scrollHeight
   }
 
-  function isNearMessagesBottom() {
+  function isFollowingMessages() {
     return messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 24
   }
 
@@ -431,6 +432,7 @@
   function clearMessages() {
     messagesEl.replaceChildren()
     messageNodes.clear()
+    for (const group of thinkingRuns.values()) clearInterval(group.durationTimer)
     thinkingRuns.clear()
     runningBashCards.clear()
     syncBashCardTicker()
@@ -606,7 +608,8 @@
   function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) window.appDiagram?.close()
-    if (instanceChanged && sessionState) thinkingCheckbox.checked = thinkingEnabled === true
+    activeThinkingEnabled = thinkingEnabled === true
+    if (instanceChanged && sessionState) thinkingCheckbox.checked = activeThinkingEnabled
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
@@ -632,10 +635,14 @@
         return
       }
       for (const item of history) {
-        if (item.toolActivity) renderToolActivity(item.toolActivity)
+        if (item.toolActivity) renderToolActivity(item.toolActivity, item.runId)
         else if (item.diagram) appendDesignCard(messagesEl, item.runId, item.diagram)
         else if (item.hostActions) appendHostActions(messagesEl, item.runId, item.hostActions)
-        else if (item.role === 'thinking') renderThinkingBlock(item.runId, item.id, item.text, item.status === 'completed')
+        else if (item.role === 'thinking') {
+          renderThinkingBlock(item.runId, item.id, item.text, item.status === 'completed', {
+            timestamp: item.timestamp, finishedAt: item.thinkingFinishedAt,
+          })
+        }
         else appendMessage(item.id, item.role, item.text, item.timestamp)
       }
       for (const runId of thinkingRuns.keys()) {
@@ -651,7 +658,7 @@
       for (const tool of run?.activeTools ?? []) {
         const id = `tool-${JSON.stringify([run.runId, tool.toolUseId])}`
         if (!messageNodes.has(id)) {
-          renderToolActivity({ id, toolName: tool.toolName, status: 'running', outputPreview: tool.progressPreview })
+          renderToolActivity({ id, toolName: tool.toolName, status: 'running', outputPreview: tool.progressPreview }, run.runId)
         }
       }
       for (const interaction of run?.pendingInteractions ?? []) appendInteractionCard(interaction)
@@ -764,34 +771,77 @@
     return node
   }
 
-  function renderThinkingBlock(runId, blockId, text, completed, append = false) {
-    const followMessages = isNearMessagesBottom()
+  function getThinkingRun(runId) {
     let group = thinkingRuns.get(runId)
     if (!group) {
       removeEmptyState()
-      const card = document.createElement('details')
-      card.className = 'model-thinking'
-      card.dataset.thinkingStatus = 'streaming'
+      const panel = document.createElement('details')
+      panel.className = 'model-thinking'
+      panel.dataset.thinkingStatus = 'streaming'
       const summary = document.createElement('summary')
-      summary.textContent = '模型思考 · 生成中'
-      card.append(summary)
-      messagesEl.appendChild(card)
-      group = { card, summary, blocks: new Map() }
+      const title = document.createElement('span')
+      title.textContent = '执行过程'
+      const status = document.createElement('span')
+      status.className = 'model-thinking-status'
+      status.textContent = '进行中'
+      const duration = document.createElement('time')
+      duration.className = 'model-thinking-duration'
+      duration.hidden = true
+      const flow = document.createElement('div')
+      flow.className = 'model-thinking-flow'
+      summary.append(title, status, duration)
+      panel.append(summary, flow)
+      messagesEl.appendChild(panel)
+      group = { panel, title, status, duration, flow, blocks: new Map() }
       thinkingRuns.set(runId, group)
     }
+    return group
+  }
+
+  function syncThinkingDuration(group) {
+    clearInterval(group.durationTimer)
+    group.durationTimer = undefined
+    const startedAt = group.blocks.values().next().value?.startedAt
+    group.duration.hidden = startedAt === undefined
+    if (startedAt === undefined) return
+
+    // 以事件时间计算用时，刷新、窗口重载和工具续轮都不会重置计时。
+    const update = () => {
+      const seconds = Math.floor(Math.max(0, (group.finishedAt ?? Date.now()) - startedAt) / 1000)
+      const minutes = Math.floor(seconds / 60)
+      group.duration.dateTime = `PT${seconds}S`
+      group.duration.textContent = minutes === 0
+        ? `${seconds} 秒`
+        : `${minutes} 分 ${String(seconds % 60).padStart(2, '0')} 秒`
+    }
+    update()
+    if (group.finishedAt === undefined) group.durationTimer = setInterval(update, 1000)
+  }
+
+  function renderThinkingBlock(runId, blockId, text, completed, { append = false, timestamp, finishedAt } = {}) {
+    const followMessages = isFollowingMessages()
+    const isNewRun = !thinkingRuns.has(runId)
+    const group = getThinkingRun(runId)
     let block = group.blocks.get(blockId)
     if (!block) {
+      group.title.textContent = '模型思考'
       const node = document.createElement('p')
       node.className = 'model-thinking-text'
-      group.card.append(node)
-      block = { node, completed }
+      const content = document.createTextNode('')
+      node.append(content)
+      group.flow.append(node)
+      block = { node, content, completed, startedAt: timestamp }
       group.blocks.set(blockId, block)
+      if (group.blocks.size === 1) {
+        group.finishedAt = finishedAt
+        syncThinkingDuration(group)
+      }
     }
-    // 同一轮沿用一个折叠区。按块更新文本，便于覆盖流式尾片和撤回中断的块。
+    // 思考块与工具步骤按首次出现顺序排列，后续事件只更新对应节点。
     block.completed = completed
-    if (append) block.node.append(text)
-    else block.node.textContent = text
-    if (followMessages) scrollToBottom()
+    if (append) block.content.appendData(text)
+    else block.content.data = text
+    if (followMessages && (isNewRun || group.panel.open)) scrollToBottom()
   }
 
   function removeThinkingBlocks(runId, blockIds) {
@@ -801,20 +851,24 @@
       group.blocks.get(id)?.node.remove()
       group.blocks.delete(id)
     }
-    if (group.blocks.size === 0) {
-      group.card.remove()
+    syncThinkingDuration(group)
+    if (!group.flow.childElementCount) {
+      group.panel.remove()
       thinkingRuns.delete(runId)
+    } else if (group.blocks.size === 0) {
+      group.title.textContent = '执行过程'
     }
   }
 
-  function finishThinkingRun(runId) {
+  function finishThinkingRun(runId, timestamp) {
     const group = thinkingRuns.get(runId)
     if (!group) return
+    group.finishedAt ??= timestamp ?? Date.now()
     const unfinished = [...group.blocks].filter(([, block]) => !block.completed)
     removeThinkingBlocks(runId, unfinished.map(([id]) => id))
-    if (group.blocks.size === 0) return
-    group.card.dataset.thinkingStatus = 'completed'
-    group.summary.textContent = '模型思考'
+    if (!group.flow.childElementCount) return
+    group.panel.dataset.thinkingStatus = 'completed'
+    group.status.textContent = '已结束'
   }
 
   const toolTimeFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -826,22 +880,26 @@
   }
   const BASH_SILENCE_MS = 30_000
 
-  function createToolCard() {
-    const node = createMessageNode('system')
-    node.classList.add('tool-card')
-    const header = document.createElement('div')
+  function createToolStep() {
+    const node = document.createElement('details')
+    node.className = 'tool-step'
+    const header = document.createElement('summary')
     header.className = 'tool-header'
     const name = document.createElement('strong')
     name.className = 'tool-name'
     const status = document.createElement('span')
     status.className = 'tool-status'
-    header.append(name, status)
+    const target = document.createElement('span')
+    target.className = 'tool-target'
+    const duration = document.createElement('span')
+    duration.className = 'tool-duration'
+    header.append(name, target, status, duration)
 
     const timings = document.createElement('div')
     timings.className = 'tool-timings'
-    for (const [key, label, tag] of [['start', '开始', 'time'], ['end', '结束', 'time'], ['duration', '耗时', 'span']]) {
+    for (const [key, label] of [['start', '开始'], ['end', '结束']]) {
       const field = document.createElement('span')
-      const value = document.createElement(tag)
+      const value = document.createElement('time')
       value.className = `tool-${key}`
       field.append(`${label} `, value)
       timings.appendChild(field)
@@ -854,14 +912,21 @@
     silence.hidden = true
     const output = document.createElement('pre')
     output.className = 'tool-output'
-    node.append(header, timings, summary, silence, output)
+    output.tabIndex = 0
+    output.setAttribute('aria-label', '工具输出')
+    const detail = document.createElement('div')
+    detail.className = 'tool-details'
+    detail.append(timings, summary, silence, output)
+    node.append(header, detail)
     return node
   }
 
   function updateBashCardClock({ activity, node }, now) {
     const { startedAt, lastOutputAt } = activity
     const seconds = Math.floor(Math.max(0, now - startedAt) / 1000)
-    node.querySelector('.tool-duration').textContent = `${seconds} 秒`
+    const duration = node.querySelector('.tool-duration')
+    duration.hidden = false
+    duration.textContent = `${seconds} 秒`
     const silence = node.querySelector('.tool-silence')
     const message = now - (lastOutputAt ?? startedAt) < BASH_SILENCE_MS ? '' : lastOutputAt === undefined
       ? '命令仍在执行，暂未收到输出'
@@ -882,27 +947,33 @@
     }
   }
 
-  function renderToolActivity(activity) {
+  function renderToolActivity(activity, runId) {
     const { id, toolName, summary, startedAt, finishedAt, durationMs, outputPreview = '', status } = activity
-    const followMessages = isNearMessagesBottom()
+    const followMessages = isFollowingMessages()
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
-      node = createToolCard()
-      messagesEl.appendChild(node)
+      node = createToolStep()
+      node.open = toolName === 'Bash' && status === 'running'
+      const flow = activeThinkingEnabled && runId ? getThinkingRun(runId).flow : messagesEl
+      flow.appendChild(node)
       messageNodes.set(id, node)
     }
     node.dataset.toolStatus = status
     node.querySelector('.tool-name').textContent = toolName
     node.querySelector('.tool-status').textContent = toolStatusLabels[status]
+    const target = node.querySelector('.tool-target')
+    target.textContent = /^(?:[A-Za-z]:)?[\\/]/.test(summary ?? '') && !summary.includes(' · ') ? basenameOf(summary) : (summary ?? '')
+    target.hidden = !summary
     for (const [selector, timestamp] of [['.tool-start', startedAt], ['.tool-end', finishedAt]]) {
       const time = node.querySelector(selector)
       time.textContent = timestamp === undefined ? '—' : toolTimeFormat.format(timestamp)
       if (timestamp !== undefined) time.dateTime = new Date(timestamp).toISOString()
       else time.removeAttribute('datetime')
     }
-    const duration = durationMs === undefined ? '—' : durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(2)} 秒`
-    node.querySelector('.tool-duration').textContent = duration
+    const duration = node.querySelector('.tool-duration')
+    duration.hidden = durationMs === undefined
+    duration.textContent = durationMs === undefined ? '' : durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(2)} 秒`
 
     const detail = node.querySelector('.tool-summary')
     detail.textContent = summary ?? ''
@@ -927,6 +998,33 @@
     }
     syncBashCardTicker()
     if (followMessages) scrollToBottom()
+  }
+
+  /** 展示实际绑定的目标前后值。展开详情不提交回答。 */
+  function renderGoalChangeDetails(options) {
+    const details = document.createElement('details')
+    details.className = 'goal-change-details'
+    const summary = document.createElement('summary')
+    summary.textContent = '查看目标变更详情'
+    details.append(summary)
+    for (const { label, changes } of options) {
+      const title = document.createElement('strong')
+      title.textContent = label
+      const list = document.createElement('ul')
+      for (const { before, after } of changes) {
+        const item = document.createElement('li')
+        for (const [stage, goal] of [['变更前', before], ['变更后', after]]) {
+          const row = document.createElement('p')
+          row.textContent = goal
+            ? `${stage}｜${goal.condition}。${goal.acceptance}。依据：${goal.source}`
+            : `${stage}｜${before ? '移除此目标' : '无此目标'}`
+          item.append(row)
+        }
+        list.append(item)
+      }
+      details.append(title, list)
+    }
+    return details
   }
 
   function appendInteractionCard(interaction) {
@@ -1021,6 +1119,9 @@
           const title = document.createElement('strong')
           title.textContent = q.header ? `${q.header}: ${q.question}` : q.question
           qBlock.appendChild(title)
+          if (idx === 0 && interaction.goalChangeDetails?.length) {
+            qBlock.append(renderGoalChangeDetails(interaction.goalChangeDetails))
+          }
 
           const selectedSet = new Set()
           const optionBtns = []
@@ -1246,7 +1347,7 @@
       return
     }
     if (!previewState) {
-      for (const activity of ev.toolActivities ?? []) renderToolActivity(activity)
+      for (const activity of ev.toolActivities ?? []) renderToolActivity(activity, ev.runId)
     }
     switch (ev.type) {
       case 'session.state':
@@ -1291,10 +1392,10 @@
         appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp)
         break
       case 'thinking.delta':
-        if (!previewState && ev.delta) renderThinkingBlock(ev.runId, ev.blockId, ev.delta, false, true)
+        if (!previewState && ev.delta) renderThinkingBlock(ev.runId, ev.blockId, ev.delta, false, { append: true, timestamp: ev.timestamp })
         break
       case 'thinking.completed':
-        if (!previewState) renderThinkingBlock(ev.runId, ev.blockId, ev.text, true)
+        if (!previewState) renderThinkingBlock(ev.runId, ev.blockId, ev.text, true, { timestamp: ev.timestamp })
         break
       case 'thinking.discarded':
         if (!previewState) removeThinkingBlocks(ev.runId, ev.blockIds)
@@ -1340,7 +1441,7 @@
         running = false
         statusHintText = ''
         if (!previewState) {
-          finishThinkingRun(ev.runId)
+          finishThinkingRun(ev.runId, ev.timestamp)
           setStatus(
             `当前会话 #${activeSessionId ? activeSessionId.slice(0, 8) : ''}${activeUserId !== null ? ` (${activeUserId})` : ''} · 上轮: ${ev.result.status}`,
             ev.result.status === 'completed' ? 'ready' : 'error',

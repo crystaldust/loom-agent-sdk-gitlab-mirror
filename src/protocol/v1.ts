@@ -20,6 +20,7 @@ export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
 export const SDK_SERVER_CAPABILITY_THINKING = 'sdk-thinking-v1' as const
+export const SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION = 'sdk-submission-validation-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
 
@@ -121,6 +122,7 @@ export const ThreadStartParamsSchema = z.object({
   skillsDirs: z.array(AbsolutePathSchema).min(1).max(MAX_SKILLS_DIRS).optional(),
   outputDir: AbsolutePathSchema.optional(),
   verifySubmittedFiles: z.boolean().optional(),
+  validateSubmittedResult: z.boolean().optional(),
   persistenceMode: z.enum(['disabled', 'create_or_resume', 'resume_only']).default('disabled'),
   journalFile: AbsolutePathSchema.optional(),
   lockFile: AbsolutePathSchema.optional(),
@@ -490,6 +492,13 @@ export const ArtifactVerifyRequestEventSchema = z.object({
   files: z.array(ArtifactVerifyCandidateFileSchema).min(1),
 })
 
+export const SubmissionValidateRequestEventSchema = z.strictObject({
+  type: z.literal('submission_validate_request'),
+  requestId: z.string().min(1),
+  data: z.unknown().optional(),
+  filesCount: z.number().int().nonnegative(),
+})
+
 export const TurnAcceptedEventSchema = z.object({
   type: z.literal('turn_accepted'),
   logId: z.string().min(1),
@@ -577,6 +586,7 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   SubmitResultCandidateEventSchema,
   SubmitResultFailedEventSchema,
   ArtifactVerifyRequestEventSchema,
+  SubmissionValidateRequestEventSchema,
   TurnAcceptedEventSchema,
   TurnFinishedEventSchema,
   CompactionStatusEventSchema,
