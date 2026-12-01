@@ -116,9 +116,10 @@ test('resolves the QYWX profile and declared skill directories, materializes the
     skillsDirs: ['/qywx-bundle/code/.qywx/development/common', '/qywx-bundle/code/.qywx/development/navigation'],
   })
   assert.equal(project.setupScript, '/opt/ros/jazzy/setup.bash')
-  assert.deepEqual(project.artifacts, [{
-    source: join(project.root, project.artifactInputs[0].directory, 'install'), target: '/opt/nav', architecture: 'x86_64',
-  }])
+  const artifactSource = join(project.root, project.artifactInputs[0].directory, 'install')
+  assert.deepEqual(project.artifacts, ['/opt/nav', '/ros2_ws/install'].map(target => ({
+    source: artifactSource, target, architecture: 'x86_64',
+  })))
   assert.equal(await readFile(join(project.artifacts[0].source, 'plugin'), 'utf8'), 'artifact content')
   if (process.platform !== 'win32') {
     assert.equal((await stat(join(project.artifacts[0].source, 'plugin'))).mode & 0o777, 0o755)
@@ -240,7 +241,8 @@ test('selects a direct container profile and keeps its root workspace separate f
 
   const offline = await importHardwareProject(source, home, 'directory', async () => 'usv_px4/offline')
   assert.notEqual(offline.id, project.id)
-  assert.equal(offline.artifacts[0].target, '/opt/agent_platform')
+  assert.deepEqual(offline.artifacts.map(artifact => artifact.target), ['/opt/agent_platform', '/workspace/install'])
+  assert.equal(offline.artifacts[0].source, offline.artifacts[1].source)
   assert.equal(await readFile(join(offline.root, 'workspace/project.txt'), 'utf8'), 'original source')
 })
 
@@ -278,8 +280,9 @@ test('applies each Artifact contract independently and restores a missing execut
   manifest[1] = JSON.stringify(legacy)
   await writeFile(zip, zipFile(files))
   const project = await importHardwareProject(zip, home)
-  const [artifact] = project.artifacts
+  const [artifact, workspaceArtifact] = project.artifacts
   assert.equal(artifact.setup, '/opt/nav/setup.bash')
+  assert.equal(workspaceArtifact.setup, '/ros2_ws/install/setup.bash')
   assert.equal(artifact.rosDistro, 'jazzy')
   await writeFile(join(project.root, 'state/session-fixture'), 'saved state')
   await rm(dirname(artifact.source), { recursive: true })
@@ -287,6 +290,34 @@ test('applies each Artifact contract independently and restores a missing execut
   await ensureHardwareArtifacts(await restoreHardwareProject(home, project.id, project.info.profile))
   assert.equal(await readFile(join(project.root, 'state/session-fixture'), 'utf8'), 'saved state')
   if (process.platform !== 'win32') assert.equal((await stat(join(artifact.source, 'plugin'))).mode & 0o777, 0o755)
+})
+
+test('deduplicates matching Artifact targets and rejects conflicting workspace targets', async t => {
+  const directory = await temp(t)
+  const zip = join(directory, 'workspace-mount.zip')
+  const home = join(directory, 'projects')
+  const payload = await artifactArchive({ name: 'install/plugin', type: 'file' })
+  const files = projectFiles(payload)
+  const profile = files.find(([file]) => file.endsWith('/profile.yaml'))
+  profile[1] = profile[1].replace('/opt/nav', '/ros2_ws/install')
+  await writeFile(zip, zipFile(files))
+  const project = await importHardwareProject(zip, home)
+  assert.deepEqual(project.artifacts.map(artifact => artifact.target), ['/ros2_ws/install'])
+
+  profile[1] = profile[1].replace('/ros2_ws/install', '/ros2_ws/delivery')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/delivery/)
+
+  profile[1] = profile[1].replace('/ros2_ws/delivery', '/opt/nav')
+  profile[1] += '  - id: other\n    target: /opt/other\n    delivery: mount\n'
+  const release = files.find(([file]) => file.endsWith('/release-manifest.json'))
+  const manifest = files.find(([file]) => file.endsWith('/artifact.json'))
+  const meta = JSON.parse(release[1])
+  meta.artifacts.push({ id: 'other', manifest: 'artifacts/other.json' })
+  release[1] = JSON.stringify(meta)
+  files.push([manifest[0].replace('artifact.json', 'other.json'), JSON.stringify({ ...JSON.parse(manifest[1]), id: 'other' })])
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/install/)
 })
 
 test('rejects unsupported versions and duplicate manifest keys with file diagnostics', async t => {

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { join, posix } from 'node:path'
 import { promisify } from 'node:util'
 import { checkDockerWorkspace, getContainerMountSpecs } from '@loom/agent-sdk'
@@ -62,10 +62,13 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
     ...project.artifacts.map(({ source, target }) => ({ hostPath: source, containerPath: target, readOnly: true })),
   ]
   const sdkMounts = getContainerMountSpecs({ targetArch: 'x64', hostStateDir: binding.hostStateDir })
+  const artifactTargets = new Set(project.artifacts.map(artifact => artifact.target))
   const mountTargets = [...mounts.map(mount => mount.containerPath), ...sdkMounts.map(mount => mount.target)]
   for (const [index, target] of mountTargets.entries()) {
-    const overlap = mountTargets.slice(0, index).find(other =>
-      target === other || target.startsWith(other + '/') || other.startsWith(target + '/'))
+    const workspaceChild = target !== workspaceRoot && isWithin(workspaceRoot, target) && artifactTargets.has(target)
+    if (workspaceChild) await checkWorkspaceMountPoint(join(root, 'workspace'), posix.relative(workspaceRoot, target))
+    const overlap = mountTargets.slice(0, index).find(other => !(other === workspaceRoot && workspaceChild) &&
+      (isWithin(other, target) || isWithin(target, other)))
     if (overlap) throw new Error(`容器挂载目标重叠：${overlap} 和 ${target}`)
   }
   const image = await docker(['image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}', '--', project.info.image], signal)
@@ -153,6 +156,19 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
       await docker(['container', 'rm', '--force', created]).catch(() => undefined)
     }
     throw error
+  }
+}
+
+async function checkWorkspaceMountPoint(workspace: string, target: string) {
+  let path = workspace
+  for (const part of target.split('/')) {
+    path = join(path, part)
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    if (!info) return
+    if (!info.isDirectory()) throw new Error(`工作区内的 Artifact 挂载点必须是普通目录：${path}`)
   }
 }
 

@@ -420,23 +420,19 @@ async function resolveHardwareProject(
   const artifacts: HardwareProject['artifacts'] = []
   const artifactInputs: HardwareProject['artifactInputs'] = []
   for (const { id: artifactId, target, delivery } of declaredArtifacts) {
-    const records = release.artifacts.filter(artifact => artifact.id === artifactId)
-    if (records.length !== 1 || artifactInputs.some(input => input.artifact.id === artifactId) ||
-      ['/opt/loom', '/opt/ros', '/var/loom-home/.loom', HARDWARE_BUNDLE_MOUNT, workspaceRoot, ...artifacts.map(artifact => artifact.target)]
-        .some(reserved => isWithin(reserved, target) || isWithin(target, reserved))) {
-      throw new Error(`Artifact 清单或挂载目标无效：${artifactId}`)
+    const record = release.artifacts.find(artifact => artifact.id === artifactId)
+    if (!record || artifactInputs.some(input => input.artifact.id === artifactId)) {
+      throw new Error(`Artifact 清单缺失或 Profile 重复选择制品：${artifactId}`)
     }
-    if (!target.startsWith('/opt/')) throw new Error(`Demo 仅支持 /opt 下的 Artifact 挂载目录：${target}`)
     if (delivery === 'copy') {
       throw new Error(`Demo 暂不支持 Artifact delivery: copy：${artifactId}`)
     }
-    const input = await readArtifact(bundle, records[0].manifest, artifactId, sdk.apiVersion)
-    if (stage) await materializeArtifact(stage, input)
+    const input = await readArtifact(bundle, record.manifest, artifactId, sdk.apiVersion)
     const installPath = join(root, input.directory, input.install)
-    artifacts.push({
-      source: installPath, target, architecture: input.artifact.architecture,
-      ...(input.setup && { setup: posix.join(target, input.setup), rosDistro: input.rosDistro }),
-    })
+    for (const destination of new Set([target, posix.join(workspaceRoot, input.install)])) {
+      addArtifactMount(installPath, destination, input)
+    }
+    if (stage) await materializeArtifact(stage, input)
     artifactInputs.push(stage ? {
       ...input, path: join(root, relative(stage, input.path)), payloadPath: join(root, relative(stage, input.payloadPath)),
     } : input)
@@ -462,6 +458,25 @@ async function resolveHardwareProject(
     runOptions,
   }
   return { project, sourcePlacement }
+
+  function addArtifactMount(source: string, target: string, input: HardwareProject['artifactInputs'][number]) {
+    const reserved = [
+      '/opt/loom', '/opt/ros', '/var/loom-home/.loom', HARDWARE_BUNDLE_MOUNT,
+      posix.join(workingDirectory, '.qywx'), posix.join(workspaceRoot, 'delivery'),
+      posix.join(workspaceRoot, 'log', 'ros'), ...artifacts.map(artifact => artifact.target),
+    ]
+    const overlap = reserved.find(path => isWithin(path, target) || isWithin(target, path))
+    if (overlap || isWithin(target, workspaceRoot) || isWithin(target, workingDirectory)) {
+      throw new Error(`Artifact ${input.artifact.id} 挂载目标冲突：${target} 与 ${overlap ?? workingDirectory}`)
+    }
+    if (!target.startsWith('/opt/') && !isWithin(workspaceRoot, target)) {
+      throw new Error(`Demo 仅支持 /opt 或 workspace 下的 Artifact 挂载目录：${target}`)
+    }
+    artifacts.push({
+      source, target, architecture: input.artifact.architecture,
+      ...(input.setup && { setup: posix.join(target, input.setup), rosDistro: input.rosDistro }),
+    })
+  }
 
   function resolveOperation(
     name: string, operation: Omit<QywxOperation, 'name' | 'workdir' | 'setup'> & { workdir?: string; setup?: string[] }, file: string, group = false,
