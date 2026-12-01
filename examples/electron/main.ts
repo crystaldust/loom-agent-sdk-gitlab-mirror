@@ -58,6 +58,7 @@ interface ChatRecord {
   role: 'user' | 'assistant' | 'system' | 'thinking'
   text: string
   timestamp?: number
+  thinkingFinishedAt?: number
   runId?: string
   status?: string
   toolActivity?: ToolActivity
@@ -595,8 +596,12 @@ function forwardEventToRenderer(event: AgentEvent): void {
     const { blockId: id, runId } = event
     const completed = event.type === 'thinking.completed'
     if (completed || event.delta) {
-      const text = completed ? event.text : (liveChat.history.get(id)?.text ?? '') + event.delta
-      liveChat.history.set(id, { id, role: 'thinking', text, runId, status: completed ? 'completed' : 'streaming' })
+      const previous = liveChat.history.get(id)
+      const text = completed ? event.text : (previous?.text ?? '') + event.delta
+      liveChat.history.set(id, {
+        id, role: 'thinking', text, runId, status: completed ? 'completed' : 'streaming',
+        timestamp: previous?.timestamp ?? event.timestamp,
+      })
     }
   } else if (event.type === 'thinking.discarded') {
     for (const id of event.blockIds) liveChat.history.delete(id)
@@ -620,9 +625,9 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
   } else if (event.type === 'run.completed') {
     for (const [id, record] of liveChat.history) {
-      if (record.runId === event.runId && record.role === 'thinking' && record.status === 'streaming') {
-        liveChat.history.delete(id)
-      }
+      if (record.runId !== event.runId || record.role !== 'thinking') continue
+      if (record.status === 'streaming') liveChat.history.delete(id)
+      else record.thinkingFinishedAt = event.timestamp
     }
     if (liveChat.runBudget?.exceeded) {
       executionBudgetMessage = `本轮执行达到 ${executionBudgetMs() / 1_000} 秒预算，已停止。`
@@ -831,7 +836,13 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
-    instructions: [knowledge.instructions, config.instructions?.trim()].filter(Boolean).join('\n\n'),
+    instructions: [
+      knowledge.instructions,
+      config.instructions?.trim(),
+      config.thinking === true
+        ? '请用简体中文输出每轮的思考过程和最终回答。调用 Read 等工具前后的分析也用简体中文。代码、文件路径和工具名保留原文。'
+        : undefined,
+    ].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
     permissionMode: projectDesign ? 'default' : config.permissionMode,
@@ -1476,12 +1487,16 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
   await writeFile(join(workspaceRoot, smokeThinkingFile), smokeThinkingFileData)
   const reload = () => window.loadFile(join(__dirname, 'index.html'))
   const thinkingCard = 'document.querySelector("#messages details.model-thinking")'
-  const partialVisible = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
+  const thinkingDuration = `${thinkingCard}?.querySelector("summary > time.model-thinking-duration:last-child")`
+  const durationSeconds = `Number(${thinkingDuration}?.dateTime.slice(2, -1))`
+  const partialRendered = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
+  const collapsedWithClock = `${partialRendered} && !${thinkingCard}.open && ${thinkingDuration}?.getClientRects().length > 0`
   const finalVisible = `document.querySelectorAll("#messages details.model-thinking").length === 1
-    && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] p"))
-      .map(node => node.textContent).join("|") === ${JSON.stringify([smokeThinkingFull, ...smokeThinkingAfterRead].join('|'))}
-    && Array.from(document.querySelectorAll("#messages .tool-card[data-tool-status=succeeded]"))
-      .filter(node => node.querySelector('.tool-name')?.textContent === 'Read').length === 1
+    && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] .model-thinking-flow > *"))
+      .map(node => node.matches('.tool-step[data-tool-status=succeeded]') ? node.querySelector('.tool-name').textContent : node.textContent)
+      .join("|") === ${JSON.stringify([smokeThinkingFull, 'Read', ...smokeThinkingAfterRead].join('|'))}
+    && document.querySelectorAll("#messages .tool-step").length === 1
+    && document.querySelector("#messages .tool-target")?.textContent === ${JSON.stringify(smokeThinkingFile)}
     && Array.from(document.querySelectorAll("#messages .msg.assistant .msg-text")).some(node => node.textContent === ${JSON.stringify(smokeThinkingAnswer)})`
   const canSend = '!document.getElementById("sendBtn").disabled'
   await reload()
@@ -1501,21 +1516,27 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
       prompt.dispatchEvent(new Event('input'));
       document.getElementById('sendBtn').click();
     })()`)
-    await waitForSmokeUi(window, partialVisible, 'thinking delta before tool call')
+    await waitForSmokeUi(window, collapsedWithClock, 'live thinking starts collapsed with visible duration')
+    const initialSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await waitForSmokeUi(window, `${collapsedWithClock} && ${durationSeconds} === ${initialSeconds + 1}`, 'collapsed thinking duration ticks')
     const blocks = requireSession().getState().activeRun?.thinkingBlocks
     if (blocks?.length !== 1 || blocks[0]?.text !== smokeThinkingPartial || blocks[0].completed) {
       throw new Error('SDK did not include the in-flight thinking block in its snapshot')
     }
     await reload()
     await waitForSmokeUi(window,
-      `${partialVisible} && document.getElementById("thinkingCheckbox").checked
-      && document.querySelectorAll("#messages details.model-thinking").length === 1`, 'thinking delta restored without duplication')
+      `${collapsedWithClock} && ${durationSeconds} >= ${initialSeconds + 1} && document.getElementById("thinkingCheckbox").checked
+      && document.querySelectorAll("#messages details.model-thinking").length === 1`, 'thinking delta and elapsed time restored')
+    const restoredSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await waitForSmokeUi(window, `${collapsedWithClock} && ${durationSeconds} === ${restoredSeconds + 1}`, 'restored thinking duration continues ticking')
     await window.webContents.executeJavaScript(`(() => {
       const details = ${thinkingCard};
-      details.querySelector('summary').click();
+      const summary = details.querySelector('summary');
+      summary.click();
       if (!details.open) throw new Error('Thinking did not expand');
-      details.querySelector('summary').click();
+      summary.click();
       if (details.open) throw new Error('Thinking did not collapse');
+      summary.click();
 
       const messages = document.getElementById('messages');
       const layout = document.createElement('style');
@@ -1542,7 +1563,7 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
     })()`)
     if (!releaseSmokeStream) throw new Error('Thinking stream did not reach the reload checkpoint')
     releaseSmokeStream()
-    await waitForSmokeUi(window, `${finalVisible} && ${canSend}`, 'merged thinking and successful Read card')
+    await waitForSmokeUi(window, `${finalVisible} && ${canSend} && ${thinkingCard}.open`, 'interleaved thoughts, Read step and merged thinking')
     const scroll = await window.webContents.executeJavaScript('window.smokeThinkingScroll')
     if (!scroll?.keptReadingPosition || !scroll.followedAtBottom) {
       throw new Error('Thinking scroll did not keep reading position or follow the bottom: ' + JSON.stringify(scroll))
@@ -1550,11 +1571,29 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
     if (requireSession().getState().lastResult?.text !== smokeThinkingAnswer) {
       throw new Error('Thinking leaked into the final response')
     }
+    const finalSeconds = await window.webContents.executeJavaScript(durationSeconds)
+    await window.webContents.executeJavaScript('new Promise(resolve => setTimeout(resolve, 1100))')
+    if (finalSeconds < restoredSeconds + 1 || await window.webContents.executeJavaScript(durationSeconds) !== finalSeconds) {
+      throw new Error('Thinking duration did not freeze on completion')
+    }
     await reload()
-    await waitForSmokeUi(window, finalVisible, 'merged thinking and Read card restored')
+    await waitForSmokeUi(window, `${finalVisible} && !${thinkingCard}.open && ${durationSeconds} === ${finalSeconds}`,
+      'restored process, tool step and final duration')
+    await window.webContents.executeJavaScript(`(() => {
+      const process = ${thinkingCard};
+      process.querySelector('summary').click();
+      const tool = process.querySelector('.tool-step');
+      if (tool.open) throw new Error('Tool details should start collapsed');
+      tool.querySelector('summary').click();
+      if (!tool.open || !tool.querySelector('time.tool-start[datetime]') || !tool.querySelector('time.tool-end[datetime]')) {
+        throw new Error('Tool details did not show its timing');
+      }
+    })()`)
     console.log('ELECTRON_THINKING_RESULT:', JSON.stringify({
       defaultOff: true, streamed: true, collapsedAndExpanded: true, pendingReload: true,
       completedReload: true, readToolRoundTrip: true, mergedThinking: true, toolCardsVisible: true,
+      interleavedToolSteps: true, toolDetailsExpandable: true,
+      defaultCollapsed: true, durationTicks: true, durationRestored: true, durationFrozen: true,
       scroll,
     }))
   } finally {
