@@ -585,8 +585,24 @@ class StreamAccumulator {
       } else if (type === 'thinking') {
         const publicMessageId = typeof raw.thinkingBlockId === 'string' ? raw.thinkingBlockId : undefined
         // 直连 SDK 仅投递显式开启后由内核编号的思考块。旧宿主继续使用原有事件。
-        if (!this.perBlockTextIds || publicMessageId) {
-          this.blocks.set(idx, { type: 'thinking', textBuffer: '', inputJsonBuffer: '', publicMessageId })
+        if (this.perBlockTextIds && !publicMessageId) return out
+        const initial = this.perBlockTextIds && typeof block?.thinking === 'string' ? block.thinking : ''
+        this.blocks.set(idx, {
+          type: 'thinking',
+          textBuffer: initial,
+          inputJsonBuffer: '',
+          publicMessageId,
+          lastEmittedTextLen: initial.length,
+        })
+        if (publicMessageId && initial) {
+          out.partials.push({
+            id: publicMessageId,
+            type: 'thinking',
+            delta: initial,
+            accumulated: initial,
+            messageId: this.currentMessageId,
+            blockIndex: idx,
+          })
         }
       } else if (type === 'tool_use') {
         const toolId = String(block!.id ?? '')

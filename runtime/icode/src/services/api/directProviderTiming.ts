@@ -74,6 +74,7 @@ export function isDirectProviderContentEvent(event: BetaRawMessageStreamEvent, t
   if (event.type === 'content_block_start') {
     const block = event.content_block
     if (block.type === 'text') return typeof block.text === 'string' && block.text.length > 0
+    if (block.type === 'thinking') return thinkingEnabled && typeof block.thinking === 'string' && block.thinking.length > 0
     // The provider has begun generating a tool invocation, even if its input is empty.
     return block.type === 'tool_use' || block.type === 'server_tool_use'
   }

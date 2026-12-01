@@ -17,7 +17,7 @@
 首次安装和每次替换 SDK 时，在示例目录显式安装配套的本地归档。该命令同时安装 Demo 依赖。
 
 ```bash
-npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.11.tgz
+npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.12.tgz
 ```
 
 从 SDK 仓库运行示例时，配套归档生成在仓库的 `dist/delivery/`，也可以在示例目录执行 `npm ci`。

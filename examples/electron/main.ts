@@ -128,6 +128,7 @@ const smokeFullText = smokePartialText + 'Both questions should survive.'
 const smokeThinkingPrompt = '读取工作区文件并验证模型思考。'
 const smokeThinkingPartial = '我先读取工作区文件。'
 const smokeThinkingFull = smokeThinkingPartial + '然后核对返回内容。'
+const smokeThinkingAfterRead = ['文件内容已核对。', '现在可以回答。'] as const
 const smokeThinkingSignature = 'smoke-thinking-signature'
 const smokeThinkingTool = 'smoke_read_for_thinking'
 const smokeThinkingFile = 'thinking-smoke.txt'
@@ -310,7 +311,7 @@ async function ensureMockSseServer(): Promise<string> {
           ))
           if (!valid || thinkingReadResult) {
             if (valid) {
-              for (const [index, text] of ['文件内容已核对。', '现在可以回答。'].entries()) {
+              for (const [index, text] of smokeThinkingAfterRead.entries()) {
                 sendEvt('content_block_start', { index, content_block: { type: 'thinking', thinking: '', signature: '' } })
                 sendThinkingDelta(text, index)
                 finishThinking(index)
@@ -1510,7 +1511,7 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
   const partialVisible = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
   const finalVisible = `document.querySelectorAll("#messages details.model-thinking").length === 1
     && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] p"))
-      .map(node => node.textContent).join("|") === ${JSON.stringify([smokeThinkingFull, '文件内容已核对。', '现在可以回答。'].join('|'))}
+      .map(node => node.textContent).join("|") === ${JSON.stringify([smokeThinkingFull, ...smokeThinkingAfterRead].join('|'))}
     && Array.from(document.querySelectorAll("#messages .tool-card[data-tool-status=succeeded]"))
       .filter(node => node.querySelector('.tool-name')?.textContent === 'Read').length === 1
     && Array.from(document.querySelectorAll("#messages .msg.assistant .msg-text")).some(node => node.textContent === ${JSON.stringify(smokeThinkingAnswer)})`
@@ -1547,10 +1548,37 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
       if (!details.open) throw new Error('Thinking did not expand');
       details.querySelector('summary').click();
       if (details.open) throw new Error('Thinking did not collapse');
+
+      const messages = document.getElementById('messages');
+      const layout = document.createElement('style');
+      layout.textContent = '#messages { max-height: 144px; overflow-anchor: none; }'
+        + '#messages .model-thinking-text { min-height: 96px; }';
+      document.head.append(layout);
+      // Measure immediately after the renderer consumes each delta, before the final answer scrolls the timeline.
+      const scroll = window.smokeThinkingScroll = {};
+      let beforeFollowing;
+      const unsubscribe = window.agentChat.onEvent(event => {
+        if (event.type === 'tool.completed' && event.toolName === 'Read') {
+          details.open = true;
+          messages.scrollTop = 0;
+        } else if (event.type === 'thinking.delta' && event.delta === ${JSON.stringify(smokeThinkingAfterRead[0])}) {
+          scroll.keptReadingPosition = messages.scrollTop === 0 && messages.scrollHeight - messages.clientHeight >= 24;
+          messages.scrollTop = messages.scrollHeight;
+          beforeFollowing = messages.scrollTop;
+        } else if (event.type === 'thinking.delta' && event.delta === ${JSON.stringify(smokeThinkingAfterRead[1])}) {
+          scroll.followedAtBottom = messages.scrollTop > beforeFollowing
+            && messages.scrollHeight - messages.clientHeight - messages.scrollTop < 1;
+          unsubscribe();
+        }
+      });
     })()`)
     if (!releaseSmokeStream) throw new Error('Thinking stream did not reach the reload checkpoint')
     releaseSmokeStream()
     await waitForSmokeUi(window, `${finalVisible} && ${canSend}`, 'merged thinking and successful Read card')
+    const scroll = await window.webContents.executeJavaScript('window.smokeThinkingScroll')
+    if (!scroll?.keptReadingPosition || !scroll.followedAtBottom) {
+      throw new Error('Thinking scroll did not keep reading position or follow the bottom: ' + JSON.stringify(scroll))
+    }
     if (requireSession().getState().lastResult?.text !== smokeThinkingAnswer) {
       throw new Error('Thinking leaked into the final response')
     }
@@ -1559,6 +1587,7 @@ async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string)
     console.log('ELECTRON_THINKING_RESULT:', JSON.stringify({
       defaultOff: true, streamed: true, collapsedAndExpanded: true, pendingReload: true,
       completedReload: true, readToolRoundTrip: true, mergedThinking: true, toolCardsVisible: true,
+      scroll,
     }))
   } finally {
     releaseSmokeStream?.()

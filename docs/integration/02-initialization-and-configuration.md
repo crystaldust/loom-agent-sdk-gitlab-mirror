@@ -148,7 +148,7 @@ export interface ModelConfig {
 | 字段 | 范围 |
 |---|---|
 | responseHeadersMs | 每次 HTTP 发送后等待响应头 |
-| firstContentMs | 从该逻辑调用首次发送到首个有效内容，涵盖此前的重试。有效内容包括非空文本、工具生成，以及启用思考时的非空思考增量 |
+| firstContentMs | 从该逻辑调用首次发送到首个有效内容，涵盖此前的重试。有效内容包括非空文本、工具生成，以及启用思考时起始帧或增量帧中的非空思考文本 |
 | streamIdleMs | SSE 流内等待有效内容的间隔，纯元事件不会刷新显式配置的窗口 |
 | retryBudgetMs | 逻辑调用的自动重试预算，覆盖重试退避和发起重试后的首内容等待。Retry-After 超出剩余预算时结束重试 |
 
@@ -158,7 +158,7 @@ export interface ModelConfig {
 
 为了安全适配 DeepSeek 等 Anthropic Messages 兼容网关，SDK 对出站模型请求强制执行以下策略（宿主无需额外传参）：
 
-- **思考模式**。默认关闭。DeepSeek 官方 Anthropic 根地址 `https://api.deepseek.com/anthropic` 默认发送 `thinking: { type: 'disabled' }`，其他兼容端点默认省略该字段。显式设为 `model.thinking: true` 后，主对话请求发送 `thinking: { type: 'enabled' }` 并省略 `temperature`。宿主应选用接受该参数、且支持带签名思考块与工具结果回传的端点。开启后，非空思考增量计入首内容和流空闲计时。思考文本事件及窗口恢复见 [05 事件流](05-events-and-message-formats.md)。
+- **思考模式**。默认关闭。DeepSeek 官方 Anthropic 根地址 `https://api.deepseek.com/anthropic` 默认发送 `thinking: { type: 'disabled' }`，其他兼容端点默认省略该字段。显式设为 `model.thinking: true` 后，主对话请求发送 `thinking: { type: 'enabled' }` 并省略 `temperature`。宿主应选用接受该参数、且支持带签名思考块与工具结果回传的端点。开启后，起始帧或增量帧中的非空思考文本计入首内容和流空闲计时。思考文本事件及窗口恢复见 [05 事件流](05-events-and-message-formats.md)。
 
 开启思考的会话在创建或续聊握手时要求 Runtime 提供 `sdk-thinking-v1` 能力。缺少该能力时返回 `protocol_mismatch`。关闭时 SDK 省略回传给 Runtime 的思考配置字段，支持同一私有协议版本内的旧 Runtime。
 - **精简请求字段**：请求体省略顶层 `session_id`、额外扩展 body 与实验性 beta header。工具定义仅发送标准 `name`、`description`、`input_schema`，防止网关因 `Extra inputs are not permitted` 报错。

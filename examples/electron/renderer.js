@@ -419,6 +419,10 @@
     messagesEl.scrollTop = messagesEl.scrollHeight
   }
 
+  function isNearMessagesBottom() {
+    return messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 24
+  }
+
   function removeEmptyState() {
     const empty = messagesEl.querySelector('.empty-state')
     if (empty) empty.remove()
@@ -761,6 +765,7 @@
   }
 
   function renderThinkingBlock(runId, blockId, text, completed, append = false) {
+    const followMessages = isNearMessagesBottom()
     let group = thinkingRuns.get(runId)
     if (!group) {
       removeEmptyState()
@@ -786,7 +791,7 @@
     block.completed = completed
     if (append) block.node.append(text)
     else block.node.textContent = text
-    scrollToBottom()
+    if (followMessages) scrollToBottom()
   }
 
   function removeThinkingBlocks(runId, blockIds) {
@@ -879,7 +884,7 @@
 
   function renderToolActivity(activity) {
     const { id, toolName, summary, startedAt, finishedAt, durationMs, outputPreview = '', status } = activity
-    const followMessages = messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 24
+    const followMessages = isNearMessagesBottom()
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {

@@ -470,11 +470,12 @@ it('keeps the first-content deadline active while the provider only sends hidden
   })
 })
 
-it('counts opt-in thinking as first content and retracts it when the stream breaks mid-block', async () => {
+it.each(['start', 'delta'] as const)('counts opt-in thinking from a %s frame as first content and retracts it on disconnect', async source => {
+  const thought = 'Unfinished fixture thought'
   await withRuntimeFixture({ thinking: true, timeouts: { firstContentMs: 350, streamIdleMs: 1000 } }, ({ res }) => {
     beginReply(res)
-    frame(res, 'content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })
-    frame(res, 'content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'Unfinished fixture thought' } })
+    frame(res, 'content_block_start', { index: 0, content_block: { type: 'thinking', thinking: source === 'start' ? thought : '', signature: '' } })
+    if (source === 'delta') frame(res, 'content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: thought } })
     const sever = setTimeout(() => res.end(), 600)
     res.once('close', () => clearTimeout(sever))
   }, async (session, events, requests) => {
@@ -482,11 +483,45 @@ it('counts opt-in thinking as first content and retracts it when the stream brea
     expect(result).toMatchObject({ status: 'failed', text: '', error: { code: 'stream_interrupted' } })
     expect(requests).toHaveLength(1)
     const delta = events.find(event => event.type === 'thinking.delta')
-    expect(delta).toMatchObject({ delta: 'Unfinished fixture thought' })
+    expect(delta).toMatchObject({ delta: thought })
     expect(events.find(event => event.type === 'thinking.discarded')).toMatchObject({
       blockIds: [delta?.blockId],
     })
     expect(events.some(event => event.type === 'thinking.completed')).toBe(false)
+  })
+})
+
+it.each(['start only', 'start and delta'] as const)('replays complete signed thinking after Read (%s)', async source => {
+  const first = 'Thinking from the initial block.'
+  const rest = source === 'start and delta' ? ' Additional thinking from a delta.' : ''
+  const signature = 'signed-in-start'
+  let request = 0
+  await withRuntimeFixture({ thinking: true }, ({ res, workspace }) => {
+    if (++request > 1) {
+      reply(res, 'Read complete')
+      return
+    }
+    beginReply(res, 'msg_thinking_start')
+    frame(res, 'content_block_start', { index: 0, content_block: { type: 'thinking', thinking: first, signature } })
+    if (rest) frame(res, 'content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: rest } })
+    frame(res, 'content_block_stop', { index: 0 })
+    replyBlock(res, 1, { type: 'tool_use', id: 'read-after-thinking', name: 'Read', input: {} }, {
+      type: 'input_json_delta', partial_json: JSON.stringify({ file_path: join(workspace, 'sample.txt') }),
+    })
+    frame(res, 'message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 5 } })
+    frame(res, 'message_stop')
+    res.end()
+  }, async (session, events, requests) => {
+    await expect(session.run({ text: 'Read the test file.' })).resolves.toMatchObject({ status: 'completed', text: 'Read complete' })
+    expect(requests).toHaveLength(2)
+    const blocks = requests[1]!.messages.flatMap(({ content }) => Array.isArray(content) ? content : [])
+    expect(blocks.filter(block => block.type === 'thinking')).toEqual([{ type: 'thinking', thinking: first + rest, signature }])
+    expect(blocks).toContainEqual(expect.objectContaining({ type: 'tool_result', tool_use_id: 'read-after-thinking' }))
+    const initial = events.find(event => event.type === 'thinking.delta')
+    expect(initial).toMatchObject({ delta: first })
+    expect(events.filter(event => event.type === 'thinking.completed')).toEqual([
+      expect.objectContaining({ blockId: initial!.blockId, text: first + rest }),
+    ])
   })
 })
 

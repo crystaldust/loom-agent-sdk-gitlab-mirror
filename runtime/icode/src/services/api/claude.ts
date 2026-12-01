@@ -2403,10 +2403,12 @@ async function* queryModel(
                 thinkingBlockIds?.set(part.index, randomUUID())
                 contentBlocks[part.index] = {
                   ...part.content_block,
-                  // also awkward
-                  thinking: '',
-                  // initialize signature to ensure field exists even if signature_delta never arrives
-                  signature: '',
+                  thinking: directThinkingEnabled && typeof part.content_block.thinking === 'string'
+                    ? part.content_block.thinking
+                    : '',
+                  signature: directThinkingEnabled && typeof part.content_block.signature === 'string'
+                    ? part.content_block.signature
+                    : '',
                 }
                 break
               default:
