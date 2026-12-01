@@ -1218,7 +1218,9 @@ async function* queryModel(
   const repetitionRetriesLeft =
     repetitionRetriesRemaining ?? getStreamRepetitionMaxRetries()
   const directProvider = isDirectProviderMode()
-  const modelTimeouts = directProvider ? getActiveDirectProviderModelConfig(currentThreadId())?.timeouts : undefined
+  const directConfig = directProvider ? getActiveDirectProviderModelConfig(currentThreadId()) : undefined
+  const modelTimeouts = directConfig?.timeouts
+  const directThinkingEnabled = options.querySource === 'sdk' && directConfig?.thinking === true
   const requestTiming = existingRequestTiming ?? (
     modelTimeouts?.firstContentMs !== undefined || modelTimeouts?.retryBudgetMs !== undefined
       ? new DirectProviderRequestTiming(signal, modelTimeouts.firstContentMs, modelTimeouts.retryBudgetMs)
@@ -2284,6 +2286,7 @@ async function* queryModel(
       )
       const repetitionTracker = new StreamRepetitionTracker(options.getEditFileContent)
       const openContentBlocks = directProvider ? new Set<number>() : undefined
+      const thinkingBlockIds = directThinkingEnabled ? new Map<number, ReturnType<typeof randomUUID>>() : undefined
 
       const parts = directProvider
         ? readDirectProviderStream(stream, () =>
@@ -2291,9 +2294,10 @@ async function* queryModel(
           )
         : stream
       for await (const part of parts) {
-        const hasContent = (useContentTiming || requestTiming !== undefined) && isDirectProviderContentEvent(part)
+        const hasContent = (useContentTiming || requestTiming !== undefined || directThinkingEnabled) &&
+          isDirectProviderContentEvent(part, directThinkingEnabled)
         if (hasContent || part.type === 'message_stop') requestTiming?.stopWatching()
-        if (useContentTiming && hasContent) emittedStreamContent = true
+        if ((useContentTiming || directThinkingEnabled) && hasContent) emittedStreamContent = true
         if (directProvider && part.type === 'message_stop') clearStreamIdleTimers()
         else if (!useContentIdle || hasContent) resetStreamIdleTimer()
         if (!hasGenerationSignal && isGenerationSignalEvent(part.type)) {
@@ -2339,6 +2343,7 @@ async function* queryModel(
         switch (part.type) {
           case 'message_start': {
             partialMessage = part.message
+            thinkingBlockIds?.clear()
             ttftMs = Date.now() - start
             usage = updateUsage(usage, part.message?.usage)
             // Capture research from message_start if available (internal only).
@@ -2395,6 +2400,7 @@ async function* queryModel(
                 }
                 break
               case 'thinking':
+                thinkingBlockIds?.set(part.index, randomUUID())
                 contentBlocks[part.index] = {
                   ...part.content_block,
                   // also awkward
@@ -2625,7 +2631,8 @@ async function* queryModel(
               // verdict 配对键（blacklistVerdict.ts registryKey 读取侧）依赖此非空
               requestId: streamRequestId ?? clientRequestId ?? undefined,
               type: 'assistant',
-              uuid: randomUUID(),
+              // 思考开始时就分配原生消息 UUID，使流式展示和随后的 tombstone 使用同一标识。
+              uuid: thinkingBlockIds?.get(part.index) ?? randomUUID(),
               timestamp: new Date().toISOString(),
               ...(process.env.USER_TYPE === 'ant' &&
                 research !== undefined && { research }),
@@ -2720,9 +2727,11 @@ async function* queryModel(
             break
         }
 
+        const thinkingBlockId = part.type === 'content_block_start' ? thinkingBlockIds?.get(part.index) : undefined
         yield {
           type: 'stream_event',
           event: part,
+          ...(thinkingBlockId ? { thinkingBlockId } : {}),
           ...(part.type === 'message_start' ? { ttftMs } : undefined),
         }
         if (directProvider && sawMessageStop) break

@@ -28,6 +28,7 @@ import {
   OkResultSchema,
   SDK_SERVER_CAPABILITY_JOURNAL,
   SDK_SERVER_CAPABILITY_SKILLS,
+  SDK_SERVER_CAPABILITY_THINKING,
   ServerNotificationSchema,
   SessionDeleteResultSchema,
   ThreadStartResultSchema,
@@ -62,6 +63,7 @@ export interface AppServerClientOptions {
   env: NodeJS.ProcessEnv
   apiKeyForRedaction?: string
   requireSkillsCapability?: boolean
+  requireThinkingCapability?: boolean
   initializeTimeoutMs?: number
   permissionRespondTimeoutMs?: number
   startupSlowThresholdMs?: number
@@ -364,6 +366,9 @@ export class AppServerClient {
     }
     if (this.opts.requireSkillsCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_SKILLS)) {
       throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_SKILLS} capability`)
+    }
+    if (this.opts.requireThinkingCapability && !parsed.data.capabilities.includes(SDK_SERVER_CAPABILITY_THINKING)) {
+      throw new AgentSdkError('protocol_mismatch', `Runtime did not confirm the required ${SDK_SERVER_CAPABILITY_THINKING} capability`)
     }
     this.serverCapabilities = [...parsed.data.capabilities]
     this.initialized = true

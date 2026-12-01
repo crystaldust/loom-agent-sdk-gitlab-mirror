@@ -74,6 +74,7 @@ import type {
   SessionState,
   SessionUsageSnapshot,
   SkillsStatus,
+  ThinkingBlock,
   TokenUsageCounters,
   UsageUpdatePhase,
 } from './types.js'
@@ -108,6 +109,8 @@ interface ActiveRunState {
   compacting: boolean
   retry?: RunRetryState
   accumulatedTextByMessage: Map<string, string>
+  thinkingBlocks: Map<string, ThinkingBlock>
+  thinkingRedactor?: ToolOutputRedactor
   completedTextByMessage: Map<string, string>
   lastCompletedMessageText: string
   candidateData?: unknown
@@ -432,7 +435,8 @@ export function validateSessionOptions(options: SessionOptions, homeDir?: string
   const skillsDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   return {
     persistenceMode, permissionMode, sessionId, accountKey, runtimeTimeouts: parsedRuntimeTimeouts.data,
-    model: { ...parsedModel.data, baseUrl }, workspaceRoot, domainKnowledgeDir, domainKnowledgeMode, skillsDirs,
+    model: { ...parsedModel.data, baseUrl, thinking: parsedModel.data.thinking || undefined },
+    workspaceRoot, domainKnowledgeDir, domainKnowledgeMode, skillsDirs,
   }
 }
 
@@ -771,6 +775,7 @@ export class SessionOwner implements AgentSession {
         startupSlowThresholdMs: internalDeps?.startupSlowThresholdMs,
         onStartupProgress,
         requireSkillsCapability: Boolean(skillsDirs && skillsDirs.length > 0),
+        requireThinkingCapability: normalizedModel.thinking === true,
         onEvent: (threadId, event) => owner.handleServerEvent(threadId, event),
         onExit: (info) => owner.handleRuntimeExit(info),
         onDiagnostic: (level, message) => owner.emitDiagnostic(level, message),
@@ -1001,6 +1006,8 @@ export class SessionOwner implements AgentSession {
       ...(this.internalDeps?.streamBashOutput && { toolOutputRedactor: new ToolOutputRedactor(this.options.model.apiKey) }),
       compacting: false,
       accumulatedTextByMessage: new Map(),
+      thinkingBlocks: new Map(),
+      ...(this.options.model.thinking && { thinkingRedactor: new ToolOutputRedactor(this.options.model.apiKey) }),
       completedTextByMessage: new Map(),
       lastCompletedMessageText: '',
       candidateFiles: [],
@@ -1165,6 +1172,9 @@ export class SessionOwner implements AgentSession {
             ...(run.phaseDetail ? { phaseDetail: { ...run.phaseDetail } } : {}),
             ...(run.admitted ? { userMessage: run.userMessage } : {}),
             assistantMessages: Array.from(run.accumulatedTextByMessage, ([messageId, text]) => ({ messageId, text })),
+            ...(this.options.model.thinking && {
+              thinkingBlocks: Array.from(run.thinkingBlocks.values()),
+            }),
             activeTools: Array.from(run.activeTools.values()),
             ...(pendingInteraction ? { pendingInteraction } : {}),
             pendingInteractions,
@@ -1791,6 +1801,33 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'sdk_thinking_delta':
+      case 'sdk_thinking_completed': {
+        if (!run?.thinkingRedactor) break
+        const { blockId } = event
+        const completed = event.type === 'sdk_thinking_completed'
+        const delta = completed ? '' : run.thinkingRedactor.push(blockId, event.delta)
+        if (!completed && !delta) break
+        if (completed) run.thinkingRedactor.finish(blockId)
+        const text = completed
+          ? scrubToolOutput(event.text, this.options.model.apiKey)
+          : (run.thinkingBlocks.get(blockId)?.text ?? '') + delta
+        run.thinkingBlocks.set(blockId, { blockId, text, completed })
+        const base = { sessionId: this.sessionId, runId: run.runId, timestamp: Date.now(), blockId }
+        this.emit(completed
+          ? { ...base, type: 'thinking.completed', text }
+          : { ...base, type: 'thinking.delta', delta })
+        break
+      }
+
+      case 'sdk_thinking_discarded': {
+        if (!run?.thinkingRedactor) break
+        const ids = new Set(event.blockIds)
+        for (const id of ids) run.thinkingRedactor.finish(id)
+        this.discardThinking(run, block => ids.has(block.blockId))
+        break
+      }
+
       case 'message_discarded': {
         if (!run) break
         for (const id of event.messageIds) {
@@ -2277,6 +2314,7 @@ export class SessionOwner implements AgentSession {
       }
 
       case 'api_retry': {
+        if (run) this.discardThinking(run, block => !block.completed)
         const attempt = event.attempt ?? ((run?.retry?.attempt ?? 0) + 1)
         const errorCode: AgentErrorCode | undefined =
           event.errorStatus === 429
@@ -2516,6 +2554,22 @@ export class SessionOwner implements AgentSession {
     })
   }
 
+  private discardThinking(
+    run: ActiveRunState,
+    matches: (block: ThinkingBlock) => boolean,
+  ): void {
+    const blockIds: string[] = []
+    for (const [id, block] of run.thinkingBlocks) {
+      if (!matches(block)) continue
+      run.thinkingBlocks.delete(id)
+      run.thinkingRedactor?.finish(id)
+      blockIds.push(id)
+    }
+    if (blockIds.length > 0) {
+      this.emit({ type: 'thinking.discarded', sessionId: this.sessionId, runId: run.runId, timestamp: Date.now(), blockIds })
+    }
+  }
+
   private finalizeActiveRun(outcome: {
     status: RunResult['status']
     error?: { code: AgentErrorCode; message: string }
@@ -2523,6 +2577,7 @@ export class SessionOwner implements AgentSession {
     const run = this.activeRun
     if (!run) return
 
+    this.discardThinking(run, block => !block.completed)
     const fallbackDeltaText = Array.from(run.accumulatedTextByMessage.values()).join('')
     const text = run.lastCompletedMessageText || fallbackDeltaText
 

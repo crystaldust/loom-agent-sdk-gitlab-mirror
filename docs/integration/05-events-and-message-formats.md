@@ -1,6 +1,6 @@
 # 05. 事件流、消息格式与流式协议
 
-本章说明 `SessionOptions.onEvent` 与 `session.subscribe()` 的投递契约、20 种事件、轮次时序，以及历史、快照和实时增量的衔接。
+本章说明 `SessionOptions.onEvent` 与 `session.subscribe()` 的投递契约、轮次时序，以及历史、快照和实时增量的衔接。
 
 ## 1. 事件投递契约与基础结构
 
@@ -24,7 +24,7 @@ export interface EventBase {
 4. **消息 ID**：用户消息 ID 等于 `runId`，助手增量与最终全文共享 `messageId`，两者的标识均和持久化历史一致；被流式重试或内容拒绝撤回的消息通过 `message.discarded` 按同一 `messageId` 通知清理。
 5. **实例内排序与首帧保序**：`sequence` 在每个 `sessionInstanceId` 内从 1 连续递增。正常启动路径下 `session.state(ready)` 必先于业务事件以 `sequence === 1` 投递（若在首帧刷出前 Runtime 已意外退出或协议失配，会跳过 `ready` 直接进入 `unavailable`）；`getState().sequence` 是该快照的事件衔接位置。
 
-## 2. 20 种 `AgentEvent` 速查矩阵
+## 2. AgentEvent 速查矩阵
 
 | 分组 | 事件 type | 触发时机 | 前端核心动作 |
 |---|---|---|---|
@@ -36,6 +36,9 @@ export interface EventBase {
 | 正文消息 | message.delta | 助手文本流式合并增量推送 | 按 messageId 追加或创建气泡；绝不能替代 message.completed |
 | 正文消息 | message.completed | 单条助手文本块结束时的权威全文（不含系统 API 报错正文） | 按 messageId 覆盖最终正文（兜底合帧尾片，防止字尾缺失） |
 | 正文消息 | message.discarded | 流式重试或内容拒绝触发内核撤回孤儿文本块时 | 按 messageIds 移除已渲染的废弃气泡，避免残留半截文本 |
+| 模型思考 | thinking.delta | 开启 model.thinking 后，端点返回可显示的思考增量 | 按 blockId 追加 delta |
+| 模型思考 | thinking.completed | 单个思考块关闭 | 按 blockId 用 text 覆盖全文 |
+| 模型思考 | thinking.discarded | 内核撤回响应或半截思考块随请求终止 | 按 blockIds 移除对应思考块 |
 | 工具执行 | tool.started | 单个工具入参解析完成准备执行 | 按 toolUseId 创建工具卡片并展示入参 |
 | 工具执行 | tool.progress | 目前仅 Bash 工具标准输出增量推送 | 按 toolUseId 追加控制台输出 |
 | 工具执行 | tool.completed | 单个工具执行结束 | 按 toolUseId 标为成功或失败，展示预览并在 execution 存在时读取命令退出信息 |
@@ -75,6 +78,7 @@ export interface EventBase {
 
 1. 渲染层先监听并缓冲 IPC 事件，再请求刷新或切换会话。
 2. 按 `messageId` 合并历史、`activeRun.userMessage` 和 `activeRun.assistantMessages`。按 `toolUseId` 恢复运行中的工具，按 `interactionId` 恢复全部 `pendingInteractions`。
+   开启思考时，使用 `activeRun.thinkingBlocks` 按 `blockId` 恢复本轮的 `text` 与 `completed` 状态，再按快照的 `sequence` 接入后续增量。宿主和 Docker 模式在开启后从空数组开始，关闭时省略该字段。
 3. 以 IPC 响应的 `sessionInstanceId` 绑定当前视图。只应用该实例中 `sequence` 大于快照序号的已缓冲事件，成功处理后按同一规则接续实时事件。
 4. 用 `run.state` 在 `started` 时携带的 `userMessage` 展示已接纳的用户消息；助手增量按 ID 追加，`message.completed.text` 覆盖全文；收到 `message.discarded` 时按 `event.messageIds` 从视图与主进程展示缓存中移除废弃气泡；完成后按 `run.completed` 更新状态和成果。
 
@@ -320,6 +324,40 @@ type MessageDiscardedEvent = EventBase & {
   "messageIds": ["d3b07384-d113-4ec6-aaab-112233445566:a:1"],
   "reason": "stream_retry"
 }
+```
+
+#### 思考流
+
+思考事件与正文共用会话实例、序列号及轮次标识。Runtime 给每个思考块分配独立的 `blockId`，宿主用它关联增量、完成、撤回和快照。同一轮跨多次模型请求时可以包含多个思考块，Electron Demo 按 `runId` 合并展示。已完成的块仍可能因同轮重试或空回复自愈被撤回。未完成的块在终态前撤回，包括 Docker Bridge 意外断开后 SDK 合成终态的情况。
+
+思考文本独立于 `RunResult.text` 与 `getSessionMessages()` 的历史正文。公开事件和快照中的思考文本经过凭证脱敏。代理在保留事件序号时可能发送空 `delta`，界面可跳过该片段。Electron Demo 在打开的会话内保留展示副本，窗口重载后可恢复。持久化会话的 Runtime 检查点为模型续聊保存原始思考块和签名。
+
+```ts
+type ThinkingDeltaEvent = EventBase & {
+  type: 'thinking.delta'
+  runId: string
+  blockId: string
+  delta: string
+}
+type ThinkingCompletedEvent = EventBase & {
+  type: 'thinking.completed'
+  runId: string
+  blockId: string
+  text: string
+}
+type ThinkingDiscardedEvent = EventBase & {
+  type: 'thinking.discarded'
+  runId: string
+  blockIds: string[]
+}
+```
+
+```json
+[
+  {"type":"thinking.delta","sessionId":"example","sessionInstanceId":"instance-1","runId":"run-1","sequence":7,"timestamp":1795000004000,"blockId":"block-1","delta":"先读取文件"},
+  {"type":"thinking.completed","sessionId":"example","sessionInstanceId":"instance-1","runId":"run-1","sequence":8,"timestamp":1795000004030,"blockId":"block-1","text":"先读取文件，再核对内容。"},
+  {"type":"thinking.discarded","sessionId":"example","sessionInstanceId":"instance-1","runId":"run-1","sequence":9,"timestamp":1795000004060,"blockIds":["block-1"]}
+]
 ```
 
 ### 5.3 工具执行事件

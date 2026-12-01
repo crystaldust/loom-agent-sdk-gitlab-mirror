@@ -41,7 +41,7 @@ import {
   DEFAULT_API_TIMEOUT_MS,
   getExplicitApiTimeoutMs,
 } from './streamGuards.js'
-import { applyDirectProviderThinkingMode } from './directProviderRequest.js'
+import { applyDirectProviderThinkingMode } from '../../../../../src/providerRequestPolicy.js'
 
 /**
  * Environment variables for different client types:
@@ -100,11 +100,15 @@ function createStderrLogger(): ClientOptions['logger'] {
 }
 
 class DirectProviderAnthropic extends Anthropic {
+  constructor(options: ClientOptions, private readonly thinkingEnabled: boolean) {
+    super(options)
+  }
+
   protected override async prepareOptions(
     options: Parameters<Anthropic['buildRequest']>[0],
   ): Promise<void> {
     await super.prepareOptions(options)
-    applyDirectProviderThinkingMode(this.baseURL, options)
+    applyDirectProviderThinkingMode(this.baseURL, options, this.thinkingEnabled)
   }
 }
 
@@ -181,7 +185,7 @@ export async function getAnthropicClient({
       }) as ClientOptions['fetchOptions'],
       ...(resolvedFetchDirect && { fetch: resolvedFetchDirect }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
-    })
+    }, source === 'sdk' && directCfg.thinking === true)
   }
 
   logForDebugging('[API:auth] OAuth token check starting')

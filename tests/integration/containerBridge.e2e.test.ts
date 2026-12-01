@@ -112,6 +112,7 @@ function createHostBridgeSubprocessAdapter(options: {
   containerMounts: InspectedContainerInfo['mounts']
   bridgeHomeDir: string
   bundleDir: string
+  onSpawn?: (child: ChildProcess) => void
 }): ContainerRuntimeAdapter {
   const rgPath = join(options.bundleDir, 'rg')
   return {
@@ -161,12 +162,119 @@ server.start();
         child.once('spawn', () => res())
         child.once('error', rej)
       })
+      options.onSpawn?.(child)
       return child
     },
   }
 }
 
 describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAULT_INITIALIZE_TIMEOUT_MS + 30_000 }, () => {
+  it.each(['disabled', 'completed', 'disconnect', 'dispose'] as const)('keeps the thinking contract through the host proxy (%s)', async mode => {
+    const root = makeTempDir('loom-container-thinking-')
+    const workspaceRoot = join(root, 'workspace')
+    const bridgeHomeDir = join(root, 'home')
+    const fakeBundle = join(root, 'bin')
+    for (const path of [workspaceRoot, bridgeHomeDir, fakeBundle]) mkdirSync(path)
+    for (const file of ['loom-bridge', 'loom-runtime', 'rg']) {
+      writeFileSync(join(fakeBundle, file), '#!/bin/sh\n', { mode: 0o755 })
+    }
+    let bridge: ChildProcess | undefined
+    const adapter = createHostBridgeSubprocessAdapter({
+      bundleDir: join(process.cwd(), 'dist', 'runtime', `${process.platform}-${process.arch}`),
+      bridgeHomeDir,
+      onSpawn: child => { bridge = child },
+      containerMounts: [
+        { type: 'bind', source: fakeBundle, destination: '/opt/loom', rw: false },
+        { type: 'bind', source: workspaceRoot, destination: workspaceRoot, rw: true },
+      ],
+    })
+    const apiKey = 'fixture-real-host-key'
+    const requests: Array<{ url: string; thinking?: unknown }> = []
+    const events: AgentEvent[] = []
+    let initialBlocks: unknown
+    const session = await ContainerSessionProxy.create({
+      workspaceRoot,
+      persistence: 'disabled',
+      model: {
+        protocol: 'anthropic-messages',
+        baseUrl: 'https://api.deepseek.com/anthropic',
+        model: 'deepseek-flash',
+        apiKey,
+        maxContextTokens: 64_000,
+        maxOutputTokens: 4096,
+        thinking: mode !== 'disabled',
+      },
+      executionTarget: {
+        kind: 'docker', containerId: LOCKED_ID, networkMode: 'host-proxy', stateHomeDir: bridgeHomeDir,
+        mounts: [{ hostPath: workspaceRoot, containerPath: workspaceRoot }],
+      },
+      onEvent: event => {
+        events.push(event)
+        if (event.type === 'run.state' && event.status === 'started') initialBlocks = session.getState().activeRun?.thinkingBlocks
+        if (event.type === 'thinking.delta' && (mode === 'disconnect' || mode === 'dispose')) {
+          if (mode === 'dispose') void session.dispose().catch(() => undefined)
+          bridge?.kill('SIGKILL')
+        }
+      },
+    }, {
+      adapter,
+      explicitBundleDir: fakeBundle,
+      fetchImpl: (async (url, init) => {
+        requests.push({ url: String(url), thinking: JSON.parse(String(init?.body)).thinking })
+        const reply: string[] = []
+        const send = (type: string, rest = {}) => reply.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...rest })}\n\n`)
+        send('message_start', { message: {
+          id: 'msg_bridge_thinking', type: 'message', content: [], role: 'assistant', model: 'deepseek-flash',
+          stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 },
+        } })
+        send('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })
+        send('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'Visible ' + apiKey.slice(0, 8) } })
+        if (mode === 'disconnect' || mode === 'dispose') {
+          return new Response(new ReadableStream({
+            start(controller) { controller.enqueue(new TextEncoder().encode(reply.join(''))) },
+          }), { headers: { 'content-type': 'text/event-stream' } })
+        }
+        send('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: apiKey.slice(8) + ' text for verification.' } })
+        send('content_block_stop', { index: 0 })
+        send('content_block_start', { index: 1, content_block: { type: 'text', text: '' } })
+        send('content_block_delta', { index: 1, delta: { type: 'text_delta', text: 'Public answer' } })
+        send('content_block_stop', { index: 1 })
+        send('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } })
+        send('message_stop')
+        return new Response(reply.join(''), { headers: { 'content-type': 'text/event-stream' } })
+      }) as typeof fetch,
+    })
+    try {
+      const result = await session.run({ text: 'Run the proxy test.' }, { signal: AbortSignal.timeout(8_000) })
+      expect(requests).toEqual([{
+        url: expect.stringMatching(/^https:\/\/api\.deepseek\.com\/anthropic\/v1\/messages/),
+        thinking: { type: mode === 'disabled' ? 'disabled' : 'enabled' },
+      }])
+      expect(initialBlocks).toEqual(mode === 'disabled' ? undefined : [])
+      const thinking = events.filter(event => event.type.startsWith('thinking.'))
+      if (mode === 'disabled') {
+        expect(result.status).toBe('completed')
+        expect(thinking).toEqual([])
+      } else if (mode === 'disconnect' || mode === 'dispose') {
+        expect(result).toMatchObject({
+          status: 'interrupted',
+          error: { code: mode === 'dispose' ? 'session_closed' : 'runtime_crashed' },
+        })
+        const partial = events.find(event => event.type === 'thinking.delta')
+        const discarded = events.find(event => event.type === 'thinking.discarded')
+        expect(partial).toMatchObject({ delta: 'Visible ' })
+        expect(discarded).toMatchObject({ blockIds: [partial?.blockId] })
+        expect(discarded!.sequence).toBeLessThan(events.find(event => event.type === 'run.completed')!.sequence)
+      } else {
+        expect(result).toMatchObject({ status: 'completed', text: 'Public answer' })
+        expect(thinking).toContainEqual(expect.objectContaining({ type: 'thinking.completed', text: 'Visible [REDACTED] text for verification.' }))
+      }
+      expect(JSON.stringify(thinking)).not.toContain(apiKey.slice(0, 8))
+    } finally {
+      await session.dispose()
+    }
+  })
+
   it('executes Bash with structured exit codes, enforces pre-submission host verification with same-turn self-correction, and locks workspace identity', async () => {
     if (!existsSync(HOST_RUNTIME)) {
       throw new Error(`Missing host runtime at ${HOST_RUNTIME}. Run npm run build:runtime:host first.`)

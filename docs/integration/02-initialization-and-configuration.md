@@ -27,7 +27,7 @@ sequenceDiagram
   SDK->>SDK: 构造隔离环境变量 (剥离敏感键且不含 apiKey)
   SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
   SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
-  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1')
+  RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1', 'sdk-thinking-v1')
   SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、skillsDirs、持久化、permissionMode 与 8 基础工具[配 skillsDirs 时含 Skill 共 9 工具]白名单, timeout=10s)
   RT-->>SDK: 返回匹配 threadId、logId、生效 permissionMode 与恢复摘要 (restored / restoredMessageCount)
   SDK-->>Host: resolve(AgentSession) (lifecycle='ready')
@@ -123,6 +123,7 @@ export interface ModelConfig {
   apiKey: string
   maxContextTokens: number
   maxOutputTokens: number
+  thinking?: boolean
   requestTimeoutMs?: number
   timeouts?: ModelTimeouts
 }
@@ -138,6 +139,7 @@ export interface ModelConfig {
 | apiKey | string | 是 | 裁剪后非空字符串；仅通过 stdin 管道注入 Runtime 内存，出站请求同时设置 x-api-key 与 Authorization: Bearer |
 | maxContextTokens | number | 是 | 正整数（int > 0）；显式覆写上下文窗口预算与压缩阈值基准 |
 | maxOutputTokens | number | 是 | 正整数（int > 0）；SDK 仅校验正整数，配置时应小于 maxContextTokens 且不超过网关单次输出上限（DeepSeek 常见上限为 8192） |
+| thinking | boolean | 否 | 默认 false。为支持 DeepSeek Anthropic 思考协议的端点开启主对话思考，并通过 thinking 事件返回模型提供的文本 |
 | requestTimeoutMs | number | 否 | 通用客户端超时及流式响应头、流空闲的兼容覆盖值。省略时通用客户端默认 600000 毫秒，流式响应头和流空闲默认各 330000 毫秒 |
 | timeouts | ModelTimeouts | 否 | 分别设置响应头、首个有效内容、流空闲与自动重试预算 |
 
@@ -146,7 +148,7 @@ export interface ModelConfig {
 | 字段 | 范围 |
 |---|---|
 | responseHeadersMs | 每次 HTTP 发送后等待响应头 |
-| firstContentMs | 从该逻辑调用首次发送到首个有效文本或工具内容，涵盖首内容之前的重试 |
+| firstContentMs | 从该逻辑调用首次发送到首个有效内容，涵盖此前的重试。有效内容包括非空文本、工具生成，以及启用思考时的非空思考增量 |
 | streamIdleMs | SSE 流内等待有效内容的间隔，纯元事件不会刷新显式配置的窗口 |
 | retryBudgetMs | 逻辑调用的自动重试预算，覆盖重试退避和发起重试后的首内容等待。Retry-After 超出剩余预算时结束重试 |
 
@@ -156,7 +158,9 @@ export interface ModelConfig {
 
 为了安全适配 DeepSeek 等 Anthropic Messages 兼容网关，SDK 对出站模型请求强制执行以下策略（宿主无需额外传参）：
 
-- **禁用 Thinking**：直连 DeepSeek 官方 Anthropic 根地址 `https://api.deepseek.com/anthropic` 时，生成请求发送 `thinking: { type: 'disabled' }` 以关闭服务端默认的思考模式。其他兼容端点的生成请求省略 `thinking`。
+- **思考模式**。默认关闭。DeepSeek 官方 Anthropic 根地址 `https://api.deepseek.com/anthropic` 默认发送 `thinking: { type: 'disabled' }`，其他兼容端点默认省略该字段。显式设为 `model.thinking: true` 后，主对话请求发送 `thinking: { type: 'enabled' }` 并省略 `temperature`。宿主应选用接受该参数、且支持带签名思考块与工具结果回传的端点。开启后，非空思考增量计入首内容和流空闲计时。思考文本事件及窗口恢复见 [05 事件流](05-events-and-message-formats.md)。
+
+开启思考的会话在创建或续聊握手时要求 Runtime 提供 `sdk-thinking-v1` 能力。缺少该能力时返回 `protocol_mismatch`。关闭时 SDK 省略回传给 Runtime 的思考配置字段，支持同一私有协议版本内的旧 Runtime。
 - **精简请求字段**：请求体省略顶层 `session_id`、额外扩展 body 与实验性 beta header。工具定义仅发送标准 `name`、`description`、`input_schema`，防止网关因 `Extra inputs are not permitted` 报错。
 - **单模型锁定**：主回复、摘要压缩与内部分类全部使用同一 `model.model`，不会回退外部硬编码别名。
 - **校验流式结束帧与空响应自愈**：已打开的内容块全部关闭后，`message_stop` 立即结束流。提前断开或结束时仍有未关闭的块会报 `stream_interrupted`，流空闲超时报 `model_timeout`。内容已开始交付时保留已收到的输出，结束本轮请求。若模型在非纯结构化 `submit_result` 收尾时返回不含任何可见正文的 `end_turn`（0 内容块、纯空白文本或仅思考块），Runtime 自动清理空块并触发 1 次 `recovering_output` 续轮恢复；仍为空时按 fail-closed 报 `stream_interrupted`，绝不静默成功。SDK 始终使用流式请求。

@@ -55,6 +55,8 @@ export interface ModelConfig {
   apiKey: string
   maxContextTokens: number
   maxOutputTokens: number
+  /** 为支持 DeepSeek Anthropic 思考协议的端点开启思考，默认关闭。 */
+  thinking?: boolean
   requestTimeoutMs?: number
   timeouts?: ModelTimeouts
 }
@@ -417,6 +419,12 @@ export interface RunResult {
   }
 }
 
+export interface ThinkingBlock {
+  blockId: string
+  text: string
+  completed: boolean
+}
+
 export type AgentEvent =
   | (EventBase & {
       type: 'session.state'
@@ -462,6 +470,23 @@ export type AgentEvent =
       runId: string
       messageIds: string[]
       reason: 'stream_retry' | 'content_refusal'
+    })
+  | (EventBase & {
+      type: 'thinking.delta'
+      runId: string
+      blockId: string
+      delta: string
+    })
+  | (EventBase & {
+      type: 'thinking.completed'
+      runId: string
+      blockId: string
+      text: string
+    })
+  | (EventBase & {
+      type: 'thinking.discarded'
+      runId: string
+      blockIds: string[]
     })
   | (EventBase & {
       type: 'tool.started'
@@ -577,6 +602,8 @@ export interface SessionState {
     phaseDetail?: RunPhaseDetail
     userMessage?: { messageId: string; text: string }
     assistantMessages: Array<{ messageId: string; text: string }>
+    /** 当前轮次仍可展示的思考块，独立于正文和最终结果。 */
+    thinkingBlocks?: ThinkingBlock[]
     activeTools: Array<{
       toolUseId: string
       toolName: string

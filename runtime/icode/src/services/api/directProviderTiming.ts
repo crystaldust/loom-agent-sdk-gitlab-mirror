@@ -70,7 +70,7 @@ export class DirectProviderRequestTiming {
   }
 }
 
-export function isDirectProviderContentEvent(event: BetaRawMessageStreamEvent): boolean {
+export function isDirectProviderContentEvent(event: BetaRawMessageStreamEvent, thinkingEnabled = false): boolean {
   if (event.type === 'content_block_start') {
     const block = event.content_block
     if (block.type === 'text') return typeof block.text === 'string' && block.text.length > 0
@@ -80,5 +80,8 @@ export function isDirectProviderContentEvent(event: BetaRawMessageStreamEvent): 
   if (event.type !== 'content_block_delta') return false
   const delta = event.delta
   if (delta.type === 'text_delta') return typeof delta.text === 'string' && delta.text.length > 0
+  if (delta.type === 'thinking_delta') {
+    return thinkingEnabled && typeof delta.thinking === 'string' && delta.thinking.length > 0
+  }
   return delta.type === 'input_json_delta' && typeof delta.partial_json === 'string' && delta.partial_json.length > 0
 }

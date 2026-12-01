@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
+import { applyDirectProviderThinkingMode } from '../../src/providerRequestPolicy.js'
 import {
-  applyDirectProviderThinkingMode,
   buildEmptyResponseRecoveryPrompt,
   combineAppServerAppendSystemPrompt,
   COMPACT_LANGUAGE_PRESERVATION_INSTRUCTION,
@@ -35,6 +35,13 @@ it.each([
 
   expect(request.body).toBe(body)
   expect(request.body).not.toHaveProperty('thinking')
+})
+
+it.each([OFFICIAL_ROOT, 'http://127.0.0.1:8080/anthropic'])('enables thinking on an opted-in endpoint at %s', baseUrl => {
+  const body = { model: 'deepseek-flash', stream: true, temperature: 1 }
+  const request = { path: '/v1/messages', method: 'post', body }
+  applyDirectProviderThinkingMode(baseUrl, request, true)
+  expect(request.body).toEqual({ model: 'deepseek-flash', stream: true, thinking: { type: 'enabled' } })
 })
 
 it('places host instructions after English SDK policies and appends strict language policy in direct-provider mode', () => {

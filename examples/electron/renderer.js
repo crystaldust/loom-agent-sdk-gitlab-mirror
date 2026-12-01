@@ -38,6 +38,7 @@
   const hardwareProjectInfo = document.getElementById('hardwareProjectInfo')
   const hardwareSetupStatus = document.getElementById('hardwareSetupStatus')
   const permissionModeInput = document.getElementById('permissionModeInput')
+  const thinkingCheckbox = document.getElementById('thinkingCheckbox')
   const permissionModeWarning = document.getElementById('permissionModeWarning')
   const dkInput = document.getElementById('dkInput')
   const skillsDirsInput = document.getElementById('skillsDirsInput')
@@ -87,6 +88,7 @@
   const PREVIEW_TURN_PAGE_SIZE = 2
   const IME_CONFIRM_GRACE_MS = 100
   const messageNodes = new Map()
+  const thinkingRuns = new Map()
   const runningBashCards = new Map()
   let bashCardTicker
   let sessionReady = false
@@ -425,6 +427,7 @@
   function clearMessages() {
     messagesEl.replaceChildren()
     messageNodes.clear()
+    thinkingRuns.clear()
     runningBashCards.clear()
     syncBashCardTicker()
   }
@@ -596,9 +599,10 @@
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, streamingTimestamps, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) window.appDiagram?.close()
+    if (instanceChanged && sessionState) thinkingCheckbox.checked = thinkingEnabled === true
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
@@ -627,7 +631,11 @@
         if (item.toolActivity) renderToolActivity(item.toolActivity)
         else if (item.diagram) appendDesignCard(messagesEl, item.runId, item.diagram)
         else if (item.hostActions) appendHostActions(messagesEl, item.runId, item.hostActions)
+        else if (item.role === 'thinking') renderThinkingBlock(item.runId, item.id, item.text, item.status === 'completed')
         else appendMessage(item.id, item.role, item.text, item.timestamp)
+      }
+      for (const runId of thinkingRuns.keys()) {
+        if (runId !== run?.runId) finishThinkingRun(runId)
       }
       if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
       const lastResult = sessionState?.lastResult
@@ -750,6 +758,58 @@
     if (timestamp !== undefined) setMessageTime(node, timestamp)
     scrollToBottom()
     return node
+  }
+
+  function renderThinkingBlock(runId, blockId, text, completed, append = false) {
+    let group = thinkingRuns.get(runId)
+    if (!group) {
+      removeEmptyState()
+      const card = document.createElement('details')
+      card.className = 'model-thinking'
+      card.dataset.thinkingStatus = 'streaming'
+      const summary = document.createElement('summary')
+      summary.textContent = '模型思考 · 生成中'
+      card.append(summary)
+      messagesEl.appendChild(card)
+      group = { card, summary, blocks: new Map() }
+      thinkingRuns.set(runId, group)
+    }
+    let block = group.blocks.get(blockId)
+    if (!block) {
+      const node = document.createElement('p')
+      node.className = 'model-thinking-text'
+      group.card.append(node)
+      block = { node, completed }
+      group.blocks.set(blockId, block)
+    }
+    // 同一轮沿用一个折叠区。按块更新文本，便于覆盖流式尾片和撤回中断的块。
+    block.completed = completed
+    if (append) block.node.append(text)
+    else block.node.textContent = text
+    scrollToBottom()
+  }
+
+  function removeThinkingBlocks(runId, blockIds) {
+    const group = thinkingRuns.get(runId)
+    if (!group) return
+    for (const id of blockIds) {
+      group.blocks.get(id)?.node.remove()
+      group.blocks.delete(id)
+    }
+    if (group.blocks.size === 0) {
+      group.card.remove()
+      thinkingRuns.delete(runId)
+    }
+  }
+
+  function finishThinkingRun(runId) {
+    const group = thinkingRuns.get(runId)
+    if (!group) return
+    const unfinished = [...group.blocks].filter(([, block]) => !block.completed)
+    removeThinkingBlocks(runId, unfinished.map(([id]) => id))
+    if (group.blocks.size === 0) return
+    group.card.dataset.thinkingStatus = 'completed'
+    group.summary.textContent = '模型思考'
   }
 
   const toolTimeFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -1147,6 +1207,7 @@
     removeUserBtn.disabled = userSelect.disabled || !currentUserId()
     addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
     permissionModeInput.disabled = switchingSession
+    thinkingCheckbox.disabled = switchingSession
     sessionSceneInput.disabled = switchingSession || workspaceInput.readOnly
   }
 
@@ -1224,9 +1285,18 @@
         if (previewState) break
         appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp)
         break
+      case 'thinking.delta':
+        if (!previewState && ev.delta) renderThinkingBlock(ev.runId, ev.blockId, ev.delta, false, true)
+        break
+      case 'thinking.completed':
+        if (!previewState) renderThinkingBlock(ev.runId, ev.blockId, ev.text, true)
+        break
+      case 'thinking.discarded':
+        if (!previewState) removeThinkingBlocks(ev.runId, ev.blockIds)
+        break
       case 'message.discarded':
         if (previewState) break
-        for (const id of ev.messageIds || []) {
+        for (const id of ev.messageIds) {
           const node = messageNodes.get(id)
           if (node) {
             node.remove()
@@ -1265,6 +1335,7 @@
         running = false
         statusHintText = ''
         if (!previewState) {
+          finishThinkingRun(ev.runId)
           setStatus(
             `当前会话 #${activeSessionId ? activeSessionId.slice(0, 8) : ''}${activeUserId !== null ? ` (${activeUserId})` : ''} · 上轮: ${ev.result.status}`,
             ev.result.status === 'completed' ? 'ready' : 'error',
@@ -1423,6 +1494,7 @@
         sessionId,
         userId,
         permissionMode,
+        thinking: thinkingCheckbox.checked,
         persistence,
         startupRequestId,
       })

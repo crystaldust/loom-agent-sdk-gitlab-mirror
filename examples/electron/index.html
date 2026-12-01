@@ -768,6 +768,23 @@
       line-height: 28px;
     }
 
+    .model-thinking {
+      align-self: flex-start;
+      max-width: min(88%, 740px);
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text-secondary);
+      font-size: 0.875rem;
+    }
+
+    .model-thinking > summary { cursor: pointer; }
+    .model-thinking-text {
+      margin: 8px 0 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
     .msg.system {
       align-self: center;
       background: var(--surface-muted);
@@ -1011,6 +1028,11 @@
             <p id="permissionModeHint" class="skill-feedback">仅在下一次启动或继续会话时生效。</p>
             <p id="permissionModeWarning" class="skill-feedback permission-warning" hidden>目录外的常规文件操作和 Bash 可直接执行。请仅在受控环境中使用。</p>
           </div>
+          <label class="checkbox-label">
+            <input id="thinkingCheckbox" type="checkbox" aria-describedby="thinkingHint" />
+            启用模型思考
+          </label>
+          <p id="thinkingHint" class="skill-feedback">适用于支持 DeepSeek 思考协议的模型端点，下次启动或继续会话时生效。</p>
           <label class="field">领域知识目录<input id="dkInput" type="text" placeholder="留空使用默认平台知识" /></label>
           <div class="skill-settings">
             <label class="field">只读技能目录（可选）

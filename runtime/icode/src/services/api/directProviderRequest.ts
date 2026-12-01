@@ -1,5 +1,3 @@
-const DEEPSEEK_ANTHROPIC_ROOT = 'https://api.deepseek.com/anthropic'
-
 export const DIRECT_PROVIDER_LANGUAGE_POLICY = [
   '## Response Language Policy (Strict)',
   '- 无论用户输入使用何种语言（包括英文、日文、韩文、中英混杂或其他任意语种），也无论系统提示词、工具定义、工具返回结果、报错日志或参考文档包含何种语言，面向用户的全部正文回复、解释、总结、步骤与追问必须始终使用简体中文。',
@@ -37,20 +35,4 @@ export function buildEmptyResponseRecoveryPrompt(executedToolsInRun: boolean): s
     ? 'Your previous response ended without any visible text for the user. Based on the tool results above, reply directly to the user with a clear answer. If the local domain knowledge base did not contain a matching conclusion, explicitly state that and follow the configured domain knowledge policy.'
     : 'Your previous response ended without any visible text for the user. Please provide a direct, clear text response to the user now.'
   return `${base} ${EMPTY_RESPONSE_RECOVERY_LANGUAGE_REMINDER}`
-}
-
-export function applyDirectProviderThinkingMode(
-  baseUrl: string,
-  request: { method: string; path: string; body?: unknown },
-): void {
-  const { method, path, body } = request
-  if (
-    baseUrl !== DEEPSEEK_ANTHROPIC_ROOT ||
-    method !== 'post' ||
-    (path !== '/v1/messages' && path !== '/v1/messages?beta=true') ||
-    !body || typeof body !== 'object' || Array.isArray(body)
-  ) return
-
-  // DeepSeek defaults to thinking. This endpoint supports an explicit opt-out.
-  request.body = { ...body, thinking: { type: 'disabled' } }
 }

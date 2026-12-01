@@ -35,7 +35,8 @@ import { hasAutoMemPathOverride } from './memdir/paths.js'
 import { query } from './query.js'
 import { buildPostCompactTokenUsageFrame, buildTokenUsageFrame } from './services/compact/autoCompact.js'
 import { stripImagesFromMessages } from './services/compact/compact.js'
-import { isDirectProviderMode } from './cli/directProviderState.js'
+import { getActiveDirectProviderModelConfig, isDirectProviderMode } from './cli/directProviderState.js'
+import { currentThreadId } from './bootstrap/threadContext.js'
 import {
   categorizeRetryableAPIError,
   toSdkApiRetryFrame,
@@ -820,6 +821,14 @@ export class QueryEngine {
             if (msgIdx !== -1) messages.splice(msgIdx, 1)
           }
           if (isDirectProviderMode() && message.message?.type === 'assistant') {
+            const content = message.message.message.content
+            if (Array.isArray(content) && content.some(block => block.type === 'thinking')) {
+              // 思考撤回按内核块 UUID 匹配，不能用跨请求可能重用的供应商消息 ID。
+              if (targetUuid && getActiveDirectProviderModelConfig(currentThreadId())?.thinking === true) {
+                yield { type: 'sdk_thinking_discarded', blockIds: [targetUuid] } as unknown as SDKMessage
+              }
+              break
+            }
             const upstreamId = message.message.message?.id
             if (typeof upstreamId === 'string' && upstreamId) {
               const discardReason = (message as { discardReason?: string }).discardReason
@@ -955,6 +964,7 @@ export class QueryEngine {
             yield {
               type: 'stream_event' as const,
               event: message.event,
+              ...(typeof message.thinkingBlockId === 'string' ? { thinkingBlockId: message.thinkingBlockId } : {}),
               session_id: getSessionId(),
               parent_tool_use_id: null,
               uuid: randomUUID(),

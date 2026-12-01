@@ -8,6 +8,8 @@
 
 会话恢复增量（2026-11-18）。在保持默认免历史持久化（`persistence: 'disabled'`）兼容前提下，新增按 `sessionId` 持久化与恢复模型推理上下文的 `create_or_resume` / `resume_only` 模式、无状态检查/清理辅助函数及对应错误码；架构细节见 [会话持久化与按 sessionId 跨进程恢复设计](2026-11-18-session-recovery-design.md)。
 
+思考展示增量（2026-11-30）。下文关闭 thinking 的规则仍适用于默认配置。宿主可通过 `model.thinking` 为支持 DeepSeek Anthropic 思考协议的端点开启主对话思考，经 SDK 事件流与活跃轮次快照接入展示。工具续轮保留原生思考块和签名。对接契约见 [模型配置](../integration/02-initialization-and-configuration.md#3-modelconfig-与模型请求净化)及[事件流](../integration/05-events-and-message-formats.md)。
+
 ## 1. 目标与交付边界
 
 本文记录首版设计。目录授权已更新，当前文件工具行为见[工具权限矩阵](../integration/06-tools-and-permissions.md#2-默认权限决策矩阵)。

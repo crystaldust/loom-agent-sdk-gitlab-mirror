@@ -19,6 +19,7 @@ export const APP_SERVER_METHODS = {
 export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
+export const SDK_SERVER_CAPABILITY_THINKING = 'sdk-thinking-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
 
@@ -68,6 +69,7 @@ export const ModelConfigSchema = z.object({
   apiKey: z.string().trim().min(1),
   maxContextTokens: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive(),
+  thinking: z.boolean().optional(),
   requestTimeoutMs: TimeoutMsSchema.optional(),
   timeouts: z.object({
     responseHeadersMs: TimeoutMsSchema.optional(),
@@ -278,6 +280,23 @@ export const PartialAssistantTextEventSchema = z.object({
   blockIndex: z.number(),
   delta: z.string(),
   accumulated: z.string(),
+})
+
+const AssistantThinkingEventSchema = z.object({
+  type: z.literal('sdk_thinking_completed'),
+  blockId: z.string().min(1),
+  text: z.string(),
+})
+
+const PartialAssistantThinkingEventSchema = z.object({
+  type: z.literal('sdk_thinking_delta'),
+  blockId: z.string().min(1),
+  delta: z.string(),
+})
+
+const ThinkingDiscardedEventSchema = z.object({
+  type: z.literal('sdk_thinking_discarded'),
+  blockIds: z.array(z.string().min(1)).min(1),
 })
 
 export const ToolUseEventSchema = z.object({
@@ -536,6 +555,9 @@ export const RunRecoveryEventSchema = z.object({
 export const ServerEventSchema = z.discriminatedUnion('type', [
   AssistantTextEventSchema,
   PartialAssistantTextEventSchema,
+  AssistantThinkingEventSchema,
+  PartialAssistantThinkingEventSchema,
+  ThinkingDiscardedEventSchema,
   ToolUseEventSchema,
   ToolResultEventSchema,
   ToolProgressEventSchema,

@@ -8,7 +8,7 @@ import { SessionOwner } from '../../src/sessionOwner.js'
 const dirs: string[] = []
 const sessions: AgentSession[] = []
 
-async function fixture(mode: string, onEvent?: (event: AgentEvent) => void) {
+async function fixture(mode: string, onEvent?: (event: AgentEvent) => void, thinking?: boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'sdk-contract-'))
   dirs.push(dir)
   const homeDir = join(dir, 'home')
@@ -30,7 +30,12 @@ rl.on('line', line => {
   const caps = mode==='no-thread-capability' ? [] : mode==='no-journal-capability' ? ['thread-api'] : ['thread-api','session-journal-v1'];
   return ack({protocolVersion:'v1',serverInfo:{name:'fake',version:'0.1.0'},capabilities:caps});
  }
- if(msg.method==='thread/start') {threadId=msg.params.threadId;return ack({threadId,logId:'fixture-log'});}
+ if(msg.method==='thread/start') {
+  if(mode==='old-thinking-contract' && Object.hasOwn(msg.params.modelConfig,'thinking')) {
+   return send({id:msg.id,error:{code:'invalid_config',message:'Old Runtime cannot read the thinking field'}});
+  }
+  threadId=msg.params.threadId;return ack({threadId,logId:'fixture-log'});
+ }
  if(msg.method==='thread/stop') return ack({ok:true});
  if(msg.method==='turn/send') {
   if(mode==='user-message-redaction' && msg.params.text!=='use abc') {
@@ -88,7 +93,7 @@ rl.on('line', line => {
   const session = await SessionOwner.create({
     workspaceRoot: dir,
     persistence: /^(pre-admission|persistent)-/.test(mode) ? 'create_or_resume' : 'disabled',
-    model: { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1/anthropic', model: 'test', apiKey: 'abc', maxContextTokens: 64000, maxOutputTokens: 8192 },
+    model: { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1/anthropic', model: 'test', apiKey: 'abc', maxContextTokens: 64000, maxOutputTokens: 8192, thinking },
     onEvent: event => { events.push(event); onEvent?.(event) },
   }, { homeDir, runtimePath })
   sessions.push(session)
@@ -112,6 +117,13 @@ describe('session boundary regressions', () => {
   it('rejects a runtime that cannot confirm the thread capability or journal capability', async () => {
     await expect(fixture('no-thread-capability')).rejects.toMatchObject({ code: 'protocol_mismatch' })
     await expect(fixture('no-journal-capability')).rejects.toMatchObject({ code: 'protocol_mismatch' })
+  })
+  it('requires the Thinking capability only when explicitly enabled', async () => {
+    await expect(fixture('old-thinking-contract', undefined, true)).rejects.toMatchObject({
+      code: 'protocol_mismatch',
+      message: expect.stringContaining('sdk-thinking-v1'),
+    })
+    await expect(fixture('old-thinking-contract', undefined, false)).resolves.toMatchObject({ session: expect.anything() })
   })
   it('rejects new work as soon as disposal starts, including reentrant callbacks', async () => {
     const { session, events } = await fixture('normal')

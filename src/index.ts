@@ -62,6 +62,7 @@ export type {
   SkillSummary,
   SkillWarning,
   SkillWarningCode,
+  ThinkingBlock,
   TokenUsageCounters,
   ToolExecutionOutcome,
   UsageUpdatePhase,
