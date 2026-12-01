@@ -220,7 +220,7 @@ stateDiagram-v2
 |---|---|---|
 | admitting | 持久化模式下等待 Runtime 写日志并确认 turn_accepted | 无 |
 | preparing_context | 正在加载或扫描行业资料（domainKnowledgeDir）与本地技能（skillsDirs） | 无 |
-| waiting_model | 等待模型首字节或工具执行完毕后等待下一轮推理 | 无 |
+| waiting_model | 等待本次模型响应使用正文或工具推进轮次。若模型先输出思考，宿主可在此阶段收到 thinking 事件 | 无 |
 | streaming_text | 模型正在流式输出助手文本 | 无 |
 | preparing_tool | 模型正在流式生成大体积工具入参（如 Write 大文件），收到 tool_input_started 或节流后的 tool_input_progress | toolUseId、toolName、inputBytes |
 | executing_tools | 至少一个工具正在本机执行 | toolUseId、toolName |

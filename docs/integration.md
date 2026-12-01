@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.4.11 开发与对接文档
+# Loom Agent SDK 0.4.12 开发与对接文档
 
 `@loom/agent-sdk` 面向 Electron 主进程与 Node.js（>= 20.0.0）宿主。宿主通过公开 API 持有会话，Runtime 可运行在宿主或已启动的本机 Linux Docker 容器内。SDK 支持 Anthropic Messages 兼容端点、受控工具与按需启用的只读技能、历史查询和多账户隔离。
 
@@ -28,6 +28,7 @@ flowchart LR
 | sessionInstanceId | 每次打开会话时由 SDK 生成 | 对齐快照与事件，区分同一 sessionId 的不同实例 |
 | runId | 轮次级，由 SDK 生成 | 关联 run.state、流式消息、工具与 run.completed，同时作为该轮用户消息的 messageId |
 | messageId | 消息级，用户消息复用 runId，助手回复按文本块分配 | 关联同一条消息的 message.delta、message.completed、message.discarded 与持久化历史消息 |
+| blockId | 思考块级，由 Runtime 分配，同一会话实例内唯一 | 关联 thinking.delta、thinking.completed、thinking.discarded 与活跃轮次快照 |
 | toolUseId | 工具调用级，由模型工具块生成 | 在并行或连续调用多个工具时唯一标识单个工具卡片与进度 |
 | interactionId | 交互级，由 Runtime 请求生成 | 唯一标识一次审批或提问卡片，调用 session.respond() 时原样回填 |
 
@@ -39,7 +40,7 @@ flowchart LR
 | 02 初始化与配置 | [初始化、配置项与环境隔离](integration/02-initialization-and-configuration.md) | createAgentSession 启动流、SessionOptions（含 skillsDirs）、ModelConfig、请求净化与子进程环境隔离 |
 | 03 状态与生命周期 | [会话生命周期、状态机与进程回收](integration/03-lifecycle-and-state-machine.md) | 单会话托管、closing 过渡态、RunPhase 细粒度阶段、send/run(含 AbortSignal)/subscribe/getState/cancel/dispose 与崩溃自保 |
 | 04 输入与结果 | [输入规范、结构化输出与成果交接](integration/04-inputs-outputs-and-results.md) | send 与 run 的输入约束（含显式 skill 触发与 AbortSignal）、RunResult（含 invokedSkills、usage、persistenceError）与 submit_result 校验自愈 |
-| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 20 种事件（含全周期压缩、阶段推进、流式撤回、结构化重试与持久化锁状态）、轮次时序和快照与实时事件的衔接 |
+| 05 事件与消息格式 | [事件流、消息格式与流式协议](integration/05-events-and-message-formats.md) | 正文与思考流、工具、压缩、重试、轮次时序和快照与实时事件的衔接 |
 | 06 工具与权限 | [内置工具参考与权限安全模型](integration/06-tools-and-permissions.md) | 8 个基础工具与受控 Skill 工具、default 与 bypassPermissions 权限矩阵及路径守卫 |
 | 07 提问与审批 | [人机交互：提问与审批回填](integration/07-interactions-and-human-in-the-loop.md) | PendingInteraction、QuestionItem ID 归一化、respond 回执状态机与撤销 |
 | 08 行业资料与本地技能 | [本机行业资料与受控本地技能集成](integration/08-domain-knowledge.md) | domainKnowledgeDir 扫描、8KiB/16KiB 预算、目录权限、referenceFiles 与 skillsDirs / listSkills 公开契约 |
@@ -60,12 +61,12 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.4.11.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
+| loom-agent-sdk-0.4.12.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 12 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.11.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.12.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts

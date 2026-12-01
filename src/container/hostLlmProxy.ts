@@ -5,6 +5,7 @@ import {
   type BridgeLlmAbortFrame,
   type BridgeLlmReqFrame,
 } from '../protocol/bridgeV1.js'
+import { applyDirectProviderThinkingMode, DEEPSEEK_ANTHROPIC_ROOT, isAnthropicMessagesPath } from '../providerRequestPolicy.js'
 import type { ModelConfig } from '../types.js'
 import type { PriorityNdjsonWriter } from './priorityWriter.js'
 
@@ -75,10 +76,18 @@ export class HostLlmProxy {
     // The runtime owns response and idle timeouts. Closing its loopback stream
     // sends llm.abort to cancel this request.
     try {
+      let body = frame.body
+      if (this.baseUrl === DEEPSEEK_ANTHROPIC_ROOT && isAnthropicMessagesPath(frame.path)) {
+        // Runtime 看到的是容器回环地址。宿主按真实端点补默认策略，并保留 Runtime 的主对话选择。
+        const parsed: { thinking?: { type?: unknown } } | null = JSON.parse(body)
+        const request = { method: frame.method, path: frame.path, body: parsed as unknown }
+        applyDirectProviderThinkingMode(this.baseUrl, request, this.model.thinking === true && parsed?.thinking?.type === 'enabled')
+        body = JSON.stringify(request.body)
+      }
       const response = await this.fetchImpl(targetUrl, {
         method: 'POST',
         headers: requestHeaders,
-        body: frame.body,
+        body,
         signal: controller.signal,
         redirect: 'manual',
       })

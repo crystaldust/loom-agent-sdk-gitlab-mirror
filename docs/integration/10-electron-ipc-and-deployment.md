@@ -76,6 +76,8 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 
 用户点击历史记录时用 `getSessionMessages()` 只读预览。用户确认继续对话时，示例的 `configure` 以 `resume_only` 进入 `manager.resumeSession()`，直接展示返回的首页，后续分页使用返回的游标。可运行的完整接线位于源码仓 `examples/electron/main.ts`、`preload.ts`、`renderer.js`、`settings.ts` 与 `package.json`。
 
+开启模型思考时，窗口可一起恢复思考区和工具卡片。实时消费时按 `blockId` 关联思考增量与全文，并按 `thinking.discarded.blockIds` 清理已撤回的文本。
+
 ### 3.3 多窗口 / 多会话扩展模式
 
 宿主可为多个可信窗口分别持有托管器或直接持有会话。全局注册一次 IPC，在主进程按已登记窗口、账户和实例验证请求，再将事件推到对应的受信任页面。页面关闭时清理对应会话，应用退出时等待所有仍持有的会话清理完成并处理失败。
@@ -94,7 +96,7 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 |---|---|
 | 交付校验与包加载 | SHA256SUMS 校验通过；安装 tgz 后无需额外安装 zod 或 Bun 即可在 CJS 与 ESM 导入 |
 | 打包与运行环境 | electron-builder 产物在目标 Linux（CPU、glibc、ELF 策略、noexec）与目标 Electron 版本正常启动；app.asar.unpacked 下 loom-runtime 与 rg 权限 0755 且可执行 |
-| 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩。官方 DeepSeek 生成请求显式关闭 thinking，其余兼容端点省略 thinking，均省略非标字段。SSE 中断报 stream_interrupted，鉴权、限流、请求错误与超时映射准确 |
+| 模型协议与流式链路 | 对接真实模型端点验证流式输出、多工具配对、多轮对话与上下文压缩。默认官方 DeepSeek 显式关闭 thinking，其余兼容端点省略 thinking。开启思考后额外验证客户端工具回填保留模型的完整内容块与签名。SSE 中断报 stream_interrupted，鉴权、限流、请求错误与超时映射准确 |
 | 凭证与隔离 | 个人 ~/.loom、~/.claude 及宿主环境变量不污染会话；环境变量与诊断日志无 apiKey 明文；Windows/Linux 配置加密或 0600 权限 |
 | 目录权限 | workspaceRoot、outputDir、domainKnowledgeDir 与 skillsDirs 内的文件工具读写免审批。拒绝资料和技能目录的越界符号链接及访问 SDK 内部状态 |
 | default 与 bypassPermissions | default 下 Bash 每次必审，常规目录外读写需审批。bypassPermissions 免除常规审批，保留范围外敏感路径审批、SDK 状态保护和 POSIX root 无沙箱降级 |
@@ -102,7 +104,7 @@ Preload 用 `contextBridge` 逐一暴露允许的调用和事件订阅，事件�
 | 本地技能完整链路 | listSkills 免 Runtime 枚举、context.skills 每轮重扫、Skill 工具与 input.skill 显式触发（含 disable-model-invocation）、RunResult.invokedSkills、skills_unavailable、越权 frontmatter 忽略、内联 ! shell 禁用与 extraResources 可读 |
 | 交互与两阶段取消 | AskUserQuestion（单选/多选/重复 header）与审批回填状态；待交互并发 send 报 session_busy；cancel 窗口内确认与超时返回 confirmed 为 false |
 | 结构化结果与自愈 | submit_result 校验 JSON 与允许目录文件；失败后同轮修正可成功；未修正强制失败；业务层二次校验 data |
-| 窗口重载与进程回收 | 窗口重载恢复全部挂起交互、在途文本、工具与技能/权限状态；验证 message.discarded 不在重载后复活；创建期退出与 SIGKILL 进程树回收 |
+| 窗口重载与进程回收 | 窗口重载恢复全部挂起交互、在途文本、思考块、工具与技能/权限状态；验证废弃正文和思考块在重载后仍已移除；创建期退出与 SIGKILL 进程树回收 |
 | 会话持久化与隔离 | create_or_resume 跨进程续聊、listSessions 与 getSessionMessages 分页读压缩前全历史；userId 隔离日志/锁/产物/游标并共享 runtime；验证 session_busy、回滚、SIGKILL 补齐与 deletePersistedSession |
 
 ---

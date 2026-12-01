@@ -17,7 +17,7 @@
 首次安装和每次替换 SDK 时，在示例目录显式安装配套的本地归档。该命令同时安装 Demo 依赖。
 
 ```bash
-npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.11.tgz
+npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.12.tgz
 ```
 
 从 SDK 仓库运行示例时，配套归档生成在仓库的 `dist/delivery/`，也可以在示例目录执行 `npm ci`。
@@ -79,6 +79,7 @@ npm run start:smoke
 - 从历史预览点击继续，核对首页消息各出现一次且没有额外历史页请求。验证游标翻页、账户隔离和释放后删除。
 - 扫描技能目录并验证无效路径提示，检查首轮显式技能参数、模型调用结果和重载后恢复的技能状态。
 - 验证按需审批和免审批的会话创建接线，核对工具栏显示 Runtime 生效的权限模式。
+- 验证思考默认关闭、开启后每轮合并到一个折叠区，以及窗口重载后的恢复。Mock 端点核对真实 Runtime 回传的签名思考块和 Read 文件结果，并检查 Read 卡片及其状态。
 - 验证应用设计 Skill 的结构化结果、两张图的切换、纵向和横向布局，以及样例流程的无重叠和连线避让。
 - 验证宿主动作的空白表单、上下文预填、对象定位、示意弹窗、批量提交和历史恢复，以及忽略无效动作。
 
@@ -158,6 +159,26 @@ Runtime 握手默认 30 秒。部署机器确有慢启动时，可在启动示�
 单轮交互执行预算默认 5 分钟。`docker:init` 生成的 TB3 配置通过 `runTimeoutMs` 设置为 15 分钟，ZIP 导入创建的 Docker 工作区使用 30 分钟。等待用户回答或审批期间暂停。预算用完时示例自动发起取消，取消无法确认时关闭当前会话。
 
 Docker 中执行 Bash 时，工具卡片显示当前耗时和收到的输出。连续 30 秒未收到输出时显示提示，命令结束后根据执行结果显示成功、失败、超时或取消。
+
+## 显示模型思考
+
+使用支持 DeepSeek Anthropic 思考协议的端点时，在设置中勾选「启用模型思考」，再启动或继续会话。每轮思考合并到一个可展开的「模型思考」，展开后可查看实时输出。工具调用卡片、审批和提问在对话中各自显示。打开的会话在窗口重载时恢复思考内容和工具卡片，历史预览展示已保存的用户消息和助手正文。
+
+在 Electron 主进程中，也可以用代码开启思考。沿用 [main.ts](main.ts) 中的会话托管器 `manager` 和已经准备好的 `SessionOptions`：
+
+```ts
+const thinkingOptions = {
+  ...options,
+  model: {
+    ...options.model,
+    thinking: true,
+  },
+}
+
+const session = await manager.replaceSession(thinkingOptions)
+```
+
+继续已有会话时，将同样的 `thinkingOptions` 和目标 `sessionId` 传给 `manager.resumeSession({ ...thinkingOptions, sessionId })`。开启后，通过 `options.onEvent` 接收 SDK 发布的 `thinking.delta`、`thinking.completed` 和 `thinking.discarded` 事件。
 
 ## 切换会话权限
 

@@ -54,6 +54,7 @@ import {
   SDK_SERVER_CAPABILITY_JOURNAL,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SKILLS,
+  SDK_SERVER_CAPABILITY_THINKING,
 } from '../../../../src/protocol/v1.js'
 
 /**
@@ -329,6 +330,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_JOURNAL,
                   SDK_SERVER_CAPABILITY_SKILLS,
                   SDK_SERVER_CAPABILITY_OBSERVABILITY,
+                  SDK_SERVER_CAPABILITY_THINKING,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }

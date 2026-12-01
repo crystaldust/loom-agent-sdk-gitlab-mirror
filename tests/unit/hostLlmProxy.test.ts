@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { HostLlmProxy } from '../../src/container/hostLlmProxy.js'
 import { PriorityNdjsonWriter } from '../../src/container/priorityWriter.js'
-import { BridgeHostToContainerFrameSchema } from '../../src/protocol/bridgeV1.js'
+import { BridgeContainerToHostFrameSchema, BridgeHostToContainerFrameSchema } from '../../src/protocol/bridgeV1.js'
 
 async function listen(server: Server): Promise<string> {
   await new Promise<void>((resolve, reject) => {
@@ -24,6 +24,16 @@ async function close(server: Server): Promise<void> {
     server.closeAllConnections()
   })
 }
+
+it('rejects malformed thinking payloads at the bridge frame boundary', () => {
+  const payload = {
+    type: 'thinking.discarded',
+    sessionId: 'session', sessionInstanceId: 'instance', sequence: 8, runId: 'run', timestamp: 1,
+  }
+  const frame = { kind: 'evt', channel: 'agent.event' }
+  expect(BridgeContainerToHostFrameSchema.safeParse({ ...frame, payload: { ...payload, blockIds: ['block-1'] } }).success).toBe(true)
+  expect(BridgeContainerToHostFrameSchema.safeParse({ ...frame, payload: { ...payload, blockIds: 7 } }).success).toBe(false)
+})
 
 describe('host model proxy redirects', () => {
   it('rejects a 307 before sending the credential or body to the redirected origin', async () => {

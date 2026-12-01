@@ -12,10 +12,10 @@ SDK 可在已经运行的本机 Linux x64 Docker 容器内执行工具。容器�
 # Linux / macOS 分别校验摘要后本地安装
 sha256sum -c SHA256SUMS        # Linux
 shasum -a 256 -c SHA256SUMS     # macOS
-npm install ./loom-agent-sdk-0.4.11.tgz
+npm install ./loom-agent-sdk-0.4.12.tgz
 ```
 
-Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.4.11.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.4.11.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
+Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.4.12.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.4.12.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
 
 ## 快速开始
 
@@ -114,7 +114,7 @@ void main()
 
 ## 核心安全与运行边界摘要
 
-- **凭证与协议隔离**：`model.baseUrl` 配置最终模型服务地址，省略 `/v1/messages`。宿主模式通过管道传递模型配置，Docker 默认代理模式由宿主持有真实 API Key。出站请求关闭 thinking 与实验性扩展头，使用 Anthropic Messages 兼容协议。
+- **凭证与协议隔离**：`model.baseUrl` 配置最终模型服务地址，省略 `/v1/messages`。宿主模式通过管道传递模型配置，Docker 默认代理模式由宿主持有真实 API Key。SDK 使用 Anthropic Messages 兼容协议，默认关闭思考展示。支持 DeepSeek Anthropic 思考协议的端点可通过 `model.thinking: true` 开启。
 - **固定工具与权限**。基础工具有 `Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`（Windows x64 暂不开放）、`AskUserQuestion`、`submit_result`。配置 `skillsDirs` 后可调用只读加载工具 `Skill`。文件工具在 `workspaceRoot`、`outputDir`、`domainKnowledgeDir` 和 `skillsDirs` 内可免审批读写。SDK 内部状态受保护。详见[工具与权限](docs/integration/06-tools-and-permissions.md)。
 - **会话持久化与多账户隔离**：默认开启本地 JSONL 日志落盘并受 OS 排他锁保护，支持 `listSessions()` / `getSessionMessages()` 分页免模型查阅历史及按可选 `userId` 做多账户隔离；详见 [11. 会话历史、恢复与多账户隔离](docs/integration/11-session-history-and-isolation.md)。
 - **退出清理与验收边界**：使用托管器的 Electron 应用在 `before-quit` 等待 `manager.dispose()` 完成，独立持有会话时等待 `session.dispose()`。本机已完成 Apple Silicon macOS 可控 HTTP/SSE 与真实子进程集成校验。Linux x64 目标机（glibc/指令集/`noexec`/ELF 策略）、Windows 原生 Electron 及真实 DeepSeek 生产端点仍需目标环境实机验收。

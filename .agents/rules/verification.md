@@ -29,7 +29,7 @@ paths:
 | 链路 | 检查重点 |
 |---|---|
 | Linux Electron 与跨平台宿主 | 实际架构、CPU 指令集、glibc、ELF 执行策略和 Electron 版本；app.asar 外的静态可执行资源；主进程持有、渲染层重载、正常关闭和宿主崩溃后的进程树回收（POSIX fd 3 进程组与 Windows stdin EOF 任务树）；Linux Runtime 自身强制退出后，仍需回收在途 Bash 和已返回命令的同组子进程；Windows 禁用 Bash |
-| DeepSeek 直连 | 实际配置端点和模型；非 thinking 且无非标字段污染；客户端工具配对、message_stop 流式终止、半途断流、超时、错误及压缩；不经过 ACP / LBS |
+| DeepSeek 直连 | 实际配置端点和模型；默认关闭 thinking 且无非标字段污染；显式开启时验证思考流、窗口恢复、撤回及客户端工具续轮保留思考签名；客户端工具配对、message_stop 流式终止、半途断流、超时、错误及压缩；不经过 ACP / LBS |
 | 行业资料 | typed 配置到达 Runtime，每任务首次模型请求前载入。目录内文件读写、realpath 防越界、更新生效、压缩后重读与预算。区分预载入口与实际读取依据 |
 | 受控本地技能 | skillsDirs 声明与 listSkills 免 Runtime 枚举。目录内文件读写、realpath 防越界、加载器拒绝非普通文件和 FIFO，按需及显式触发，过滤内联 shell、提权和模型覆写 |
 | 会话日志与多账户隔离 | 独立 JSONL 日志与 OS 排他锁；create_or_resume 与 resume_only 跨进程恢复；listSessions 与 getSessionMessages 游标分页；userId 映射 64 位 SHA-256 accountKey 隔离且无明文落盘；宿主重载在途恢复与旧实例事件拒收 |

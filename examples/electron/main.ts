@@ -53,7 +53,7 @@ export type DemoStartupProgress = SessionStartupProgress & { requestId: string }
 
 interface ChatRecord {
   id: string
-  role: 'user' | 'assistant' | 'system'
+  role: 'user' | 'assistant' | 'system' | 'thinking'
   text: string
   timestamp?: number
   runId?: string
@@ -75,6 +75,7 @@ export interface SessionStartInput {
   sessionId?: string
   userId?: string
   permissionMode?: SessionPermissionMode
+  thinking?: boolean
   persistence?: SessionPersistenceMode
   maxContextTokens?: number | null
   maxOutputTokens?: number
@@ -89,6 +90,7 @@ interface SessionView {
   sessionState: SessionState | null
   history: ChatRecord[]
   streamingTimestamps?: Record<string, number>
+  thinkingEnabled?: boolean
   nextCursor: string | null
   userId?: string
   initialSkills?: SkillsStatus
@@ -123,6 +125,15 @@ const smokeMode = diagramSmokeMode || process.argv.includes('--smoke') || proces
 const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = 'The assistant is streaming before reload. '
 const smokeFullText = smokePartialText + 'Both questions should survive.'
+const smokeThinkingPrompt = '读取工作区文件并验证模型思考。'
+const smokeThinkingPartial = '我先读取工作区文件。'
+const smokeThinkingFull = smokeThinkingPartial + '然后核对返回内容。'
+const smokeThinkingAfterRead = ['文件内容已核对。', '现在可以回答。'] as const
+const smokeThinkingSignature = 'smoke-thinking-signature'
+const smokeThinkingTool = 'smoke_read_for_thinking'
+const smokeThinkingFile = 'thinking-smoke.txt'
+const smokeThinkingFileData = 'read-verified-by-electron'
+const smokeThinkingAnswer = '已读到文件内容。'
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
 const hardwareImportMode = process.argv.at(-1) === '--docker' && process.argv.indexOf('--docker') === process.argv.length - 1
 let dockerProfile = (() => {
@@ -234,6 +245,7 @@ async function ensureMockSseServer(): Promise<string> {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
           system?: unknown
+          thinking?: { type?: string }
           messages?: Array<{ role: string; content: unknown }>
           tools?: Array<{ name: string }>
         }
@@ -258,8 +270,8 @@ async function ensureMockSseServer(): Promise<string> {
           sendEvt('message_stop', {})
           res.end()
         }
-        const sendTextDelta = (text: string) => sendEvt('content_block_delta', {
-          index: 0, delta: { type: 'text_delta', text },
+        const sendTextDelta = (text: string, index = 0) => sendEvt('content_block_delta', {
+          index, delta: { type: 'text_delta', text },
         })
         const sendToolUse = (index: number, id: string, name: string, input: object) => {
           sendEvt('content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } })
@@ -272,7 +284,7 @@ async function ensureMockSseServer(): Promise<string> {
         sendEvt('message_start', {
           type: 'message_start',
           message: {
-            id: `msg_${Date.now()}`,
+            id: `msg_${randomUUID()}`,
             type: 'message',
             role: 'assistant',
             content: [],
@@ -282,6 +294,53 @@ async function ensureMockSseServer(): Promise<string> {
             usage: { input_tokens: 42, output_tokens: 1 },
           },
         })
+        const thinkingReadResult = blocks?.find(block => block.type === 'tool_result' && block.tool_use_id === smokeThinkingTool)
+        if (smokeDirectory && (textPreview === smokeThinkingPrompt || thinkingReadResult)) {
+          const sendThinkingDelta = (text: string, index = 0) => sendEvt('content_block_delta', {
+            index, delta: { type: 'thinking_delta', thinking: text },
+          })
+          const finishThinking = (index = 0) => {
+            sendEvt('content_block_delta', { index, delta: { type: 'signature_delta', signature: smokeThinkingSignature } })
+            sendEvt('content_block_stop', { index })
+          }
+          const priorAssistant = messages.at(-2)?.content as Array<{ type?: string; thinking?: string; signature?: string; id?: string }> | undefined
+          const valid = body.thinking?.type === 'enabled' && (!thinkingReadResult || (
+            !thinkingReadResult.is_error && JSON.stringify(thinkingReadResult.content ?? '').includes(smokeThinkingFileData)
+            && priorAssistant?.[0]?.type === 'thinking' && priorAssistant[0].thinking === smokeThinkingFull
+            && priorAssistant[0].signature === smokeThinkingSignature && priorAssistant[1]?.id === smokeThinkingTool
+          ))
+          if (!valid || thinkingReadResult) {
+            if (valid) {
+              for (const [index, text] of smokeThinkingAfterRead.entries()) {
+                sendEvt('content_block_start', { index, content_block: { type: 'thinking', thinking: '', signature: '' } })
+                sendThinkingDelta(text, index)
+                finishThinking(index)
+              }
+            }
+            const textIndex = valid ? 2 : 0
+            sendEvt('content_block_start', { index: textIndex, content_block: { type: 'text', text: '' } })
+            sendTextDelta(valid ? smokeThinkingAnswer : '思考配置或工具回填校验失败。', textIndex)
+            sendEvt('content_block_stop', { index: textIndex })
+            finish('end_turn')
+            return
+          }
+          sendEvt('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })
+          sendThinkingDelta(smokeThinkingPartial)
+          // 保持 SSE 未完成，等待渲染进程重载并恢复在途思考。
+          const release = () => {
+            releaseSmokeStream = undefined
+            if (res.destroyed) return
+            sendThinkingDelta(smokeThinkingFull.slice(smokeThinkingPartial.length))
+            finishThinking()
+            sendToolUse(1, smokeThinkingTool, 'Read', { file_path: join(smokeDirectory, 'workspace', smokeThinkingFile) })
+            finish('tool_use')
+          }
+          releaseSmokeStream = release
+          res.once('close', () => {
+            if (releaseSmokeStream === release) releaseSmokeStream = undefined
+          })
+          return
+        }
         sendEvt('content_block_start', {
           type: 'content_block_start',
           index: 0,
@@ -573,6 +632,16 @@ function forwardEventToRenderer(event: AgentEvent): void {
   if (event.type === 'run.state' && event.status === 'started' && event.userMessage) {
     const { messageId: id, text } = event.userMessage
     liveChat.history.set(id, { id, role: 'user', text, runId: event.runId, timestamp: event.timestamp })
+  } else if (event.type === 'thinking.delta' || event.type === 'thinking.completed') {
+    // 只在打开的会话中保留显示副本，随普通消息保持顺序供窗口重载。
+    const { blockId: id, runId } = event
+    const completed = event.type === 'thinking.completed'
+    if (completed || event.delta) {
+      const text = completed ? event.text : (liveChat.history.get(id)?.text ?? '') + event.delta
+      liveChat.history.set(id, { id, role: 'thinking', text, runId, status: completed ? 'completed' : 'streaming' })
+    }
+  } else if (event.type === 'thinking.discarded') {
+    for (const id of event.blockIds) liveChat.history.delete(id)
   } else if (event.type === 'message.delta') {
     if (!liveChat.streamingTimestamps.has(event.messageId)) {
       liveChat.streamingTimestamps.set(event.messageId, event.timestamp)
@@ -592,6 +661,11 @@ function forwardEventToRenderer(event: AgentEvent): void {
       liveChat.history.delete(id)
     }
   } else if (event.type === 'run.completed') {
+    for (const [id, record] of liveChat.history) {
+      if (record.runId === event.runId && record.role === 'thinking' && record.status === 'streaming') {
+        liveChat.history.delete(id)
+      }
+    }
     if (liveChat.runBudget?.exceeded) {
       executionBudgetMessage = `本轮执行达到 ${executionBudgetMs() / 1_000} 秒预算，已停止。`
     }
@@ -676,6 +750,7 @@ function captureSessionView(): SessionView {
     sessionState,
     history: [...liveChat.history.values()],
     streamingTimestamps: Object.fromEntries(liveChat.streamingTimestamps),
+    thinkingEnabled: liveChat.thinkingEnabled,
     nextCursor: liveChat.nextCursor,
     userId: liveChat.userId,
     initialSkills: liveChat.initialSkills,
@@ -806,6 +881,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       apiKey: config.apiKey,
       maxContextTokens: readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens),
       maxOutputTokens,
+      thinking: config.thinking,
       requestTimeoutMs: 120_000,
       timeouts: {
         responseHeadersMs: 120_000,
@@ -868,10 +944,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
       allowedHostActions: knowledge.allowedHostActions, designPath,
       streamingTimestamps: new Map(),
+      thinkingEnabled: config.thinking === true,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
     }
     return {
       sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills, scene, workspaceRoot,
+      thinkingEnabled: liveChat.thinkingEnabled,
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
@@ -1148,6 +1226,9 @@ function registerIpc(): void {
     if (permissionMode !== undefined && permissionMode !== 'default' && permissionMode !== 'bypassPermissions') {
       throw new Error('permissionMode 必须为 default 或 bypassPermissions')
     }
+    if (raw.thinking !== undefined && typeof raw.thinking !== 'boolean') {
+      throw new Error('thinking 必须是布尔值')
+    }
     const typedInput = raw as unknown as SessionStartInput
     const saved = loadSavedSettings()
     const resolvedBaseUrl =
@@ -1419,6 +1500,96 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
     }))
   } finally {
     beforeSmokeBootstrapReply = undefined
+    releaseSmokeStream?.()
+  }
+}
+
+async function checkThinkingReload(window: BrowserWindow, workspaceRoot: string): Promise<void> {
+  await writeFile(join(workspaceRoot, smokeThinkingFile), smokeThinkingFileData)
+  const reload = () => window.loadFile(join(__dirname, 'index.html'))
+  const thinkingCard = 'document.querySelector("#messages details.model-thinking")'
+  const partialVisible = `${thinkingCard}?.querySelector("p").textContent === ${JSON.stringify(smokeThinkingPartial)}`
+  const finalVisible = `document.querySelectorAll("#messages details.model-thinking").length === 1
+    && Array.from(document.querySelectorAll("#messages .model-thinking[data-thinking-status=completed] p"))
+      .map(node => node.textContent).join("|") === ${JSON.stringify([smokeThinkingFull, ...smokeThinkingAfterRead].join('|'))}
+    && Array.from(document.querySelectorAll("#messages .tool-card[data-tool-status=succeeded]"))
+      .filter(node => node.querySelector('.tool-name')?.textContent === 'Read').length === 1
+    && Array.from(document.querySelectorAll("#messages .msg.assistant .msg-text")).some(node => node.textContent === ${JSON.stringify(smokeThinkingAnswer)})`
+  const canSend = '!document.getElementById("sendBtn").disabled'
+  await reload()
+  await waitForSmokeUi(window, '!document.getElementById("startFromSettingsBtn").disabled', 'settings ready')
+  await window.webContents.executeJavaScript(`(() => {
+    const thinking = document.getElementById('thinkingCheckbox');
+    if (thinking.checked) throw new Error('Thinking must default to off');
+    thinking.click();
+    document.getElementById('ephemeralCheckbox').checked = true;
+    document.getElementById('startFromSettingsBtn').click();
+  })()`)
+  await waitForSmokeUi(window, canSend, 'thinking session ready')
+  try {
+    await window.webContents.executeJavaScript(`(() => {
+      const prompt = document.getElementById('promptInput');
+      prompt.value = ${JSON.stringify(smokeThinkingPrompt)};
+      prompt.dispatchEvent(new Event('input'));
+      document.getElementById('sendBtn').click();
+    })()`)
+    await waitForSmokeUi(window, partialVisible, 'thinking delta before tool call')
+    const blocks = requireSession().getState().activeRun?.thinkingBlocks
+    if (blocks?.length !== 1 || blocks[0]?.text !== smokeThinkingPartial || blocks[0].completed) {
+      throw new Error('SDK did not include the in-flight thinking block in its snapshot')
+    }
+    await reload()
+    await waitForSmokeUi(window,
+      `${partialVisible} && document.getElementById("thinkingCheckbox").checked
+      && document.querySelectorAll("#messages details.model-thinking").length === 1`, 'thinking delta restored without duplication')
+    await window.webContents.executeJavaScript(`(() => {
+      const details = ${thinkingCard};
+      details.querySelector('summary').click();
+      if (!details.open) throw new Error('Thinking did not expand');
+      details.querySelector('summary').click();
+      if (details.open) throw new Error('Thinking did not collapse');
+
+      const messages = document.getElementById('messages');
+      const layout = document.createElement('style');
+      layout.textContent = '#messages { max-height: 144px; overflow-anchor: none; }'
+        + '#messages .model-thinking-text { min-height: 96px; }';
+      document.head.append(layout);
+      // Measure immediately after the renderer consumes each delta, before the final answer scrolls the timeline.
+      const scroll = window.smokeThinkingScroll = {};
+      let beforeFollowing;
+      const unsubscribe = window.agentChat.onEvent(event => {
+        if (event.type === 'tool.completed' && event.toolName === 'Read') {
+          details.open = true;
+          messages.scrollTop = 0;
+        } else if (event.type === 'thinking.delta' && event.delta === ${JSON.stringify(smokeThinkingAfterRead[0])}) {
+          scroll.keptReadingPosition = messages.scrollTop === 0 && messages.scrollHeight - messages.clientHeight >= 24;
+          messages.scrollTop = messages.scrollHeight;
+          beforeFollowing = messages.scrollTop;
+        } else if (event.type === 'thinking.delta' && event.delta === ${JSON.stringify(smokeThinkingAfterRead[1])}) {
+          scroll.followedAtBottom = messages.scrollTop > beforeFollowing
+            && messages.scrollHeight - messages.clientHeight - messages.scrollTop < 1;
+          unsubscribe();
+        }
+      });
+    })()`)
+    if (!releaseSmokeStream) throw new Error('Thinking stream did not reach the reload checkpoint')
+    releaseSmokeStream()
+    await waitForSmokeUi(window, `${finalVisible} && ${canSend}`, 'merged thinking and successful Read card')
+    const scroll = await window.webContents.executeJavaScript('window.smokeThinkingScroll')
+    if (!scroll?.keptReadingPosition || !scroll.followedAtBottom) {
+      throw new Error('Thinking scroll did not keep reading position or follow the bottom: ' + JSON.stringify(scroll))
+    }
+    if (requireSession().getState().lastResult?.text !== smokeThinkingAnswer) {
+      throw new Error('Thinking leaked into the final response')
+    }
+    await reload()
+    await waitForSmokeUi(window, finalVisible, 'merged thinking and Read card restored')
+    console.log('ELECTRON_THINKING_RESULT:', JSON.stringify({
+      defaultOff: true, streamed: true, collapsedAndExpanded: true, pendingReload: true,
+      completedReload: true, readToolRoundTrip: true, mergedThinking: true, toolCardsVisible: true,
+      scroll,
+    }))
+  } finally {
     releaseSmokeStream?.()
   }
 }
@@ -1750,6 +1921,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
   console.log('ELECTRON_SMOKE_RESULT:', JSON.stringify(result))
   if (smokeDirectory && mockServerUrl) {
     await checkInFlightReload(mainWindow, join(smokeDirectory, 'workspace'), mockServerUrl)
+    await manager.closeSession()
+    await checkThinkingReload(mainWindow, join(smokeDirectory, 'workspace'))
     await manager.closeSession()
     await mainWindow.loadFile(join(__dirname, 'index.html'))
     await checkSkillsDemo(mainWindow)

@@ -70,7 +70,7 @@ flowchart TB
 
 | 文件或目录 | 说明 |
 |---|---|
-| loom-agent-sdk-0.4.11.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
+| loom-agent-sdk-0.4.12.tgz | 自包含 npm 安装包，含压缩后的 ESM/CJS 入口、单文件 index.d.ts 声明、第三方许可与三平台二进制 |
 | INTEGRATION.md | 主对接入口文档 |
 | integration/ | 按模块拆分的 12 份完整技术文档 |
 | SHA256SUMS | 交付 tarball 的 SHA-256 摘要文件 |
@@ -103,13 +103,13 @@ shasum -a 256 -c SHA256SUMS
 
 ```powershell
 # Windows PowerShell 验证后人工比对 SHA256SUMS 内容
-Get-FileHash .\loom-agent-sdk-0.4.11.tgz -Algorithm SHA256
+Get-FileHash .\loom-agent-sdk-0.4.12.tgz -Algorithm SHA256
 ```
 
 校验通过后在业务项目中安装：
 
 ```bash
-npm install ./loom-agent-sdk-0.4.11.tgz
+npm install ./loom-agent-sdk-0.4.12.tgz
 ```
 
 ### 4.2 ESM 与 CommonJS 导入

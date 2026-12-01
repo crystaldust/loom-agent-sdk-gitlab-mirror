@@ -147,6 +147,20 @@ export const BridgeResponseFrameSchema = z.object({
 }).strict()
 export type BridgeResponseFrame = z.infer<typeof BridgeResponseFrameSchema>
 
+const ThinkingEventBaseSchema = z.object({
+  sessionId: z.string().min(1),
+  sessionInstanceId: z.string().min(1),
+  sequence: z.number().int().positive(),
+  runId: z.string().min(1),
+  timestamp: z.number().int().nonnegative(),
+})
+
+const BridgeThinkingEventSchema = z.discriminatedUnion('type', [
+  ThinkingEventBaseSchema.extend({ type: z.literal('thinking.delta'), blockId: z.string().min(1), delta: z.string() }).strict(),
+  ThinkingEventBaseSchema.extend({ type: z.literal('thinking.completed'), blockId: z.string().min(1), text: z.string() }).strict(),
+  ThinkingEventBaseSchema.extend({ type: z.literal('thinking.discarded'), blockIds: z.array(z.string().min(1)).min(1) }).strict(),
+])
+
 export const BridgeEventFrameSchema = z.object({
   kind: z.literal('evt'),
   channel: z.enum(['agent.event', 'startup.progress']),
@@ -222,7 +236,16 @@ export const BridgeContainerToHostFrameSchema = z.discriminatedUnion('kind', [
   BridgeArtifactVerifyReqFrameSchema,
   BridgeLlmReqFrameSchema,
   BridgeLlmAbortFrameSchema,
-])
+]).superRefine((frame, ctx) => {
+  // 公开思考帧到达宿主前先校验载荷，避免非法块 ID 或数组污染运行快照。
+  if (frame.kind !== 'evt' || frame.channel !== 'agent.event') return
+  const { payload } = frame
+  if (!payload || typeof payload !== 'object' || !('type' in payload)) return
+  if (payload.type === 'thinking.delta' || payload.type === 'thinking.completed' || payload.type === 'thinking.discarded') {
+    const parsed = BridgeThinkingEventSchema.safeParse(payload)
+    if (!parsed.success) ctx.addIssue({ code: 'custom', path: ['payload'], message: 'Malformed thinking event' })
+  }
+})
 export type BridgeContainerToHostFrame = z.infer<typeof BridgeContainerToHostFrameSchema>
 
 export const BridgeHostToContainerFrameSchema = z.discriminatedUnion('kind', [

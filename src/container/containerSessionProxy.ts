@@ -106,6 +106,7 @@ interface InFlightHostRun {
   resolveRun?: (res: RunResult) => void
   verifiedArtifactsByContainerPath: Map<string, ArtifactFileRef>
   toolOutputRedactor: ToolOutputRedactor
+  thinkingRedactor?: ToolOutputRedactor
 }
 
 const MAX_STDERR_TAIL_CHARS = 8192
@@ -219,7 +220,7 @@ export function validateContainerSessionInputs(options: SessionOptions): {
     permissionMode,
     ...(sessionId ? { sessionId } : {}),
     ...(accountKey ? { accountKey } : {}),
-    normalizedModel: { ...parsedModel.data, baseUrl },
+    normalizedModel: { ...parsedModel.data, baseUrl, thinking: parsedModel.data.thinking || undefined },
   }
 }
 
@@ -818,6 +819,7 @@ export class ContainerSessionProxy implements AgentSession {
       resolveRun,
       verifiedArtifactsByContainerPath: new Map(),
       toolOutputRedactor: new ToolOutputRedactor(this.normalizedModel.apiKey),
+      ...(this.normalizedModel.thinking && { thinkingRedactor: new ToolOutputRedactor(this.normalizedModel.apiKey) }),
     }
     this.inFlightRun = runTracker
 
@@ -955,6 +957,7 @@ export class ContainerSessionProxy implements AgentSession {
       if (!pendingRun.runId) {
         pendingRun.rejectAdmission(closedError)
       } else {
+        this.discardIncompleteThinking(pendingRun.runId)
         const interruptedResult: RunResult = {
           runId: pendingRun.runId,
           status: 'interrupted',
@@ -1154,6 +1157,19 @@ export class ContainerSessionProxy implements AgentSession {
     if (rawEvent.sessionId !== this.sessionId || rawEvent.sessionInstanceId !== this.stateSnapshot.sessionInstanceId) return
     if (rawEvent.type === 'session.state' && this.disposePromise) return
     let event = rawEvent
+    if (event.type === 'thinking.delta' || event.type === 'thinking.completed' || event.type === 'thinking.discarded') {
+      const tracker = this.inFlightRun
+      if (tracker?.runId !== event.runId || !tracker.thinkingRedactor) return
+      // 代理模式下内层 Runtime 只认识回环凭证，宿主还要对真实 API Key 做跨帧脱敏。
+      if (event.type === 'thinking.delta') {
+        event = { ...event, delta: tracker.thinkingRedactor.push(event.blockId, event.delta) }
+      } else if (event.type === 'thinking.completed') {
+        tracker.thinkingRedactor.finish(event.blockId)
+        event = { ...event, text: scrubToolOutput(event.text, this.normalizedModel.apiKey) }
+      } else {
+        for (const id of event.blockIds) tracker.thinkingRedactor.finish(id)
+      }
+    }
     if (event.type === 'run.completed') {
       const tracker = this.inFlightRun
       if (!tracker || tracker.runId !== event.runId) return
@@ -1231,6 +1247,7 @@ export class ContainerSessionProxy implements AgentSession {
             phase: 'waiting_model',
             ...(event.userMessage ? { userMessage: { ...event.userMessage } } : {}),
             assistantMessages: [],
+            ...(this.normalizedModel.thinking && { thinkingBlocks: [] }),
             activeTools: [],
             pendingInteractions: [],
             referenceFiles: [],
@@ -1272,6 +1289,25 @@ export class ContainerSessionProxy implements AgentSession {
           )
         }
         break
+      case 'thinking.delta':
+      case 'thinking.completed': {
+        const run = this.stateSnapshot.activeRun
+        if (run?.runId !== event.runId) break
+        const blocks = run.thinkingBlocks ??= []
+        const existing = blocks.find(block => block.blockId === event.blockId)
+        const completed = event.type === 'thinking.completed'
+        const text = completed ? event.text : (existing?.text ?? '') + event.delta
+        if (existing) Object.assign(existing, { text, completed })
+        else blocks.push({ blockId: event.blockId, text, completed })
+        break
+      }
+      case 'thinking.discarded': {
+        const run = this.stateSnapshot.activeRun
+        if (run?.runId !== event.runId || !run.thinkingBlocks) break
+        const ids = new Set(event.blockIds)
+        run.thinkingBlocks = run.thinkingBlocks.filter(block => !ids.has(block.blockId))
+        break
+      }
       case 'tool.started':
         if (this.stateSnapshot.activeRun?.runId === event.runId) {
           this.stateSnapshot.activeRun.activeTools.push({
@@ -1466,6 +1502,7 @@ export class ContainerSessionProxy implements AgentSession {
   private reconcileRunOnDisconnect(tracker: InFlightHostRun, crashReason: string): void {
     const knownRunId = tracker.runId ?? this.stateSnapshot.activeRun?.runId
     const isPersisted = this.stateSnapshot.persistence.mode !== 'disabled'
+    if (knownRunId) this.discardIncompleteThinking(knownRunId)
 
     // Three-state journal reconciliation when hostStateDir is mounted
     if (isPersisted && this.verifiedTarget.realHostStateDir && knownRunId) {
@@ -1572,6 +1609,22 @@ export class ContainerSessionProxy implements AgentSession {
       result: fallbackInterrupted,
     })
     tracker.resolveRun?.(structuredClone(fallbackInterrupted))
+  }
+
+  private discardIncompleteThinking(runId: string): void {
+    const run = this.stateSnapshot.activeRun
+    if (run?.runId !== runId) return
+    const blockIds = run.thinkingBlocks?.filter(block => !block.completed).map(block => block.blockId)
+    if (!blockIds?.length) return
+    this.emitLocalEvent({
+      type: 'thinking.discarded',
+      sessionId: this.sessionId,
+      sessionInstanceId: this.stateSnapshot.sessionInstanceId,
+      sequence: this.stateSnapshot.sequence + 1,
+      runId,
+      timestamp: Date.now(),
+      blockIds,
+    })
   }
 }
 

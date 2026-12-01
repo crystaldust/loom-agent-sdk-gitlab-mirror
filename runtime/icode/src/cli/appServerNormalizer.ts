@@ -179,6 +179,9 @@ export type ServerEvent =
       messageIds: string[]
       reason: 'stream_retry' | 'content_refusal'
     }
+  | { type: 'sdk_thinking_delta'; blockId: string; delta: string }
+  | { type: 'sdk_thinking_completed'; blockId: string; text: string }
+  | { type: 'sdk_thinking_discarded'; blockIds: string[] }
   | {
       type: 'tool_input_started'
       toolUseId: string
@@ -580,7 +583,27 @@ class StreamAccumulator {
             : {}),
         })
       } else if (type === 'thinking') {
-        this.blocks.set(idx, { type: 'thinking', textBuffer: '', inputJsonBuffer: '' })
+        const publicMessageId = typeof raw.thinkingBlockId === 'string' ? raw.thinkingBlockId : undefined
+        // 直连 SDK 仅投递显式开启后由内核编号的思考块。旧宿主继续使用原有事件。
+        if (this.perBlockTextIds && !publicMessageId) return out
+        const initial = this.perBlockTextIds && typeof block?.thinking === 'string' ? block.thinking : ''
+        this.blocks.set(idx, {
+          type: 'thinking',
+          textBuffer: initial,
+          inputJsonBuffer: '',
+          publicMessageId,
+          lastEmittedTextLen: initial.length,
+        })
+        if (publicMessageId && initial) {
+          out.partials.push({
+            id: publicMessageId,
+            type: 'thinking',
+            delta: initial,
+            accumulated: initial,
+            messageId: this.currentMessageId,
+            blockIndex: idx,
+          })
+        }
       } else if (type === 'tool_use') {
         const toolId = String(block!.id ?? '')
         const toolName = String(block!.name ?? '')
@@ -648,19 +671,24 @@ class StreamAccumulator {
         }
       } else if (dtype === 'thinking_delta' && block.type === 'thinking' && typeof delta?.thinking === 'string') {
         block.textBuffer += delta.thinking
-        this.currentMessageThinking += delta.thinking
-        if (shouldFlushPartial(this.currentMessageThinking.length, this.lastEmittedThinkingLen)) {
+        // SDK 按思考块展示，后一个块的首个增量不能带上前一个块的缓存。
+        if (this.perBlockTextIds && !delta.thinking) return out
+        if (!this.perBlockTextIds) this.currentMessageThinking += delta.thinking
+        const accumulated = this.perBlockTextIds ? block.textBuffer : this.currentMessageThinking
+        const lastEmitted = this.perBlockTextIds ? (block.lastEmittedTextLen ?? 0) : this.lastEmittedThinkingLen
+        if (shouldFlushPartial(accumulated.length, lastEmitted)) {
           out.partials.push({
-            id: this.partialId(idx, 'thinking'),
+            id: block.publicMessageId ?? this.partialId(idx, 'thinking'),
             type: 'thinking',
-            delta: this.currentMessageThinking.slice(this.lastEmittedThinkingLen),
-            accumulated: this.currentMessageThinking,
+            delta: accumulated.slice(lastEmitted),
+            accumulated,
             messageId: this.currentMessageId,
             blockIndex: idx,
           })
-          this.lastEmittedThinkingLen = this.currentMessageThinking.length
+          if (this.perBlockTextIds) block.lastEmittedTextLen = accumulated.length
+          else this.lastEmittedThinkingLen = accumulated.length
         }
-        if (this.currentMessageId) {
+        if (!this.perBlockTextIds && this.currentMessageId) {
           this.processedMessageIds.add(this.currentMessageId)
           this.markStreamedKind(this.currentMessageId, 'thinking')
         }
@@ -730,13 +758,15 @@ class StreamAccumulator {
           })
         }
       } else if (block.type === 'thinking') {
-        out.completed.push({
-          id: this.partialId(idx, 'thinking'),
-          type: 'thinking',
-          finalContent: block.textBuffer,
-          messageId: this.currentMessageId,
-          blockIndex: idx,
-        })
+        if (!this.perBlockTextIds || block.textBuffer) {
+          out.completed.push({
+            id: block.publicMessageId ?? this.partialId(idx, 'thinking'),
+            type: 'thinking',
+            finalContent: block.textBuffer,
+            messageId: this.currentMessageId,
+            blockIndex: idx,
+          })
+        }
       } else if (block.type === 'tool_use') {
         out.completed.push({
           id: block.toolId || this.partialId(idx, 'tool_input'),
@@ -991,6 +1021,11 @@ export class AppServerNormalizer {
       return [{ type: 'message_discarded', messageIds, reason }, ...this.flushPending()]
     }
 
+    if (t === 'sdk_thinking_discarded' && this.perBlockTextIds && Array.isArray(raw.blockIds)) {
+      const blockIds = raw.blockIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      if (blockIds.length > 0) return [{ type: 'sdk_thinking_discarded', blockIds }, ...this.flushPending()]
+    }
+
     // system/task_progress: subagent 心跳。喂 tracker（不产 ServerEvent，仅刷新 pending）。
     if (t === 'system' && raw.subtype === 'task_progress') {
       const toolUseId = typeof raw.tool_use_id === 'string' ? raw.tool_use_id : ''
@@ -1138,7 +1173,7 @@ export class AppServerNormalizer {
         ...normalizeAssistant(message, {
           skipBlock: kind =>
             kind === 'thinking'
-              ? this.streamAccumulator.hasStreamedKind(messageId, kind)
+              ? (this.perBlockTextIds || this.streamAccumulator.hasStreamedKind(messageId, kind))
               : (!this.perBlockTextIds && this.streamAccumulator.hasStreamedKind(messageId, kind)),
           resolveTextMessageId: this.perBlockTextIds
             ? (text) => {
@@ -1288,6 +1323,10 @@ export class AppServerNormalizer {
           accumulated: p.accumulated,
         })
       } else if (p.type === 'thinking') {
+        if (this.perBlockTextIds) {
+          out.push({ type: 'sdk_thinking_delta', blockId: p.id, delta: p.delta })
+          continue
+        }
         this.recordThinkingDelta(p.messageId, p.blockIndex, p.accumulated)
         out.push({
           type: 'partial_assistant_thinking',
@@ -1302,6 +1341,10 @@ export class AppServerNormalizer {
       if (c.type === 'text') {
         out.push({ type: 'assistant_text', text: c.finalContent, messageId: c.messageId })
       } else if (c.type === 'thinking') {
+        if (this.perBlockTextIds) {
+          out.push({ type: 'sdk_thinking_completed', blockId: c.id, text: c.finalContent })
+          continue
+        }
         this.exitThinkingSource(`${c.messageId}-${c.blockIndex}`)
         out.push({
           type: 'assistant_thinking',
