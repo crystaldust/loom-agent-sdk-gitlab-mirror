@@ -92,12 +92,13 @@ npm run start:smoke
 npm run start:docker
 ```
 
-1. 在「开发模组技能」配置中点击「导入硬件项目 ZIP」或「导入项目目录」。已解压的项目可选择含 release-manifest.json 的 QYWX v1 Delivery Bundle，也可选择包含该 Bundle 的外层目录。若开发规范和示例任务位于 Bundle 旁边，请选择包含这些文件的外层目录。有多个 Profile 时，在弹窗中选择产品和 Profile，例如 go2w/dev。导入后界面显示运行方式、镜像、工作区、Agent 初始目录、领域知识和只读技能目录。
-2. 选择 Docker context 并点击「准备 Docker」。上次准备成功的 context 仍可用时优先选中它，否则默认选中启动 Demo 时的 context。所选 context 用于创建或复用容器、核验挂载、扫描技能和创建会话，作用范围是当前 Demo 进程。项目源码在可写工作副本中，领域知识和技能从只读 Bundle 读取，选中的 Artifact 和 SDK 二进制也只读挂载。编译和业务进程由开发任务另行触发。
+1. 在「开发模组技能」配置中点击「导入硬件项目 ZIP」或「导入项目目录」。已解压的项目可选择含 release-manifest.json 的 QYWX Delivery Bundle，也可选择包含该 Bundle 的外层目录。Demo 按 qywx.yaml 的完整 apiVersion 分别处理 v1.2.0 和 v1.2.1。若开发规范和示例任务位于 Bundle 旁边，请选择包含这些文件的外层目录。有多个 Profile 时，按 Product ID 和场景目录名选择，例如 go2w/dev。导入后界面显示版本、运行方式、镜像、工作区、Agent 初始目录、领域知识和只读技能目录。
+2. 选择 Docker context 并点击「准备 Docker」。上次准备成功的 context 仍可用时优先选中它，否则默认选中启动 Demo 时的 context。所选 context 用于创建或复用容器、核验挂载、扫描技能和创建会话，作用范围是当前 Demo 进程。项目源码在可写工作副本中，领域知识和技能从只读 Bundle 读取，选中的 Artifact 和 SDK 二进制也只读挂载。界面分别显示基础工具、制品和业务操作的检查结果。需要构建生成的启动脚本显示为「待构建」。初始化、编译和业务启动由开发任务另行触发。
 3. 点击「启动会话」，提交技能开发任务。如果导入内容包含示例用户提示，会填到输入框供编辑。构建、测试和仿真范围由本轮消息确定。会话沿用现有的模型代理、工具审批、历史和成果展示。
 
-- Compose Profile 从单一服务读取镜像，使用 /ros2_ws 和 Demo 管理的容器启动参数。
-- Docker Run Profile 声明 `runtime.kind: container`，直接指定镜像、容器工作区、网络、IPC、环境变量和初始命令。Demo 管理工作区和 SDK 挂载及非 root 权限。Profile 的 `container.mounts` 可留空，交付的只读 Artifact 通过 Profile 的 `artifacts` 声明。
+- Compose 镜像开发模式从单一服务读取镜像，并使用 Demo 的安全启动参数。原 Compose 的服务编排、特权、设备和额外挂载由项目平台管理，已准备的容器可按下一节接入。
+- Docker Run Profile 声明 `runtime.kind: container`，直接指定镜像、容器工作区、网络、IPC、环境变量和初始命令。Demo 管理工作区、Bundle、SDK 挂载和非 root 执行用户。项目可通过 `artifacts` 声明挂载到 /opt 下的只读安装树。非空 `container.mounts` 和 Artifact 的 `copy` 模式使用项目平台准备容器。
+- v1.2.0 制品检查 ROS 发行版和清单声明的 setup 文件。v1.2.1 的业务环境从 Profile 或调用平台声明。两种版本都校验所选制品摘要，并保留普通文件的执行位。
 
 项目数据存在 Electron 用户数据目录下的 hardware-projects。目录导入会复制 Bundle、开发提示和验证说明，跳过外层其他文件。重启 Demo 会恢复上次选择的项目和 Profile，选中相同 User ID 即可在准备 Docker 前查看历史并预览消息。继续对话或删除历史前，请先准备 Docker。旧版升级后首次打开时，重新导入相同内容并选择同一 Profile 即可复用原工作区和会话历史。不同 Profile 分别使用独立的工作副本。退出 Demo 后，其容器可供下次复用。要换项目，重新启动 Demo 后选择另一个 ZIP、目录或 Profile。
 

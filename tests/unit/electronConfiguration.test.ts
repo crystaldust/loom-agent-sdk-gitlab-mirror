@@ -67,7 +67,10 @@ async function fixture(
   const prepareHardwareDocker = vi.fn(async (_project: unknown, context: string) => {
     if (context === 'colima') throw new Error('Docker context「colima」准备失败。SDK Bridge 预检失败。')
     const sample = readDockerProfile(['--docker', join(exampleDir, 'docker-profile.example.json')])!
-    return { ...sample, domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs }
+    return {
+      ...sample, domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs,
+      hardwareChecks: [{ name: 'startup.groups.main', status: 'pending-build' }],
+    }
   })
   const showProjectDialog = vi.fn(async (_window: unknown, options: { properties: string[] }) => {
     const name = options.properties.includes('openDirectory') ? 'project' : 'project.zip'
@@ -299,9 +302,13 @@ it.each([
     await expect(f.configure('test')).rejects.toThrow('请先导入项目并准备 Docker 环境')
     await expect(invoke('hardware:prepareDocker', 'colima-tb3-loom')).resolves.toEqual({
       containerId: 'tb3-demo', context: 'colima-tb3-loom',
+      checks: [{ name: 'startup.groups.main', status: 'pending-build' }],
     })
     expect(f.prepareHardwareDocker.mock.calls.map(([, context]) => context)).toEqual(['colima', 'colima-tb3-loom'])
-    expect((await f.bootstrap()).defaults.hardwareDockerContext).toBe('colima-tb3-loom')
+    expect((await f.bootstrap()).defaults).toMatchObject({
+      hardwareDockerContext: 'colima-tb3-loom',
+      hardwareChecks: [{ name: 'startup.groups.main', status: 'pending-build' }],
+    })
     await expect(invoke(channel)).rejects.toThrow('当前窗口无法导入')
     await expect(f.configure('test', { domainKnowledgeDir: '', skillsDirs: [] })).resolves.toMatchObject({
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',

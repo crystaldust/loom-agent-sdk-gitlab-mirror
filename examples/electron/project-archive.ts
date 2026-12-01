@@ -11,6 +11,10 @@ import { fromBufferPromise } from 'yauzl'
 const MAX_ENTRIES = 20_000
 const MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 
+function regularFileMode(mode: number) {
+  return mode & 0o111 ? 0o755 : 0o644
+}
+
 export function archivePath(path: string): string {
   const clean = path.replace(/\/$/, '')
   if (clean.split('/').some(part => !part || part === '.' || part === '..' ||
@@ -90,7 +94,7 @@ export async function copyProjectDirectory(source: string, root: string, paths?:
       await write(path, true, 0)
       await visit(path)
     } else if (stat.isFile()) {
-      const mode = stat.mode & 0o111 ? 0o755 : 0o644
+      const mode = regularFileMode(stat.mode)
       digest.update(JSON.stringify([path, 'file', stat.size, mode]))
       await write(path, false, stat.size, async () => Readable.from(readDirectoryFile(hostPath, stat, digest)), mode)
     } else {
@@ -126,7 +130,7 @@ export async function unpackProjectZip(data: Buffer, root: string): Promise<void
         throw new Error(`ZIP 只支持普通文件和目录：${entry.fileName}`)
       }
       await write(entry.fileName, directory, entry.uncompressedSize,
-        directory ? undefined : () => zip.openReadStreamPromise(entry))
+        directory ? undefined : () => zip.openReadStreamPromise(entry), regularFileMode(entry.externalFileAttributes >>> 16))
     }
   } finally {
     zip.close()
@@ -148,12 +152,12 @@ export async function unpackProjectArtifact(data: Buffer, root: string): Promise
     (async () => {
       try {
         for await (const entry of tar) {
-          const { name, type, size } = entry.header
+          const { name, type, size, mode } = entry.header
           if (type === 'directory') {
             await write(name, true, size ?? 0)
             entry.resume()
           } else if (type === 'file') {
-            await write(name, false, size ?? 0, async () => Readable.from(entry))
+            await write(name, false, size ?? 0, async () => Readable.from(entry), regularFileMode(mode ?? 0))
           } else {
             throw new Error(`Artifact 只支持普通文件和目录：${name}`)
           }

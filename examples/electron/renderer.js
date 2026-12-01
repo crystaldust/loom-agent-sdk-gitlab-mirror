@@ -124,6 +124,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   let activeSkills
   let hardwareImportMode = false
   let hardwareProject
+  let hardwareChecks = []
   let hardwareDockerContext = ''
   let loadingDockerContexts = false
   let dockerContainer
@@ -1246,9 +1247,9 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
   function renderHardwareSetup() {
     hardwareSetup.hidden = !hardwareImportMode
-    const runtime = hardwareProject?.runtimeKind === 'container' ? 'Docker Run' : 'Compose Profile'
+    const runtime = hardwareProject?.runtimeKind === 'container' ? 'Docker Run' : 'Compose 镜像开发模式'
     hardwareProjectInfo.textContent = hardwareProject
-      ? `${hardwareProject.name} · ${hardwareProject.profile} · ${runtime} · ${hardwareProject.image}`
+      ? [hardwareProject.name, hardwareProject.profile, hardwareProject.apiVersion, runtime, hardwareProject.image].filter(Boolean).join(' · ')
       : ''
     const containerLabel = hardwareImportMode ? dockerContainer?.slice(0, 12) : dockerContainer
     const locations = [
@@ -1262,7 +1263,12 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       dkInput.value = hardwareProject?.domainKnowledgeDir ?? ''
       skillsDirsInput.value = hardwareProject?.skillsDirs.join('\n') ?? ''
       scanSkillsBtn.disabled = !dockerContainer || !hardwareProject?.skillsDirs.length
-      if (dockerContainer) hardwareSetupStatus.textContent = 'Docker 环境已就绪'
+      if (dockerContainer) {
+        const labels = { passed: '通过', failed: '失败', 'pending-build': '待构建', 'not-run': '未执行' }
+        const summary = hardwareChecks.map(check => [check.name, labels[check.status], check.status === 'failed' && check.detail].filter(Boolean).join(' '))
+        hardwareSetupStatus.textContent = ['开发容器已就绪', ...summary].join(' · ')
+        hardwareSetupStatus.title = hardwareChecks.map(check => [check.name, labels[check.status], check.detail].filter(Boolean).join(' · ')).join('\n')
+      }
     }
     updateControls()
   }
@@ -1320,6 +1326,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         return
       }
       hardwareProject = imported
+      hardwareChecks = []
       previewOpSeq += 1
       previewState = null
       cachedHistoryItems = []
@@ -1338,7 +1345,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       const ready = await window.agentChat.prepareHardwareDocker(hardwareDockerContext)
       dockerContainer = ready.containerId
       hardwareDockerContext = ready.context
-      setStatus('Docker 环境已就绪，可以启动会话', 'idle')
+      hardwareChecks = ready.checks ?? []
+      setStatus('开发容器已就绪，可以启动会话。业务启动单独验证。', 'idle')
       void refreshHistoryBar()
     })
   }
@@ -2080,6 +2088,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     workspaceInput.value = boot.defaults.workspaceRoot
     hardwareImportMode = Boolean(boot.defaults.hardwareImportMode)
     hardwareProject = boot.defaults.hardwareProject
+    hardwareChecks = boot.defaults.hardwareChecks ?? []
     hardwareDockerContext = boot.defaults.hardwareDockerContext ?? ''
     dockerContainer = boot.defaults.dockerContainer
     workspaceInput.readOnly = hardwareImportMode || Boolean(dockerContainer)

@@ -29,6 +29,11 @@ const profileSchema = z.object({
 
 export type DockerProfile = Omit<z.infer<typeof profileSchema>, 'executionTarget'> & {
   executionTarget: DockerExecutionTarget
+  hardwareChecks?: {
+    name: string
+    status: 'passed' | 'failed' | 'pending-build' | 'not-run'
+    detail?: string
+  }[]
 }
 
 export function readDockerProfile(args: readonly string[]): DockerProfile | undefined {

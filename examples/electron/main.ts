@@ -170,7 +170,7 @@ function hardwareSelectionPath() {
 }
 
 function saveHardwareSelection(project: HardwareProject, context?: string) {
-  writePrivateJsonFile(hardwareSelectionPath(), { id: project.id, profile: project.info.profile, context })
+  writePrivateJsonFile(hardwareSelectionPath(), { id: project.id, profile: project.info.profile, profileNaming: 'product-id', context })
 }
 
 async function restoreHardwareSelection() {
@@ -184,7 +184,10 @@ async function restoreHardwareSelection() {
     }
     const saved = assertPlainRecord(JSON.parse(selection), 'hardware selection')
     if (typeof saved.id !== 'string' || typeof saved.profile !== 'string') throw new Error('无效的硬件项目选择')
-    selectHardwareProject(await restoreHardwareProject(hardwareProjectsHome(), saved.id, saved.profile))
+    const home = hardwareProjectsHome()
+    selectHardwareProject(await (saved.profileNaming === 'product-id'
+      ? restoreHardwareProject(home, saved.id, saved.profile)
+      : restoreHardwareProject(home, saved.id, saved.profile, { preferLegacyName: true })))
     if (typeof saved.context === 'string') hardwareDockerContext = saved.context
   } catch (error) {
     hardwareRestoreError = '无法恢复上次选择的项目，请重新导入原项目并选择相同的 Profile。'
@@ -1172,6 +1175,7 @@ function registerIpc(): void {
         hardwareProject: project,
         hardwareDockerContext,
         hardwareRestoreError,
+        hardwareChecks: dockerProfile?.hardwareChecks,
         mockMode: useMock,
       },
       ...captureSessionView(),
@@ -1204,7 +1208,8 @@ function registerIpc(): void {
       resultHistory = createResultHistory(profile)
       dockerProfile = profile
       hardwareDockerContext = context
-      return { containerId: profile.executionTarget.containerId, context }
+      return { containerId: profile.executionTarget.containerId, context,
+        ...(profile.hardwareChecks && { checks: profile.hardwareChecks }) }
     })
   })
 

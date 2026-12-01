@@ -1,26 +1,26 @@
 import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, extname, join, posix, relative, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { parse } from 'yaml'
 import { z } from 'zod'
 import { archivePath, copyProjectDirectory, unpackProjectArtifact, unpackProjectZip } from './project-archive'
+import { isWithin, normalizeContainerPath, operationSchema, parseQywx, qywxId, qywxTemplateSnapshot, qywxTemplates, startupSchema, text, type QywxOperation } from './qywx-config'
 
 const ARCHIVE_LIMIT = 128 * 1024 * 1024
 const METADATA_LIMIT = 128 * 1024
 const companionDocuments = ['agent-prompt.md', 'simulation-validation.md'] as const
 export const HARDWARE_BUNDLE_MOUNT = '/qywx-bundle'
-const text = z.string().min(1)
-const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/)
-const imageName = z.string().max(255).regex(/^[a-z0-9][a-zA-Z0-9_./:@-]*$/)
-const containerPath = text.refine(path => path !== '/' && posix.resolve(path) === path && !/[\\,\u0000-\u001f]/.test(path),
+const directoryId = /^[a-z][a-z0-9_-]*$/
+const imageName = z.string().max(255).regex(/^[a-z0-9][a-zA-Z0-9_./:-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/)
+const containerPath = text.refine(path => path !== '/' && posix.resolve(path) === path && !path.includes('${') && !/[\\,\u0000-\u001f]/.test(path),
   '需要一个规范的容器内绝对路径')
 const containerEnvKey = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/).refine(key =>
   !/^(?:(?:LOOM|ICODE|ANTHROPIC|CLAUDE|DEEPSEEK|OPENAI|LD|DYLD|BASH_FUNC)_|HOME$|IS_SANDBOX$|BASH_ENV$|ENV$)/i.test(key),
   '环境变量由宿主或 Runtime 保留')
 const containerOptionsSchema = z.strictObject({
-  name: text.max(96).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
-  network: z.enum(['none', 'bridge', 'host']).optional(),
-  ipc: z.enum(['none', 'private', 'shareable', 'host']).optional(),
+  name: text.optional(),
+  network: text.optional(),
+  ipc: text.optional(),
   environment: z.record(containerEnvKey, z.string().regex(/^[^\u0000\r\n]*$/)).optional(),
   command: z.array(text.regex(/^[^\u0000]*$/)).min(1).optional(),
   mounts: z.array(text).max(0, '额外挂载须由宿主配置').optional(),
@@ -28,36 +28,65 @@ const containerOptionsSchema = z.strictObject({
   devices: z.array(text).max(0).optional(),
   group_add: z.array(text).max(0).optional(),
 })
-const releaseSchema = z.object({
-  id: identifier,
+const resolvedContainerOptions = containerOptionsSchema.extend({
+  name: text.max(96).regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
+  network: z.enum(['none', 'bridge', 'host']).optional(),
+  ipc: z.enum(['none', 'private', 'shareable', 'host']).optional(),
+})
+const releaseSchema = z.strictObject({
+  id: qywxId,
+  version: text,
   qywxDir: text,
-  artifacts: z.array(z.object({ id: identifier, manifest: text })).default([]),
+  artifacts: z.array(z.strictObject({ id: qywxId, manifest: text })).default([]),
 })
-const sdkSchema = z.object({
-  apiVersion: z.string().regex(/^qywx\/v1\./),
-  name: text,
-  variables: z.object({ ROS_SETUP: z.string().regex(/^\/opt\/ros\/[a-z0-9_-]+\/setup\.bash$/) }),
-  workspace: z.object({ placement: z.object({ target: text }) }),
+const sdkSchema = z.strictObject({
+  apiVersion: z.enum(['qywx/v1.2.0', 'qywx/v1.2.1']),
+  id: qywxId,
+  name: z.string().optional(),
+  description: z.string().optional(),
+  variables: z.record(z.string(), z.string()).default({}),
+  workspace: z.strictObject({ placement: z.strictObject({ target: text }), initialize: operationSchema.optional() }),
 })
-const profileSchema = z.object({
+const productSchema = z.strictObject({
+  id: qywxId, name: z.string().optional(), description: z.string().optional(), components: z.array(qywxId).min(1),
+})
+const profileSchema = z.strictObject({
   runtime: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('compose'), workspace: z.literal('/ros2_ws'), file: text }),
-    z.object({ kind: z.literal('container'), workspace: containerPath, image: imageName, container: containerOptionsSchema.optional() }),
+    z.strictObject({
+      kind: z.literal('compose'), workspace: containerPath.optional(), file: text, project_name: text.optional(),
+      wait_timeout_seconds: z.number().int().min(1).max(3600).optional(), environment: z.record(z.string(), z.string()).optional(),
+    }),
+    z.strictObject({ kind: z.literal('container'), workspace: containerPath.optional(), image: text, container: containerOptionsSchema.optional() }),
   ]),
-  artifacts: z.array(z.object({
-    id: identifier, target: text, delivery: z.literal('mount'), read_only: z.literal(true),
+  build: operationSchema.optional(),
+  startup: startupSchema.optional(),
+  artifacts: z.array(z.strictObject({
+    id: qywxId, target: containerPath, delivery: z.enum(['mount', 'copy']), read_only: z.literal(true).default(true),
   })).default([]),
 })
 const composeSchema = z.object({ services: z.record(text, z.object({ image: imageName })) })
-const developmentCatalogSchema = z.object({ catalogs: z.array(z.object({ path: text })) })
-const artifactSchema = z.object({
-  id: identifier,
-  architecture: z.literal('x86_64'),
+const developmentCatalogSchema = z.strictObject({
+  catalogs: z.array(z.strictObject({ path: text.regex(/^[a-z][a-z0-9_-]*\/catalog\.yaml$/) })).min(1),
+})
+const artifactSchema = z.strictObject({
+  id: qywxId,
+  version: text,
+  architecture: text,
   format: z.literal('tar.gz'),
   payload: text,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   installRoot: text,
 })
+const artifactV120 = artifactSchema.extend({ rosDistro: text, setup: text })
+type Version = z.infer<typeof sdkSchema>['apiVersion']
+
+interface HardwareArtifact {
+  source: string
+  target: string
+  architecture: string
+  rosDistro?: string
+  setup?: string
+}
 
 export interface HardwareProjectInfo {
   name: string
@@ -69,6 +98,7 @@ export interface HardwareProjectInfo {
   domainKnowledgeDir: string
   skillsDirs: string[]
   exampleTask?: string
+  apiVersion: Version
 }
 
 export interface HardwareProject {
@@ -76,9 +106,11 @@ export interface HardwareProject {
   id: string
   root: string
   bundle: string
-  setupScript: string
-  artifacts: Array<{ source: string; target: string }>
-  runOptions?: z.infer<typeof containerOptionsSchema>
+  setupScript?: string
+  artifacts: HardwareArtifact[]
+  operations: { initialize?: QywxOperation; build?: QywxOperation; startup: QywxOperation[] }
+  artifactInputs: Array<Awaited<ReturnType<typeof readArtifact>>>
+  runOptions?: z.infer<typeof resolvedContainerOptions>
 }
 
 export function hardwareWorkspaceBinding(root: string, workspaceId: string, workspaceRoot: string) {
@@ -104,25 +136,33 @@ async function checkedRead(path: string, limit: number, optional?: false): Promi
 async function checkedRead(path: string, limit: number, optional = false): Promise<Buffer | undefined> {
   const stat = await statIfPresent(path)
   if (optional && !stat) return undefined
-  if (!stat?.isFile() || stat.size > limit) throw new Error(`文件缺失、类型无效或超过大小限制：${basename(path)}`)
+  if (!stat?.isFile() || stat.size > limit) throw new Error(`文件缺失、类型无效或超过大小限制：${path}`)
   const data = await readFile(path)
-  if (data.byteLength > limit) throw new Error(`文件超过大小限制：${basename(path)}`)
+  if (data.byteLength > limit) throw new Error(`文件超过大小限制：${path}`)
   return data
 }
 
 function parseYaml(data: Buffer): unknown {
-  return parse(data.toString('utf8'), { maxAliasCount: 0 })
+  return parse(new TextDecoder('utf-8', { fatal: true }).decode(data), { maxAliasCount: 0 })
+}
+
+async function readConfig<T>(path: string, schema: z.ZodType<T>, json = false) {
+  return parseQywx(await checkedRead(path, METADATA_LIMIT), path, schema, json)
 }
 
 async function readDevelopmentSkills(qywxDir: string, domainKnowledgeDir: string): Promise<string[]> {
   const developmentDir = join(qywxDir, 'development')
-  const root = await checkedRead(join(developmentDir, 'catalog.yaml'), METADATA_LIMIT, true)
+  const rootPath = join(developmentDir, 'catalog.yaml')
+  const root = await checkedRead(rootPath, METADATA_LIMIT, true)
   const directories = new Set<string>()
   if (root) {
-    for (const { path } of developmentCatalogSchema.parse(parseYaml(root)).catalogs) {
-      const catalog = archivePath(path)
-      await checkedRead(join(developmentDir, catalog), METADATA_LIMIT)
-      directories.add(posix.dirname(catalog))
+    for (const { path } of parseQywx(root, rootPath, developmentCatalogSchema).catalogs) {
+      const directory = posix.dirname(path)
+      if (directories.has(directory)) throw new Error(`${rootPath}：重复的 Catalog 引用 ${path}`)
+      const catalog = join(developmentDir, path)
+      await requireLocalPath(developmentDir, catalog)
+      await checkedRead(catalog, METADATA_LIMIT)
+      directories.add(directory)
     }
   } else if ((await statIfPresent(developmentDir))?.isDirectory()) {
     for (const entry of await readdir(developmentDir, { withFileTypes: true })) {
@@ -161,49 +201,115 @@ async function requireBundle(root: string): Promise<string> {
   return bundles[0]
 }
 
+async function requireLocalPath(root: string, path: string) {
+  const fromRoot = relative(root, path)
+  if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith('..' + sep)) {
+    throw new Error(`路径超出项目范围：${path}`)
+  }
+  const expected = join(await realpath(root), fromRoot)
+  if (await realpath(path) !== expected) throw new Error(`项目路径含符号链接：${path}`)
+}
+
 async function findProfiles(qywxDir: string) {
   const root = join(qywxDir, 'products')
-  const matches: Array<{ name: string; directory: string }> = []
-  if (!(await statIfPresent(root))?.isDirectory()) return matches
+  const matches: Array<{ name: string; legacyName: string; directory: string }> = []
+  const productIds = new Set<string>()
+  const productRoot = await statIfPresent(root)
+  if (!productRoot) return matches
+  if (!productRoot.isDirectory()) throw new Error(`产品目录无效：${root}`)
   for (const product of await readdir(root, { withFileTypes: true })) {
+    if (product.name.startsWith('.')) continue
+    if (product.isSymbolicLink()) throw new Error(`产品目录不能使用符号链接：${product.name}`)
     if (!product.isDirectory()) continue
+    if (!directoryId.test(product.name)) throw new Error(`产品目录名无效：${product.name}`)
+    const config = await readConfig(join(root, product.name, 'product.yaml'), productSchema)
+    if (productIds.has(config.id) || new Set(config.components).size !== config.components.length) {
+      throw new Error(`产品或组件 ID 重复：${join(root, product.name, 'product.yaml')}`)
+    }
+    productIds.add(config.id)
     const profiles = join(root, product.name, 'profiles')
-    if (!(await statIfPresent(profiles))?.isDirectory()) continue
+    const profileRoot = await statIfPresent(profiles)
+    if (!profileRoot) continue
+    if (!profileRoot.isDirectory()) throw new Error(`Profile 目录无效：${profiles}`)
     for (const profile of await readdir(profiles, { withFileTypes: true })) {
+      if (profile.name.startsWith('.')) continue
+      if (profile.isSymbolicLink()) throw new Error(`Profile 目录不能使用符号链接：${profile.name}`)
+      if (!profile.isDirectory()) continue
       const directory = join(profiles, profile.name)
-      if (profile.isDirectory() && (await statIfPresent(join(directory, 'profile.yaml')))?.isFile()) {
-        matches.push({ name: `${product.name}/${profile.name}`, directory })
+      if (!directoryId.test(profile.name) || !(await statIfPresent(join(directory, 'profile.yaml')))?.isFile()) {
+        throw new Error(`Profile 目录名或配置文件无效：${directory}`)
       }
+      matches.push({ name: `${config.id}/${profile.name}`, legacyName: `${product.name}/${profile.name}`, directory })
     }
   }
   return matches.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-async function readRuntimeImage(runtime: z.infer<typeof profileSchema>['runtime'], directory: string) {
-  if (runtime.kind === 'container') return runtime.image
-  const file = archivePath(runtime.file.replace(/^\$\{SOURCE_DIR\}\//, ''))
-  const compose = composeSchema.parse(parseYaml(await checkedRead(join(directory, file), METADATA_LIMIT)))
-  const services = Object.values(compose.services)
+async function readComposeImage(file: string, directory: string, containerProfileDir: string, bundle: string) {
+  const containerFile = posix.isAbsolute(file) ? file : posix.join(containerProfileDir, file)
+  const hostFile = join(directory, ...posix.relative(containerProfileDir, normalizeContainerPath(containerFile)).split('/'))
+  await requireLocalPath(bundle, hostFile)
+  const result = composeSchema.safeParse(parseYaml(await checkedRead(hostFile, METADATA_LIMIT)))
+  if (!result.success) throw new Error(`${hostFile}：Compose 镜像开发模式需要有效的服务和明确带标签的 image`)
+  const compose = result.data
+  const services = Object.entries(compose.services)
   if (services.length !== 1) throw new Error('开发环境需要且只支持一个 Compose 服务')
-  return services[0].image
+  return { service: services[0][0], image: services[0][1].image }
 }
 
-async function readArtifact(bundle: string, manifestPath: string, id: string) {
+async function readArtifact(bundle: string, manifestPath: string, id: string, version: Version) {
   const path = join(bundle, archivePath(manifestPath))
-  const artifact = artifactSchema.parse(JSON.parse((await checkedRead(path, METADATA_LIMIT)).toString('utf8')))
+  await requireLocalPath(bundle, path)
+  const artifact = await readConfig(path, version === 'qywx/v1.2.0' ? artifactV120 : artifactSchema, true)
   if (artifact.id !== id) throw new Error(`Artifact 标识不匹配：${id}`)
-  const directory = join('artifacts', id)
-  const install = join(directory, archivePath(artifact.installRoot))
-  return { path, artifact, directory, install }
+  if (!artifact.payload.endsWith('.tar.gz')) throw new Error(`Artifact payload 必须是 .tar.gz：${path}`)
+  const payloadPath = join(dirname(path), archivePath(artifact.payload))
+  const install = archivePath(artifact.installRoot)
+  const legacy = version === 'qywx/v1.2.0' ? artifactV120.parse(artifact) : undefined
+  const setup = legacy && archivePath(legacy.setup)
+  const directory = join('artifacts', id, `${artifact.sha256}-exec-v1`)
+  return { path, payloadPath, artifact, directory, install, setup, rosDistro: legacy?.rosDistro }
 }
 
-async function materializeArtifact(stage: string, { path, artifact, directory, install }: Awaited<ReturnType<typeof readArtifact>>) {
-  const payload = await checkedRead(join(dirname(path), archivePath(artifact.payload)), ARCHIVE_LIMIT)
+async function materializeArtifact(root: string, { path, payloadPath, artifact, directory, install, setup }: Awaited<ReturnType<typeof readArtifact>>) {
+  const destination = join(root, directory)
+  const existing = await statIfPresent(destination)
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error(`Artifact 缓存不是目录：${destination}`)
+    await verifyInstall(destination)
+    return
+  }
+  await requireLocalPath(dirname(path), payloadPath)
+  const payload = await checkedRead(payloadPath, ARCHIVE_LIMIT)
   if (createHash('sha256').update(payload).digest('hex') !== artifact.sha256) {
     throw new Error(`Artifact SHA-256 校验失败：${artifact.id}`)
   }
-  await unpackProjectArtifact(payload, join(stage, directory))
-  if (!(await statIfPresent(join(stage, install)))?.isDirectory()) throw new Error(`Artifact 缺少安装目录：${artifact.id}`)
+  await mkdir(dirname(destination), { recursive: true })
+  await requireLocalPath(root, dirname(destination))
+  const stage = await mkdtemp(join(dirname(destination), '.extract-'))
+  try {
+    await unpackProjectArtifact(payload, stage)
+    await verifyInstall(stage)
+    try {
+      await rename(stage, destination)
+    } catch (error) {
+      if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+      await verifyInstall(destination)
+    }
+  } finally {
+    await rm(stage, { recursive: true, force: true })
+  }
+
+  async function verifyInstall(base: string) {
+    const path = join(base, install)
+    if (!(await statIfPresent(path))?.isDirectory()) throw new Error(`Artifact 缺少安装目录：${artifact.id}`)
+    await requireLocalPath(root, path)
+    if (setup) {
+      const script = join(path, setup)
+      if (!(await statIfPresent(script))?.isFile()) throw new Error(`Artifact 缺少 setup 文件：${artifact.id} / ${setup}`)
+      await requireLocalPath(path, script)
+    }
+  }
 }
 
 async function stageZip(zipPath: string, source: string): Promise<string> {
@@ -229,11 +335,17 @@ async function stageDirectory(directory: string, source: string): Promise<string
 
 async function readProjectSource(source: string) {
   const bundle = await requireBundle(source)
-  const release = releaseSchema.parse(JSON.parse((await checkedRead(join(bundle, 'release-manifest.json'), METADATA_LIMIT)).toString('utf8')))
+  const releasePath = join(bundle, 'release-manifest.json')
+  const release = await readConfig(releasePath, releaseSchema, true)
+  if (new Set(release.artifacts.map(artifact => artifact.id)).size !== release.artifacts.length) {
+    throw new Error(`${releasePath}：artifacts ID 重复`)
+  }
+  for (const { manifest } of release.artifacts) archivePath(manifest)
   const qywxRelativePath = archivePath(release.qywxDir)
   const qywxDir = join(bundle, qywxRelativePath)
   if (basename(qywxDir) !== '.qywx' || qywxDir === join(bundle, '.qywx')) throw new Error('清单需指定 Bundle 内项目的 .qywx 目录')
-  const sdk = sdkSchema.parse(parseYaml(await checkedRead(join(qywxDir, 'qywx.yaml'), METADATA_LIMIT)))
+  await requireLocalPath(bundle, qywxDir)
+  const sdk = await readConfig(join(qywxDir, 'qywx.yaml'), sdkSchema)
   const profiles = await findProfiles(qywxDir)
   if (!profiles.length) throw new Error('项目中没有找到 QYWX Docker Profile')
   const docsSource = bundle === source ? source : dirname(bundle)
@@ -246,53 +358,156 @@ async function resolveHardwareProject(
   const { bundle, release, qywxRelativePath, qywxDir, sdk, profiles, docsSource } = source
   const profileLocation = profiles.find(profile => profile.name === selected)
   if (!profileLocation) throw new Error(`QYWX Docker Profile 不存在：${selected}`)
-  const { runtime, artifacts: declaredArtifacts } = profileSchema.parse(parseYaml(
-    await checkedRead(join(profileLocation.directory, 'profile.yaml'), METADATA_LIMIT)))
-  const image = await readRuntimeImage(runtime, profileLocation.directory)
-  const workspaceRoot = runtime.workspace
-  const placement = sdk.workspace.placement.target
-  const sourcePlacement = placement === '${QYWX_WORKSPACE}' ? '' : archivePath(placement.replace(/^\$\{QYWX_WORKSPACE\}\//, ''))
-  if (runtime.kind === 'compose' && !sourcePlacement.startsWith('src/')) throw new Error('项目源码须放在 /ros2_ws/src 下')
-  const workingDirectory = posix.join(workspaceRoot, sourcePlacement)
+  const profilePath = join(profileLocation.directory, 'profile.yaml')
+  const { runtime, build, startup, artifacts: declaredArtifacts } = await readConfig(profilePath, profileSchema)
+  const workspaceRoot = runtime.workspace ?? (runtime.kind === 'compose' ? '/ros2_ws' : '/workspace')
   const domainKnowledgeDir = posix.join(HARDWARE_BUNDLE_MOUNT, qywxRelativePath)
+  const snapshot = qywxTemplateSnapshot()
+  const beforePlacement = qywxTemplates(snapshot, workspaceRoot, posix.dirname(domainKnowledgeDir),
+    posix.join(domainKnowledgeDir, 'qywx.yaml'), sdk.variables)
+  const placement = beforePlacement.expand(sdk.workspace.placement.target, posix.join(domainKnowledgeDir, 'qywx.yaml'))
+  const workingDirectory = resolvePath(workspaceRoot, placement)
+  if (!isWithin(workspaceRoot, workingDirectory)) throw new Error(`workspace.placement.target 超出工作区：${placement}`)
+  const sourcePlacement = posix.relative(workspaceRoot, workingDirectory)
+  const qywxFile = posix.join(workingDirectory, '.qywx', 'qywx.yaml')
+  const profileFile = posix.join(workingDirectory, ...relative(dirname(qywxDir), profilePath).split(sep))
+  const templates = qywxTemplates(snapshot, workspaceRoot, workingDirectory, qywxFile, sdk.variables)
+  const expand = (value: string) => templates.expand(value, profileFile)
+  const compose = runtime.kind === 'compose'
+    ? await readComposeImage(expand(runtime.file), profileLocation.directory, posix.dirname(profileFile), bundle)
+    : undefined
+  const image = imageName.parse(runtime.kind === 'container' ? expand(runtime.image) : compose!.image)
+  const container = runtime.kind === 'container' ? runtime.container : undefined
+  const runOptions = container && resolvedContainerOptions.parse({
+    ...container,
+    ...(container.name && { name: expand(container.name) }),
+    ...(container.network && { network: expand(container.network) }),
+    ...(container.ipc && { ipc: expand(container.ipc) }),
+    ...(container.command && { command: container.command.map(expand) }),
+    ...(container.environment && { environment: expandEnvironment(container.environment, expand) }),
+  })
+  const rosBaseSetup = /^\/opt\/ros\/[a-z0-9_-]+\/setup\.bash$/
+  const declaredRosSetup = templates.variables.get('ROS_SETUP')
+  if (declaredRosSetup !== undefined && !rosBaseSetup.test(declaredRosSetup)) {
+    throw new Error('Demo 的基础 ROS_SETUP 必须使用镜像内的 /opt/ros/<发行版>/setup.bash')
+  }
+  const operations: HardwareProject['operations'] = { startup: [] }
+  if (sdk.workspace.initialize) operations.initialize = resolveOperation('workspace.initialize', sdk.workspace.initialize, qywxFile)
+  if (build) operations.build = resolveOperation('build', build, profileFile)
+  const setupScript = declaredRosSetup ?? operations.build?.setup.find(path => rosBaseSetup.test(path))
+  if (startup && startup.executor !== 'none') {
+    if ('groups' in startup && runtime.kind === 'container') {
+      for (const [name, group] of Object.entries(startup.groups)) {
+        operations.startup.push(resolveOperation(`startup.groups.${name}`, group, profileFile, true))
+      }
+    } else if ('instances' in startup && compose) {
+      const services = new Set<string>()
+      for (const [name, instance] of Object.entries(startup.instances)) {
+        if (instance.service !== compose.service || services.has(instance.service)) {
+          throw new Error(`startup.instances.${name}.service 无效或重复：${instance.service}`)
+        }
+        services.add(instance.service)
+        for (const [groupName, group] of Object.entries(instance.groups)) {
+          operations.startup.push(resolveOperation(`startup.instances.${name}.groups.${groupName}`, group, profileFile, true))
+        }
+      }
+    } else {
+      throw new Error(`${profilePath}：startup 类型与 runtime.kind 不一致`)
+    }
+  }
   const skillsDirs = await readDevelopmentSkills(qywxDir, domainKnowledgeDir)
 
   const artifacts: HardwareProject['artifacts'] = []
-  for (const { id: artifactId, target } of declaredArtifacts) {
+  const artifactInputs: HardwareProject['artifactInputs'] = []
+  for (const { id: artifactId, target, delivery } of declaredArtifacts) {
     const records = release.artifacts.filter(artifact => artifact.id === artifactId)
-    const targetName = target.replace(/^\/opt\//, '')
-    if (records.length !== 1 || target !== `/opt/${targetName}` || !identifier.safeParse(targetName).success ||
-      ['loom', 'ros'].includes(targetName) || (runtime.kind === 'compose' && targetName !== artifactId) ||
-      artifacts.some(artifact => artifact.target === target)) {
+    if (records.length !== 1 || artifactInputs.some(input => input.artifact.id === artifactId) ||
+      ['/opt/loom', '/opt/ros', '/var/loom-home/.loom', HARDWARE_BUNDLE_MOUNT, workspaceRoot, ...artifacts.map(artifact => artifact.target)]
+        .some(reserved => isWithin(reserved, target) || isWithin(target, reserved))) {
       throw new Error(`Artifact 清单或挂载目标无效：${artifactId}`)
     }
-    const artifact = await readArtifact(bundle, records[0].manifest, artifactId)
-    if (stage) await materializeArtifact(stage, artifact)
-    artifacts.push({ source: join(root, artifact.install), target })
+    if (!target.startsWith('/opt/')) throw new Error(`Demo 仅支持 /opt 下的 Artifact 挂载目录：${target}`)
+    if (delivery === 'copy') {
+      throw new Error(`Demo 暂不支持 Artifact delivery: copy：${artifactId}`)
+    }
+    const input = await readArtifact(bundle, records[0].manifest, artifactId, sdk.apiVersion)
+    if (stage) await materializeArtifact(stage, input)
+    const installPath = join(root, input.directory, input.install)
+    artifacts.push({
+      source: installPath, target, architecture: input.artifact.architecture,
+      ...(input.setup && { setup: posix.join(target, input.setup), rosDistro: input.rosDistro }),
+    })
+    artifactInputs.push(stage ? {
+      ...input, path: join(root, relative(stage, input.path)), payloadPath: join(root, relative(stage, input.payloadPath)),
+    } : input)
+  }
+  for (const group of operations.startup) {
+    for (const setup of group.setup) {
+      const artifact = artifacts.find(candidate => isWithin(candidate.target, setup))
+      if (artifact?.setup && artifact.setup !== setup) {
+        throw new Error(`${group.name}.setup 与 v1.2.0 Artifact 声明不一致：${setup}`)
+      }
+    }
   }
 
   const guide = await checkedRead(join(docsSource, 'agent-prompt.md'), METADATA_LIMIT, true)
   const exampleTask = guide?.toString('utf8').match(/^## 用户提示\s*\r?\n\s*```(?:text)?\s*\r?\n([\s\S]*?)\r?\n```/m)?.[1].trim()
   const project: HardwareProject = {
     info: {
-      name: sdk.name, profile: profileLocation.name, runtimeKind: runtime.kind, image,
+      name: sdk.name ?? sdk.id, apiVersion: sdk.apiVersion, profile: profileLocation.name, runtimeKind: runtime.kind, image,
       workspaceRoot, workingDirectory, domainKnowledgeDir, skillsDirs, exampleTask,
     },
     id, root, bundle: join(root, relative(stage ?? root, bundle)),
-    setupScript: sdk.variables.ROS_SETUP, artifacts,
-    runOptions: runtime.kind === 'container' ? runtime.container : undefined,
+    setupScript, artifacts, artifactInputs, operations,
+    runOptions,
   }
   return { project, sourcePlacement }
+
+  function resolveOperation(
+    name: string, operation: Omit<QywxOperation, 'name' | 'workdir' | 'setup'> & { workdir?: string; setup?: string[] }, file: string, group = false,
+  ): QywxOperation {
+    const expand = (value: string) => templates.expand(value, file)
+    const workdir = group ? containerPath.parse(operation.workdir ?? workspaceRoot)
+      : resolvePath(workspaceRoot, expand(operation.workdir ?? workspaceRoot))
+    if (!group && !isWithin(workspaceRoot, workdir)) throw new Error(`${name}.workdir 超出工作区：${workdir}`)
+    const setup = (operation.setup ?? []).map(value => resolvePath(workdir, expand(value)))
+    if (new Set(setup).size !== setup.length) throw new Error(`${name}.setup 路径重复`)
+    const command = z.array(text).min(1).parse(operation.command.map(expand))
+    return {
+      name, workdir, setup, command,
+      ...(operation.interpreter && { interpreter: z.array(text).min(1).parse(operation.interpreter.map(expand)) }),
+      ...(operation.environment && { environment: expandEnvironment(operation.environment, expand) }),
+      ...(operation.user && { user: operation.user }),
+    }
+  }
 }
 
-export async function restoreHardwareProject(home: string, id: string, profile: string): Promise<HardwareProject> {
+function expandEnvironment(environment: Record<string, string>, expand: (value: string) => string) {
+  return Object.fromEntries(Object.entries(environment).map(([key, value]) => [key, expand(value)]))
+}
+
+function resolvePath(base: string, value: string) {
+  if (value.split('/').includes('..')) throw new Error(`不允许路径越界：${value}`)
+  return normalizeContainerPath(posix.isAbsolute(value) ? value : posix.join(base, value))
+}
+
+export async function ensureHardwareArtifacts(project: HardwareProject) {
+  for (const input of project.artifactInputs) await materializeArtifact(project.root, input)
+}
+
+export async function restoreHardwareProject(
+  home: string, id: string, profile: string, { preferLegacyName = false } = {},
+): Promise<HardwareProject> {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('无效的硬件项目标识')
   const root = join(await realpath(home), id)
   for (const path of [root, join(root, 'source'), join(root, 'workspace'), join(root, 'state')]) {
     if (!(await statIfPresent(path))?.isDirectory()) throw new Error('找不到已导入的硬件项目或其工作区')
   }
   const source = await readProjectSource(join(root, 'source'))
-  return (await resolveHardwareProject(root, id, profile, source)).project
+  const canonical = source.profiles.find(entry => entry.name === profile)
+  const legacy = source.profiles.find(entry => entry.legacyName === profile)
+  const selected = preferLegacyName ? legacy ?? canonical : canonical ?? legacy
+  return (await resolveHardwareProject(root, id, selected?.name ?? profile, source)).project
 }
 
 export async function importHardwareProject(
@@ -308,7 +523,10 @@ export async function importHardwareProject(
     if (names.length > 1 && !chooseProfile) throw new Error(`请选择 QYWX Docker Profile：${names.join('、')}`)
     const selected = names.length === 1 ? names[0] : await chooseProfile!(names)
     if (selected === undefined) return undefined
-    const id = names.length === 1 ? sourceId : createHash('sha256').update(JSON.stringify([sourceId, selected])).digest('hex')
+    const location = projectSource.profiles.find(profile => profile.name === selected)
+    if (!location) throw new Error(`QYWX Docker Profile 不存在：${selected}`)
+    // The disk key continues to identify the same imported directory even when its canonical Product ID differs.
+    const id = names.length === 1 ? sourceId : createHash('sha256').update(JSON.stringify([sourceId, location.legacyName])).digest('hex')
     const root = join(home, id)
     const { project, sourcePlacement } = await resolveHardwareProject(root, id, selected, projectSource, stage)
     const workspace = join(stage, 'workspace')
@@ -328,6 +546,7 @@ export async function importHardwareProject(
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException
       if (!['EEXIST', 'ENOTEMPTY'].includes(code ?? '') || !(await statIfPresent(root))?.isDirectory()) throw error
+      await ensureHardwareArtifacts(project)
     }
     return project
   } finally {
