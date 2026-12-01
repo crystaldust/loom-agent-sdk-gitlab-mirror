@@ -91,7 +91,7 @@ export function completeDrawingResult({ runId, result }: { runId: string; result
   }
   if (fileDesign) {
     if (files.length !== 1 || files[0]?.path !== designPath) {
-      throw new Error('本轮未交付当前工作区的 app-design.json')
+      throw new Error('提交的双图文件路径与当前账户的设计路径不一致，请重新保存并提交')
     }
     if (legacySave?.succeeded === false) throw new Error('本轮保存 app-design.json 失败，请查看工具结果')
     if (!legacySave?.succeeded) throw new Error('本轮未通过 Write 或 Edit 成功保存 app-design.json')

@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -14,6 +14,7 @@ import {
   listSkills,
   type AgentEvent,
   type AgentSession,
+  type DockerExecutionTarget,
   type InteractionResponse,
   type RunInput,
   type SessionOptions,
@@ -23,13 +24,13 @@ import {
   type SessionState,
   type SkillsStatus,
 } from '@loom/agent-sdk'
-import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, type SavedSettings } from './settings'
+import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
 import { APP_DESIGN_SKILL } from './app-design'
 import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
 import { DrawingRun } from './drawing-run'
 import { completeDrawingResult, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission, workspaceDesignStat } from './drawing-result'
-import { ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
+import { accountDirectoryName, ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
 import { dialogActionSchema, projectLocatorSchema, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
 import { exampleKnowledgeOptions, loadHostActionGuide, loadSceneInstructions, type ExampleScene } from './platform-knowledge'
@@ -40,7 +41,7 @@ import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
 import { readDockerProfile, type DockerProfile } from './docker-profile'
-import { importHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
+import { hardwareWorkspaceBinding, importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
 
 export type DemoAgentEvent = AgentEvent & {
@@ -108,6 +109,7 @@ const startupShutdown = new AbortController()
 let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamps'> & {
   session: AgentSession
   sessionInstanceId: string
+  workspaceRoot: string
   history: Map<string, ChatRecord>
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
@@ -156,7 +158,55 @@ let dockerProfile = (() => {
 const dockerMode = hardwareImportMode || Boolean(dockerProfile)
 let hardwareProject: HardwareProject | undefined
 let hardwareDockerContext: string | undefined
+let hardwareRestoreError: string | undefined
 let hardwareOperation: Promise<unknown> | undefined
+
+function hardwareProjectsHome() {
+  return join(app.getPath('userData'), 'hardware-projects')
+}
+
+function hardwareSelectionPath() {
+  return join(app.getPath('userData'), 'hardware-selection.json')
+}
+
+function saveHardwareSelection(project: HardwareProject, context?: string) {
+  writePrivateJsonFile(hardwareSelectionPath(), { id: project.id, profile: project.info.profile, context })
+}
+
+async function restoreHardwareSelection() {
+  try {
+    let selection: string
+    try {
+      selection = readFileSync(hardwareSelectionPath(), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    const saved = assertPlainRecord(JSON.parse(selection), 'hardware selection')
+    if (typeof saved.id !== 'string' || typeof saved.profile !== 'string') throw new Error('无效的硬件项目选择')
+    selectHardwareProject(await restoreHardwareProject(hardwareProjectsHome(), saved.id, saved.profile))
+    if (typeof saved.context === 'string') hardwareDockerContext = saved.context
+  } catch (error) {
+    hardwareRestoreError = '无法恢复上次选择的项目，请重新导入原项目并选择相同的 Profile。'
+    console.error('HARDWARE_SELECTION_RESTORE_FAILED:', error)
+  }
+}
+
+function offlineHardwareHistory(project: HardwareProject) {
+  const { workspaceRoot } = project.info
+  // Read-only history uses the host state directory and workspace binding without contacting Docker.
+  const executionTarget: DockerExecutionTarget = {
+    kind: 'docker', containerId: project.id,
+    ...hardwareWorkspaceBinding(realpathSync(project.root), project.id, workspaceRoot),
+  }
+  return { executionTarget, workspaceRoot }
+}
+
+function selectHardwareProject(project: HardwareProject) {
+  resultHistory = createResultHistory(offlineHardwareHistory(project))
+  hardwareProject = project
+  hardwareRestoreError = undefined
+}
 
 function targetOptions() {
   const executionTarget = dockerProfile?.executionTarget
@@ -165,7 +215,8 @@ function targetOptions() {
 }
 
 function historyOptions() {
-  return dockerProfile ? { ...targetOptions(), workspaceRoot: dockerProfile.workspaceRoot } : targetOptions()
+  if (dockerProfile) return { executionTarget: dockerProfile.executionTarget, workspaceRoot: dockerProfile.workspaceRoot }
+  return hardwareProject ? offlineHardwareHistory(hardwareProject) : targetOptions()
 }
 
 function requestHardwareSetup<T>(operation: () => Promise<T>): Promise<T> {
@@ -188,7 +239,7 @@ async function requestHardwareImport(evt: IpcMainInvokeEvent, kind: HardwareProj
       properties: ['openDirectory'],
     })
     if (canceled || !path || quitting) return undefined
-    const project = await importHardwareProject(path, join(app.getPath('userData'), 'hardware-projects'), kind, async profiles => {
+    const project = await importHardwareProject(path, hardwareProjectsHome(), kind, async profiles => {
       if (quitting) return undefined
       const { response } = await dialog.showMessageBox(mainWindow!, {
         type: 'question',
@@ -200,7 +251,8 @@ async function requestHardwareImport(evt: IpcMainInvokeEvent, kind: HardwareProj
       return quitting ? undefined : profiles[response]
     })
     if (quitting || !project) return undefined
-    hardwareProject = project
+    saveHardwareSelection(project, hardwareDockerContext)
+    selectHardwareProject(project)
     return project.info
   })
 }
@@ -238,7 +290,7 @@ if (smokeDirectory) {
 const timingLog = createTimingLog(join(app.getPath('userData'), 'agent-timing.jsonl'))
 // Keep the existing storage directory and diagram format so older diagrams can still be restored.
 const resultDirectory = join(app.getPath('userData'), 'diagram-results')
-function createResultHistory(profile?: DockerProfile) {
+function createResultHistory(profile?: Pick<DockerProfile, 'executionTarget' | 'workspaceRoot'>) {
   if (!profile) return new ResultHistory(resultDirectory)
   const { hostStateDir, workspaceId } = profile.executionTarget
   const id = createHash('sha256').update(JSON.stringify([hostStateDir, workspaceId, profile.workspaceRoot])).digest('hex')
@@ -436,6 +488,7 @@ async function ensureMockSseServer(): Promise<string> {
         }
         const drawing = mockDrawingTurn({
           text: textPreview, systemText, messages, blocks, tools: body.tools, submitted: Boolean(diagramResult),
+          designPath: liveChat?.designPath, allowModelDrawing: smokeMode,
           probeProjectRoot: smokeMode ? projectDesignRoot : undefined,
         })
         if (drawing) {
@@ -497,6 +550,18 @@ function projectDesignRoot(): string {
   return join(realpathSync(app.getPath('userData')), 'project-designs')
 }
 
+function accountDrawingDirectory(userId?: string): string {
+  const root = join(realpathSync(app.getPath('userData')), 'drawing-workspaces')
+  const accountDir = join(root, accountDirectoryName(userId))
+  for (const path of [root, accountDir]) {
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+    if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) {
+      throw new Error('账户绘图目录必须是本机普通目录')
+    }
+  }
+  return accountDir
+}
+
 function projectDesignStore(workspace: string, userId?: string): ProjectDesignStore {
   return new ProjectDesignStore(
     projectDesignDirectory(projectDesignRoot(), workspace, userId),
@@ -504,21 +569,10 @@ function projectDesignStore(workspace: string, userId?: string): ProjectDesignSt
   )
 }
 
-async function persistedDrawingWorkspace(sessionId: string, userId?: string): Promise<string> {
-  let cursor: string | undefined
-  do {
-    const page = await listSessions({ userId, cursor })
-    const found = page.sessions.find(session => session.sessionId === sessionId)
-    if (found) return found.workspaceRoot
-    cursor = page.nextCursor ?? undefined
-  } while (cursor)
-  throw new Error('找不到该项目绘图会话的工作区')
-}
-
 function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>): RunInput {
   const skillName = typeof input.skill === 'string' ? input.skill : input.skill?.name
   if (chat.scene !== 'drawing' && skillName?.trim() !== APP_DESIGN_SKILL) return input
-  if (dockerMode) throw new Error('项目绘图仅支持本机工作区')
+  if (dockerMode) throw new Error('应用绘图仅支持本机工作区')
   if (!chat.designPath || manager.getSession() !== chat.session) throw new Error('当前会话没有可用的设计工作区')
   if (chat.projectDesign) {
     const workspace = dirname(chat.designPath)
@@ -600,7 +654,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
   }
   if (!projectDesign && designPath && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
     && typeof event.input.file_path === 'string'
-    && resolve(dirname(designPath), event.input.file_path) === designPath) {
+    && resolve(liveChat.workspaceRoot, event.input.file_path) === designPath) {
     liveChat.designSave = { runId: event.runId, toolUseId: event.toolUseId }
   } else if (event.type === 'tool.completed' && liveChat.designSave?.runId === event.runId
     && liveChat.designSave.toolUseId === event.toolUseId) {
@@ -827,22 +881,22 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   assertOptionalUserIdInput(config.userId)
   assertOptionalSessionIdInput(config.sessionId)
   const { userId } = config
-  // The host records the project drawing profile in the ID it allocates. Resuming
+  // The host records the drawing profile in the ID it allocates. Resuming
   // a session always reuses that profile, regardless of the new-session selector.
   const existingDrawingSession = config.sessionId !== undefined && drawingSessionIdPattern.test(config.sessionId)
   if (dockerMode && (existingDrawingSession || config.scene === 'drawing')) {
-    throw new Error('项目绘图仅支持本机工作区')
+    throw new Error('应用绘图仅支持本机工作区')
   }
   if (dockerMode && config.scene === 'assistant') throw new Error('Docker 工作区用于开发模组技能')
   if (!dockerMode && config.scene === 'hardware-skill-development') throw new Error('开发模组技能需使用 Docker 配置启动')
   if (config.scene === 'drawing' && config.sessionId !== undefined && !existingDrawingSession) {
-    throw new Error('项目绘图需新建会话，或继续已有的项目绘图会话')
+    throw new Error('应用绘图需新建会话，或继续已有的绘图会话')
   }
   const scene = existingDrawingSession || config.scene === 'drawing' ? 'drawing' : defaultScene
+  if (scene !== 'drawing' && (typeof config.workspaceRoot !== 'string' || !config.workspaceRoot.trim())) {
+    throw new Error('请填写有效的工作区目录')
+  }
   const sessionId = config.sessionId ?? (scene === 'drawing' ? 'drawing-' + randomUUID() : undefined)
-  const workspaceRoot = dockerProfile?.workspaceRoot ?? (existingDrawingSession && config.persistence === 'resume_only'
-    ? await persistedDrawingWorkspace(config.sessionId!, userId)
-    : config.workspaceRoot)
   const knowledge = exampleKnowledgeOptions(hostActionGuide, scene, sceneInstructions)
   const domainKnowledgeDir = hardwareImportMode ? dockerProfile?.domainKnowledgeDir
     : dockerProfile ? (config.domainKnowledgeDir ?? dockerProfile.domainKnowledgeDir)?.trim() || undefined
@@ -850,7 +904,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const configuredSkills = hardwareImportMode ? dockerProfile?.skillsDirs
     : scene === 'drawing' ? [demoSkillsDir] : config.skillsDirs ?? dockerProfile?.skillsDirs
   const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
-  const projectWorkspace = scene === 'drawing' ? realpathSync(workspaceRoot) : undefined
+  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions(), signal: startupShutdown.signal }) : undefined
+  const assistantDrawing = scene === 'assistant' && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL)
+  const designDirectory = dockerMode ? undefined : accountDrawingDirectory(userId)
+  const designPath = designDirectory && join(designDirectory, 'app-design.json')
+  const workspaceRoot = scene === 'drawing' && designDirectory ? designDirectory : dockerProfile?.workspaceRoot ?? config.workspaceRoot
+  const projectWorkspace = scene === 'drawing' ? workspaceRoot : undefined
   if (projectWorkspace) {
     assertProjectDesignIsolation(projectDesignRoot(), [projectWorkspace, ...(skillsDirs ?? []),
       ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
@@ -864,8 +923,8 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
   const options: SessionOptions = {
-    workspaceRoot: projectWorkspace ?? workspaceRoot,
-    outputDir: dockerProfile?.outputDir,
+    workspaceRoot,
+    outputDir: assistantDrawing ? designDirectory : dockerProfile?.outputDir,
     ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
@@ -875,6 +934,8 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       config.thinking === true
         ? '请用简体中文输出每轮的思考过程和最终回答。调用 Read 等工具前后的分析也用简体中文。代码、文件路径和工具名保留原文。'
         : undefined,
+      designPath && assistantDrawing &&
+        `<host_design>\n${JSON.stringify({ designPath })}\n</host_design>`,
     ].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
@@ -910,7 +971,6 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   if (persistence === 'resume_only' && config.sessionId === undefined) {
     throw new Error('持久化续聊须提供 sessionId')
   }
-  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions(), signal: startupShutdown.signal }) : undefined
   const resumed = persistence === 'resume_only'
     ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
     : undefined
@@ -925,7 +985,6 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
     const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
-    const designPath = dockerProfile ? undefined : join(projectWorkspace ?? realpathSync(workspaceRoot), 'app-design.json')
     if (designPath) {
       try {
         const { domainKnowledge } = sessionState
@@ -943,13 +1002,14 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       baseUrl: config.baseUrl,
       model: config.model,
       apiKey: config.apiKey,
-      workspaceRoot,
+      workspaceRoot: scene === 'drawing' ? undefined : workspaceRoot,
       domainKnowledgeDir: config.domainKnowledgeDir,
       skillsDirs: config.skillsDirs,
       maxContextTokens: config.maxContextTokens,
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
+      workspaceRoot: designPath ? realpathSync(workspaceRoot) : workspaceRoot,
       allowedHostActions: knowledge.allowedHostActions, designPath, projectDesign,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
@@ -1111,6 +1171,7 @@ function registerIpc(): void {
         hardwareImportMode,
         hardwareProject: project,
         hardwareDockerContext,
+        hardwareRestoreError,
         mockMode: useMock,
       },
       ...captureSessionView(),
@@ -1139,6 +1200,7 @@ function registerIpc(): void {
       if (typeof context !== 'string' || !context.trim()) throw new Error('请选择 Docker context')
       const profile = await prepareHardwareDocker(hardwareProject, context, startupShutdown.signal)
       startupShutdown.signal.throwIfAborted()
+      saveHardwareSelection(hardwareProject, context)
       resultHistory = createResultHistory(profile)
       dockerProfile = profile
       hardwareDockerContext = context
@@ -1210,9 +1272,6 @@ function registerIpc(): void {
     }
     if (typeof raw.model !== 'string' || !raw.model.trim()) {
       throw new Error('请填写有效的 Model')
-    }
-    if (typeof raw.workspaceRoot !== 'string' || !raw.workspaceRoot.trim()) {
-      throw new Error('请填写有效的工作区目录')
     }
     if (raw.scene !== undefined && raw.scene !== 'assistant' && raw.scene !== 'drawing'
       && raw.scene !== 'hardware-skill-development') {
@@ -1303,26 +1362,24 @@ function registerIpc(): void {
     return getSessionViewState()
   })
 
-  ipcMain.handle('agent:readProjectDesign', async (evt, options: unknown) => {
+  ipcMain.handle('agent:readAccountDesign', (evt, options: unknown) => {
     assertTrustedIpcSender(evt)
-    if (dockerMode) throw new Error('项目绘图仅支持本机工作区')
-    const { sessionId, userId } = assertPlainRecord(options, 'readProjectDesign options')
-    if (typeof sessionId !== 'string' || !drawingSessionIdPattern.test(sessionId)) throw new Error('无效的项目绘图会话')
+    const { sessionId, userId } = assertPlainRecord(options, 'readAccountDesign options')
     assertOptionalUserIdInput(userId)
     const chat = liveChat
-    const store = chat?.projectDesign && chat.session.sessionId === sessionId && chat.userId === userId
-      ? chat.projectDesign
-      : projectDesignStore(realpathSync(await persistedDrawingWorkspace(sessionId, userId as string | undefined)),
-        userId as string | undefined)
-    const design = store.read().design
-    if (!design) throw new Error('当前项目还没有设计')
+    if (!chat?.projectDesign || chat.scene !== 'drawing' || manager.getSession() !== chat.session ||
+      chat.session.sessionId !== sessionId || chat.userId !== userId) {
+      throw new Error('找不到当前账户的绘图会话')
+    }
+    const design = chat.projectDesign.read().design
+    if (!design) throw new Error('当前账户还没有保存双图')
     return storedDiagramFromDesign(design, bundledDomainKnowledgeDir)
   })
 
   ipcMain.handle('agent:listSessions', async (evt, options?: { limit?: number; cursor?: string; userId?: string }) => {
     assertTrustedIpcSender(evt)
     if (options !== undefined) assertPlainRecord(options, 'listSessions options')
-    if (hardwareImportMode && !dockerProfile) return { sessions: [], nextCursor: null }
+    if (hardwareImportMode && !hardwareProject) return { sessions: [], nextCursor: null }
     return listSessions({ limit: options?.limit, cursor: options?.cursor, userId: options?.userId, ...historyOptions() })
   })
 
@@ -1336,8 +1393,9 @@ function registerIpc(): void {
       }
       if (smokeMode) smokeHistoryPageReads++
       const { sessionId, userId, before, limitTurns } = options
+      const results = resultHistory
       const page = await getSessionMessages({ sessionId, userId, before, limitTurns, ...historyOptions() })
-      return { ...page, turns: resultHistory.withResults(options.sessionId, options.userId, page.turns) }
+      return { ...page, turns: results.withResults(sessionId, userId, page.turns) }
     },
   )
 
@@ -1356,6 +1414,7 @@ function registerIpc(): void {
     if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
       throw new Error('Expected non-empty sessionId')
     }
+    if (hardwareImportMode && !dockerProfile) throw new Error('请先准备 Docker 再删除历史会话')
     const deleted = await deletePersistedSession({ sessionId: options.sessionId, userId: options.userId, ...historyOptions() })
     if (deleted) resultHistory.delete(options.sessionId, options.userId)
     return deleted
@@ -1983,6 +2042,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  if (hardwareImportMode) await restoreHardwareSelection()
   registerIpc()
   mainWindow = new BrowserWindow({
     width: 1080,

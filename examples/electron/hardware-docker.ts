@@ -5,7 +5,7 @@ import { join, posix } from 'node:path'
 import { promisify } from 'node:util'
 import { checkDockerWorkspace, getContainerMountSpecs } from '@loom/agent-sdk'
 import type { DockerProfile } from './docker-profile'
-import { HARDWARE_BUNDLE_MOUNT, type HardwareProject } from './hardware-project'
+import { hardwareWorkspaceBinding, HARDWARE_BUNDLE_MOUNT, type HardwareProject } from './hardware-project'
 
 const exec = promisify(execFile)
 const OWNER_LABEL = 'com.loom.electron.hardware-project'
@@ -53,13 +53,13 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
   const { workspaceRoot, workingDirectory, domainKnowledgeDir, skillsDirs } = project.info
   const run = project.runOptions
   const root = await realpath(project.root)
-  const hostStateDir = join(root, 'state')
+  const binding = hardwareWorkspaceBinding(root, project.id, workspaceRoot)
   const mounts = [
-    { hostPath: join(root, 'workspace'), containerPath: workspaceRoot, readOnly: false },
+    ...binding.mounts,
     { hostPath: project.bundle, containerPath: HARDWARE_BUNDLE_MOUNT, readOnly: true },
     ...project.artifacts.map(({ source, target }) => ({ hostPath: source, containerPath: target, readOnly: true })),
   ]
-  const sdkMounts = getContainerMountSpecs({ targetArch: 'x64', hostStateDir })
+  const sdkMounts = getContainerMountSpecs({ targetArch: 'x64', hostStateDir: binding.hostStateDir })
   const mountTargets = [...mounts.map(mount => mount.containerPath), ...sdkMounts.map(mount => mount.target)]
   for (const [index, target] of mountTargets.entries()) {
     const overlap = mountTargets.slice(0, index).find(other =>
@@ -115,12 +115,11 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
       skillsDirs: skillsDirs.length ? skillsDirs : undefined,
       runTimeoutMs: 30 * 60_000,
       executionTarget: {
+        ...binding,
         kind: 'docker',
         containerId: containerName,
-        workspaceId: project.id,
         workingDirectory,
         setupScript: project.setupScript,
-        hostStateDir,
         mounts,
         networkMode: 'host-proxy',
         env: environment,

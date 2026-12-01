@@ -2,12 +2,13 @@ import { EventEmitter } from 'node:events'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { readDockerProfile } from '../../examples/electron/docker-profile.js'
+import { hardwareWorkspaceBinding } from '../../examples/electron/hardware-project.js'
 import * as appDesign from '../../examples/electron/app-design.js'
 import * as projectDesign from '../../examples/electron/project-design.js'
 import * as drawingRun from '../../examples/electron/drawing-run.js'
@@ -17,11 +18,12 @@ import * as hostActions from '../../examples/electron/host-actions.js'
 import * as hostCatalog from '../../examples/electron/host-catalog.js'
 import * as platformKnowledge from '../../examples/electron/platform-knowledge.js'
 import * as projectNavigationMock from '../../examples/electron/project-navigation-mock.js'
+import { accountDirectoryName } from '../../examples/electron/result-history.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
 import { ContainerSessionProxy } from '../../src/container/containerSessionProxy.js'
-import { createSessionManager, type PersistedTurn, type RunInput, type SessionOptions } from '../../src/index.js'
+import { createSessionManager, type PersistedTurn, type RunInput, type SessionOptions, type SkillsStatus } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 
 const require = createRequire(import.meta.url)
@@ -72,10 +74,14 @@ async function fixture(
     return { canceled: false, filePaths: [join(dir, name)] }
   })
   const showProfileDialog = vi.fn(async (_window: unknown, _options: unknown) => ({ response: 0 }))
+  const hardwareProject = { id: 'a'.repeat(64), root: realpathSync(dir), info: hardwareProjectInfo }
   const importHardwareProject = vi.fn(async (
     _path: string, _home: string, _source: string, _choose: (profiles: string[]) => Promise<string | undefined>,
-  ): Promise<{ info: typeof hardwareProjectInfo } | undefined> => ({ info: hardwareProjectInfo }))
-  const listSkills = vi.fn(async (_options: unknown) => ({ status: 'loaded', skills: [], warnings: [] }))
+  ): Promise<typeof hardwareProject | undefined> => hardwareProject)
+  const restoreHardwareProject = vi.fn(async (_home: string, _id: string, _profile: string) => hardwareProject)
+  const listSkills = vi.fn(async (_options: unknown): Promise<SkillsStatus> => ({
+    status: 'loaded', directories: [], skills: [], warnings: [], totalSkills: 0, truncated: false,
+  }))
   const startupExit = Symbol('startup exit')
   const logError = vi.fn()
   const historyPage: { turns: PersistedTurn[]; nextCursor: string | null } = {
@@ -164,6 +170,7 @@ async function fixture(
       : name === './drawing-run' ? drawingRun
       : name === './drawing-result' ? drawingResult
       : name === './result-history' ? {
+          accountDirectoryName,
           ResultHistory: class {
             withResults(_sid: string, _uid: unknown, turns: PersistedTurn[]) { return turns }
             save() {}
@@ -179,7 +186,7 @@ async function fixture(
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
       : name === './docker-profile' ? { readDockerProfile }
-      : name === './hardware-project' ? { importHardwareProject }
+      : name === './hardware-project' ? { hardwareWorkspaceBinding, importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
           prepareHardwareDocker,
@@ -205,22 +212,26 @@ async function fixture(
     resume.mockRestore()
     rmSync(dir, { recursive: true, force: true })
   }
-  try {
-    runInNewContext(mainScript, context, { filename: join(exampleDir, 'main.ts') })
-  } catch (err) {
-    if (err !== startupExit) {
-      cleanup()
-      throw err
+  const launch = async () => {
+    try {
+      runInNewContext(mainScript, { ...context, exports: {} }, { filename: join(exampleDir, 'main.ts') })
+    } catch (err) {
+      if (err !== startupExit) {
+        cleanup()
+        throw err
+      }
     }
+    await new Promise<void>(resolve => setImmediate(resolve))
+    return { sender: capturedWebContents, senderFrame: mainFrame }
   }
-  await Promise.resolve()
-  const trustedEvent = { sender: capturedWebContents, senderFrame: mainFrame }
+  const trustedEvent = await launch()
   const configure = (model: string, options: Record<string, unknown> = {}) => handlers.get('agent:configure')!(trustedEvent, {
     baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
   })
   return {
     dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
     prepareHardwareDocker, showProjectDialog, showProfileDialog, importHardwareProject, listSkills, saved: () => settings.loadSettings(settingsPath),
+    hardwareProject, restoreHardwareProject, restart: launch,
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
     getWebContentsListeners: () => webContentsListeners,
@@ -314,7 +325,7 @@ it('uses the profile selected in the native dialog and leaves the previous proje
     const profiles = ['go2w/dev', 'usv_px4/dev', 'usv_px4/offline']
     const go2w = { ...hardwareProjectInfo, profile: 'go2w/dev' }
     f.importHardwareProject.mockImplementation(async (_path, _home, _source, choose) =>
-      await choose(profiles) === 'go2w/dev' ? { info: go2w } : undefined)
+      await choose(profiles) === 'go2w/dev' ? { ...f.hardwareProject, info: go2w } : undefined)
     const selectDirectory = () => f.handlers.get('hardware:importDirectory')!(f.trustedEvent)
     await expect(selectDirectory()).resolves.toEqual(go2w)
     expect(f.showProfileDialog).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
@@ -323,6 +334,43 @@ it('uses the profile selected in the native dialog and leaves the previous proje
     f.showProfileDialog.mockResolvedValueOnce({ response: profiles.length })
     await expect(selectDirectory()).resolves.toBeUndefined()
     expect((await f.bootstrap()).defaults.hardwareProject).toEqual(go2w)
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('restores the selected project and account-scoped history on restart before preparing Docker', async () => {
+  const f = await fixture(async () => { throw new Error('Unexpected session') }, { startupArgs: () => ['--docker'] })
+  try {
+    await f.handlers.get('hardware:importDirectory')!(f.trustedEvent)
+    await f.handlers.get('hardware:prepareDocker')!(f.trustedEvent, 'colima-tb3-loom')
+    const event = await f.restart()
+    const defaults = (await f.handlers.get('agent:bootstrap')!(event)).defaults
+    expect(defaults).toMatchObject({ hardwareProject: hardwareProjectInfo, hardwareDockerContext: 'colima-tb3-loom' })
+    expect(defaults.dockerContainer).toBeUndefined()
+    const { id, root } = f.hardwareProject
+    expect(f.restoreHardwareProject).toHaveBeenCalledWith(join(f.dir, 'hardware-projects'), id, 'tb3/sim')
+    expect(f.prepareHardwareDocker).toHaveBeenCalledTimes(1)
+
+    const options = { sessionId: 'saved-session', userId: 'tester' }
+    await f.handlers.get('agent:listSessions')!(event, { userId: options.userId })
+    const page = await f.handlers.get('agent:getSessionMessages')!(event, options)
+    expect(page.turns[0].messages[0].text).toBe('hello history')
+    await f.handlers.get('agent:hasPersistedSession')!(event, options)
+    await expect(f.handlers.get('agent:deletePersistedSession')!(event, options)).rejects.toThrow('请先准备 Docker')
+    expect(f.historyCalls.map(call => call.method)).toEqual(['list', 'read', 'has'])
+    for (const call of f.historyCalls) {
+      expect(call.options).toMatchObject({
+        userId: 'tester',
+        workspaceRoot: '/ros2_ws',
+        executionTarget: {
+          kind: 'docker',
+          workspaceId: id,
+          hostStateDir: join(root, 'state'),
+          mounts: [{ hostPath: join(root, 'workspace'), containerPath: '/ros2_ws', readOnly: false }],
+        },
+      })
+    }
   } finally {
     f.cleanup()
   }
@@ -637,8 +685,9 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
   let run = 0
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
-    const designPath = join(realpathSync(options.workspaceRoot), 'app-design.json')
-    const otherPath = join(options.workspaceRoot, 'other.json')
+    const designPath = join(options.outputDir!, 'app-design.json')
+    const otherPath = join(options.workspaceRoot, 'app-design.json')
+    expect(options.instructions).toContain(`<host_design>\n${JSON.stringify({ designPath })}\n</host_design>`)
     writeFileSync(designPath, JSON.stringify(diagramMock.mockAppDesign))
     return {
       getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
@@ -650,7 +699,8 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
         const base = { sessionId: 'test', sessionInstanceId: 'instance', runId, timestamp: Date.now() }
         if (run !== 2) {
           const toolName = run < 4 ? 'Write' : 'Edit'
-          const filePath = run === 6 ? otherPath : run >= 4 ? './app-design.json' : designPath
+          const filePath = run === 6 ? './app-design.json'
+            : run >= 4 ? relative(realpathSync(options.workspaceRoot), designPath) : designPath
           options.onEvent({ ...base, sequence: 1, type: 'tool.started', toolUseId: 'save', toolName, input: { file_path: filePath } })
           options.onEvent({ ...base, sequence: 2, type: 'tool.completed', toolUseId: 'save', toolName, isError: run === 5, outputPreview: '' })
         }
@@ -668,7 +718,14 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
     }
   })
   try {
-    await f.configure('fixture')
+    f.listSkills.mockResolvedValueOnce({
+      status: 'loaded', directories: [], warnings: [], truncated: false, totalSkills: 1,
+      skills: [{
+        name: appDesign.APP_DESIGN_SKILL, description: '', sourceDir: '', skillDir: '', skillFile: '',
+        userInvocable: true, disableModelInvocation: false,
+      }],
+    })
+    await f.configure('fixture', { skillsDirs: [exampleDir] })
     for (let index = 0; index < 3; index++) {
       await f.handlers.get('agent:send')!(f.trustedEvent, {
         text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
@@ -679,7 +736,7 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改其他文件', skill: appDesign.APP_DESIGN_SKILL })
     const completed = f.sentEvents.filter(entry => (entry.event as { type?: string }).type === 'run.completed')
     expect(completed.map(entry => entry.event)).toEqual([
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未交付当前工作区') }),
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('文件路径与当前账户的设计路径不一致') }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
       expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
       expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
@@ -835,9 +892,10 @@ it('saves final project designs and binds changes to the proposal shown in the q
       }),
       expect.objectContaining({ diagram: expect.any(Object) }),
     ])
+    const accountWorkspace = join(realpathSync(f.dir), 'drawing-workspaces', accountDirectoryName())
     const store = new projectDesign.ProjectDesignStore(
-      projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), realpathSync(workspace)),
-      join(realpathSync(workspace), 'app-design.json'),
+      projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), accountWorkspace),
+      join(accountWorkspace, 'app-design.json'),
     )
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
   } finally {
@@ -941,11 +999,11 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     expect((await f.bootstrap()).defaults).toMatchObject({
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws', dockerContainer: 'tb3-demo',
     })
-    await expect(f.configure('fixture', { scene: 'drawing' })).rejects.toThrow('项目绘图仅支持本机工作区')
+    await expect(f.configure('fixture', { scene: 'drawing' })).rejects.toThrow('应用绘图仅支持本机工作区')
     await expect(f.configure('fixture', { scene: 'assistant' })).rejects.toThrow('Docker 工作区用于开发模组技能')
     await expect(f.configure('fixture', {
       sessionId: 'drawing-00000000-0000-4000-8000-000000000000', persistence: 'resume_only',
-    })).rejects.toThrow('项目绘图仅支持本机工作区')
+    })).rejects.toThrow('应用绘图仅支持本机工作区')
     expect(create).not.toHaveBeenCalled()
     await expect(f.configure('fixture')).resolves.toMatchObject({
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws', history: [],
@@ -961,7 +1019,7 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     expect(() => f.handlers.get('demo:resolveProject')!(f.trustedEvent, { projectName: '示例' }))
       .toThrow('当前场景不允许进入项目')
     await expect(f.handlers.get('agent:send')!(f.trustedEvent, { text: '画图', skill: appDesign.APP_DESIGN_SKILL }))
-      .rejects.toThrow('项目绘图仅支持本机工作区')
+      .rejects.toThrow('应用绘图仅支持本机工作区')
     expect(send).not.toHaveBeenCalled()
     await f.handlers.get('agent:send')!(f.trustedEvent, 'fixture run')
     expect(send).toHaveBeenCalledWith({ text: 'fixture run' })

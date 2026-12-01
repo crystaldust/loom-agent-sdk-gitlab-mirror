@@ -502,6 +502,8 @@
       color: var(--text-secondary);
     }
 
+    .field[hidden] { display: none; }
+
     .field input,
     .field select,
     .field textarea,
@@ -1115,7 +1117,7 @@
         </div>
         <div class="topbar-right">
           <span id="usageText">Tokens: 0 in / 0 out</span>
-          <span id="drawingModeBadge" class="badge" hidden>项目绘图</span>
+          <span id="drawingModeBadge" class="badge" hidden>应用绘图</span>
           <span id="permissionModeBadge" class="badge" title="当前会话实际生效的权限模式" hidden></span>
           <button id="toggleCfgBtn" class="btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="settingsDrawer" aria-expanded="false">配置</button>
           <button id="connectBtn" class="btn-primary btn-sm">启动会话</button>
@@ -1135,17 +1137,17 @@
             <span id="maxContextTokensHint">留空使用默认值。启动或继续会话时生效。</span>
           </label>
           <label class="field">API Key<input id="apiKeyInput" type="password" placeholder="填写 API Key" /></label>
-          <label class="field">工作区目录
+          <label id="workspaceField" class="field">工作区目录
             <input id="workspaceInput" type="text" />
             <span id="workspaceTarget" hidden></span>
           </label>
           <label class="field">新会话场景
             <select id="sessionSceneInput" aria-describedby="sessionSceneHint">
               <option value="assistant">常驻助手</option>
-              <option value="drawing">项目绘图</option>
+              <option value="drawing">应用绘图</option>
               <option value="hardware-skill-development" hidden disabled>开发模组技能</option>
             </select>
-            <span id="sessionSceneHint">项目绘图使用内置绘图 Skill 和项目知识。下方的自定义目录供常驻助手使用。</span>
+            <span id="sessionSceneHint">应用绘图使用内置绘图 Skill，并保存到当前账户的专用目录。下方的自定义目录供常驻助手使用。</span>
           </label>
           <section id="hardwareSetup" class="skill-settings" aria-label="硬件项目" hidden>
             <label class="field">Docker context

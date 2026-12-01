@@ -41,8 +41,8 @@ contextBridge.exposeInMainWorld('agentChat', {
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),
   getState: (): Promise<SessionState | null> => ipcRenderer.invoke('agent:getState'),
-  readProjectDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
-    ipcRenderer.invoke('agent:readProjectDesign', options),
+  readAccountDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
+    ipcRenderer.invoke('agent:readAccountDesign', options),
   listSessions: (options?: {
     limit?: number
     cursor?: string

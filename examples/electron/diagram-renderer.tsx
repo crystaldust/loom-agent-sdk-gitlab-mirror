@@ -535,7 +535,7 @@ function resultCard(
   try {
     const spec = parseAppDesign(data)
     const title = document.createElement('strong')
-    title.textContent = loadCurrent ? '项目当前设计' : spec.title
+    title.textContent = loadCurrent ? '当前账户设计' : spec.title
     const actions = document.createElement('div')
     actions.className = 'actions'
     const feedback = document.createElement('div')
@@ -558,7 +558,7 @@ function resultCard(
           openDiagram(current.data, view, current.skillRestrictions ?? {})
         } catch (error) {
           if (request !== openRequest || !card.isConnected) return
-          feedback.textContent = `无法打开项目当前图：${error instanceof Error ? error.message : String(error)}`
+          feedback.textContent = `无法打开当前账户双图：${error instanceof Error ? error.message : String(error)}`
           feedback.hidden = false
         }
       }

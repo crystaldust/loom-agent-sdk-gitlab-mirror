@@ -1,10 +1,12 @@
 import { app, clipboard, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { createAgentSession } from '@loom/agent-sdk'
 import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
+import { ResultHistory } from './result-history'
 import {
-  mockAppDesign, mockAppDesignRevisionPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
+  mockAppDesign, mockAppDesignRevisionPrompt, mockAssistantDrawingPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
   mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt, mockDrawingGoalChoice, mockDrawingCancelChoice,
   mockDrawingGoalPrompt, mockDrawingGoalQuestion, mockInvalidAppDesignPrompt,
 } from './diagram-mock'
@@ -534,8 +536,42 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
     throw new Error('Clipboard did not receive the two React Flow graphs shown in the data panel')
   }
   await closeSession()
+  await checkAssistantDrawing(window)
+  await closeSession()
   await checkDrawingClarification(window)
   console.log('ELECTRON_DIAGRAM_SMOKE_OK')
+}
+
+async function checkAssistantDrawing(window: BrowserWindow): Promise<void> {
+  const userId = 'assistant-drawing-account'
+  const workspace = join(app.getPath('userData'), 'assistant-workspace')
+  mkdirSync(workspace, { recursive: true })
+  await window.webContents.executeJavaScript(`
+    (async () => {
+      const { defaults } = await window.agentChat.bootstrap();
+      const view = await window.agentChat.configure({
+        baseUrl: defaults.baseUrl, model: defaults.model, workspaceRoot: ${JSON.stringify(workspace)},
+        userId: ${JSON.stringify(userId)}, skillsDirs: [defaults.demoSkillsDir],
+        scene: 'assistant', persistence: 'create_or_resume',
+      });
+      const result = await window.agentChat.run(${JSON.stringify(mockAssistantDrawingPrompt)});
+      const page = await window.agentChat.getSessionMessages({
+        sessionId: view.sessionState.sessionId, userId: view.userId,
+      });
+      const { diagram } = page.turns.find(turn => turn.runId === result.runId) ?? {};
+      if (result.status !== 'completed' || !result.invokedSkills.some(skill =>
+        skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'model')
+        || result.files.length !== 1 || !diagram?.data?.workflow?.nodes.length || !diagram?.data?.systemDesign?.nodes.length) {
+        throw new Error('The model-invoked drawing skill did not deliver both graphs for the account');
+      }
+    })()
+  `)
+  const accountKey = createHash('sha256').update(userId).digest('hex')
+  const path = join(app.getPath('userData'), 'drawing-workspaces', accountKey, 'app-design.json')
+  if (JSON.parse(readFileSync(path, 'utf8')).title !== mockAppDesign.title) {
+    throw new Error('The model-invoked drawing skill did not save to the account directory')
+  }
+  console.log('ELECTRON_ASSISTANT_DRAWING_ACCOUNT_PATH_OK')
 }
 
 export async function checkModuleGrouping(window: BrowserWindow): Promise<void> {
@@ -680,13 +716,38 @@ export async function checkModuleGrouping(window: BrowserWindow): Promise<void> 
 }
 
 async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
-  const workspace = join(app.getPath('userData'), 'project-drawing-workspace')
+  const userId = 'drawing-account-a'
+  const otherUserId = 'drawing-account-b'
+  const workspace = join(app.getPath('userData'), 'old-shared-drawing-workspace')
   mkdirSync(workspace, { recursive: true })
   const store = join(app.getPath('userData'), 'project-designs')
   mkdirSync(store, { recursive: true })
   const editProbe = join(store, 'edit-probe.json')
   writeFileSync(editProbe, 'original', { flag: 'wx' })
+  const sharedPath = join(workspace, 'app-design.json')
+  const sharedDesign = JSON.stringify({ ...mockAppDesign, title: '旧共享图' })
+  writeFileSync(sharedPath, sharedDesign)
+  const accountDirectory = join(realpathSync(app.getPath('userData')), 'drawing-workspaces',
+    createHash('sha256').update(userId).digest('hex'))
   await window.loadFile(join(__dirname, 'index.html'))
+  const { defaults } = await window.webContents.executeJavaScript('window.agentChat.bootstrap()')
+  const legacyId = `drawing-${randomUUID()}`
+  const legacySession = await createAgentSession({
+    sessionId: legacyId, userId, workspaceRoot: workspace, persistence: 'create_or_resume',
+    onEvent() {},
+    model: {
+      protocol: 'anthropic-messages', model: defaults.model, baseUrl: defaults.baseUrl, apiKey: 'sk-legacy-smoke',
+      maxContextTokens: defaults.maxContextTokens, maxOutputTokens: 4096,
+    },
+  })
+  try {
+    const result = await legacySession.run({ text: '旧绘图会话' })
+    if (result.status !== 'completed') throw new Error('Could not seed a legacy drawing turn')
+    new ResultHistory(join(app.getPath('userData'), 'diagram-results'))
+      .save(legacyId, userId, result.runId, { data: mockAppDesign })
+  } finally {
+    await legacySession.dispose()
+  }
   const { sessionId, firstRunId, editedRunId } = await window.webContents.executeJavaScript(`
     (async () => {
       const node = id => document.getElementById(id);
@@ -702,14 +763,19 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       };
 
       await waitFor(() => node('workspaceInput').value && node('modelInput').value, 'bootstrap drawing session');
+      node('addUserBtn').click();
+      node('newUserIdInput').value = ${JSON.stringify(userId)};
+      node('addUserForm').requestSubmit();
+      await waitFor(() => node('userSelect').value === ${JSON.stringify(userId)}, 'select account A');
       node('toggleCfgBtn').click();
       node('workspaceInput').value = ${JSON.stringify(workspace)};
       node('sessionSceneInput').value = 'drawing';
       node('startFromSettingsBtn').click();
       await waitFor(() => !node('sendBtn').disabled && !node('drawingModeBadge').hidden, 'drawing session');
       const boot = await window.agentChat.bootstrap();
-      if (boot.scene !== 'drawing' || !node('skillControls').hidden) {
-        throw new Error('Drawing entry did not use the project profile');
+      if (boot.scene !== 'drawing' || boot.userId !== ${JSON.stringify(userId)}
+        || !node('skillControls').hidden || !node('workspaceField').hidden || boot.history.some(item => item.diagram)) {
+        throw new Error('The new account did not start with an empty drawing workspace');
       }
       node('promptInput').value = ${JSON.stringify(`${mockDrawingClarificationPrompt} 这是湖区巡检项目的业务应用，请画业务流程图和系统概要图。`)};
       node('sendBtn').click();
@@ -835,11 +901,8 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   if (existsSync(join(store, 'write-probe.json')) || readFileSync(editProbe, 'utf8') !== 'original') {
     throw new Error('A drawing tool modified the host project storage')
   }
-  // 正式版本存在后，工作区中另写一份旧协议文件不能替换图卡打开的设计。
-  writeFileSync(join(workspace, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '非正式图' }), { flag: 'wx' })
-  const otherWorkspace = join(app.getPath('userData'), 'other-drawing-workspace')
-  mkdirSync(otherWorkspace)
-  writeFileSync(join(otherWorkspace, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '另一个项目' }))
+  // A file write cannot replace an existing formal version.
+  writeFileSync(join(accountDirectory, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '非正式图' }), { flag: 'wx' })
   await window.webContents.executeJavaScript(`
     (async () => {
       const sessionId = ${JSON.stringify(sessionId)};
@@ -864,23 +927,63 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       }
 
       const { defaults } = await window.agentChat.bootstrap();
-      const options = { baseUrl: defaults.baseUrl, model: defaults.model, workspaceRoot: ${JSON.stringify(otherWorkspace)} };
-      await window.agentChat.configure({ ...options, scene: 'drawing', persistence: 'disabled' });
-      await waitFor(() => !firstCard(), 'renderer switches to the other project');
-      const historical = await window.agentChat.readProjectDesign({ sessionId });
-      if (historical.data.title !== savedTitle) throw new Error('A historical drawing read the active project by mistake');
-      const restored = await window.agentChat.configure({
-        ...options,
-        sessionId,
-        persistence: 'resume_only',
-        scene: 'assistant',
-      });
-      if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
-        || restored.workspaceRoot !== ${JSON.stringify(realpathSync(workspace))}
-        || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)) {
-        throw new Error('Resuming did not preserve the drawing profile and reopen the workspace design');
+      const userId = ${JSON.stringify(userId)};
+      const otherUserId = ${JSON.stringify(otherUserId)};
+      const options = { baseUrl: defaults.baseUrl, model: defaults.model, workspaceRoot: ${JSON.stringify(workspace)} };
+      node('addUserBtn').click();
+      node('newUserIdInput').value = otherUserId;
+      node('addUserForm').requestSubmit();
+      await waitFor(() => node('userSelect').value === otherUserId && !firstCard() && node('sendBtn').disabled,
+        'account switch hides previous cards');
+      const other = await window.agentChat.configure({ ...options, userId: otherUserId, scene: 'drawing', persistence: 'disabled' });
+      if (other.history.some(item => item.diagram) || other.workspaceRoot === ${JSON.stringify(accountDirectory)}) {
+        throw new Error('Account B inherited account A drawings');
       }
-      await waitFor(firstCard, 'renderer restores the original project cards');
+      const otherRun = await window.agentChat.run('生成账户 B 的双图');
+      const otherId = other.sessionState.sessionId;
+      const otherDesign = (await window.agentChat.readAccountDesign({ sessionId: otherId, userId: otherUserId })).data;
+      if (otherRun.status !== 'completed' || otherRun.data?.kind !== 'app-design-result' || otherRun.data.baseRevision !== null || otherRun.files.length
+        || otherDesign.workflow.nodes.find(node => node.id === 'dispatch').data.label === ${JSON.stringify(mockDrawingEditLabel)}
+        || otherDesign.workflow.nodes.some(node => node.id === 'operator-review')) {
+        throw new Error('Account B inherited the edited workflow or overview from account A');
+      }
+      const rejected = await Promise.allSettled([
+        window.agentChat.readAccountDesign({ sessionId: otherId, userId }),
+        window.agentChat.configure({ ...options, sessionId, userId: otherUserId, persistence: 'resume_only' }),
+      ]);
+      if (rejected.some(result => result.status !== 'rejected')) throw new Error('A mismatched account accessed the drawings');
+
+      node('userSelect').value = userId;
+      node('userSelect').dispatchEvent(new Event('change'));
+      const newSession = await window.agentChat.configure({ ...options, workspaceRoot: '', userId, scene: 'drawing', persistence: 'disabled' });
+      const current = (await window.agentChat.readAccountDesign({ sessionId: newSession.sessionState.sessionId, userId })).data;
+      if (current.title !== savedTitle || current.workflow.nodes.find(node => node.id === 'dispatch').data.label !== ${JSON.stringify(mockDrawingEditLabel)}
+        || !current.workflow.nodes.some(node => node.id === 'operator-review')) {
+        throw new Error('A new drawing session did not load the existing pair of graphs for its account');
+      }
+      const restored = await window.agentChat.configure({ ...options, userId, sessionId, persistence: 'resume_only', scene: 'assistant' });
+      if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
+        || restored.workspaceRoot !== ${JSON.stringify(accountDirectory)}
+        || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)) {
+        throw new Error('Resuming did not reload the account design');
+      }
+      await waitFor(firstCard, 'renderer restores the original drawing cards');
+      const legacyId = ${JSON.stringify(legacyId)};
+      const legacy = await window.agentChat.configure({ ...options, userId, sessionId: legacyId, persistence: 'resume_only' });
+      const oldSnapshot = await window.agentChat.getSessionMessages({ userId, sessionId: legacyId });
+      if (legacy.workspaceRoot !== restored.workspaceRoot
+        || !legacy.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)
+        || !oldSnapshot.turns.some(turn => turn.diagram?.data?.title === ${JSON.stringify(mockAppDesign.title)})) {
+        throw new Error('The legacy session did not keep its snapshot and resume against the account drawings');
+      }
+    })()
+  `)
+  if (readFileSync(sharedPath, 'utf8') !== sharedDesign) throw new Error('The old shared design was modified')
+  await window.webContents.executeJavaScript(`
+    (() => {
+      const users = document.getElementById('userSelect');
+      users.value = '';
+      users.dispatchEvent(new Event('change'));
     })()
   `)
   console.log('ELECTRON_DRAWING_CLARIFICATION_OK')
@@ -889,4 +992,5 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   console.log('ELECTRON_DRAWING_EDIT_AND_LATEST_OK')
   console.log('ELECTRON_DRAWING_GOAL_CONFIRMATION_OK')
   console.log('ELECTRON_DRAWING_TOOL_SCOPE_OK')
+  console.log('ELECTRON_DRAWING_ACCOUNT_ISOLATION_OK')
 }

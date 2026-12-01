@@ -10,7 +10,7 @@ description: 为用户描述的业务项目编排应用、绘制业务流程图�
 Loom 通过 `input.skill.args` 注入本轮参数。只使用宿主给定的绝对路径。读取 Skill 附件时，相对路径从本 Skill 的目录解析。
 
 - 收到 `currentDesignPath` 时，读取该文件作为当前设计，确需提议变更目标时写 `proposalPath`。首稿和普通修改都用 `submit_result.data` 交付 `{kind: "app-design-result", baseRevision, design, goals, review}`。双图自身的 `kind: "app-design"` 放在 `design` 内。
-- 仅收到 `designPath` 的独立演示使用同一设计路径共享文件，详见[独立演示交付规则](references/authoring.md#独立演示交付规则)。
+- 常驻助手的独立绘图使用宿主在 `<host_design>` 中提供的 `designPath`。模型自行激活 Skill 时，工具参数仅描述业务需求。显式激活且没有该段指令时，可用宿主注入到本轮参数的 `designPath`。缺少宿主路径时，请用户从「应用绘图」场景启动会话。详见[独立演示交付规则](references/authoring.md#独立演示交付规则)。
 
 ```json
 $ARGUMENTS

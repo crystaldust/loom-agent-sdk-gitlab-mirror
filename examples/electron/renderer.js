@@ -30,6 +30,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const maxContextTokensInput = document.getElementById('maxContextTokensInput')
   const apiKeyInput = document.getElementById('apiKeyInput')
   const workspaceInput = document.getElementById('workspaceInput')
+  const workspaceField = document.getElementById('workspaceField')
   const sessionSceneInput = document.getElementById('sessionSceneInput')
   const workspaceTarget = document.getElementById('workspaceTarget')
   const hardwareSetup = document.getElementById('hardwareSetup')
@@ -334,10 +335,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   function appendDesignCard(container, runId, { data, skillRestrictions }) {
     const id = `design-${runId}`
     if (messageNodes.has(id)) return false
-    const sessionId = previewState ? previewState.sessionId : activeSessionId
-    const userId = previewState ? previewState.userId : activeUserId ?? undefined
-    const loadCurrent = sessionId?.startsWith('drawing-')
-      ? () => window.agentChat.readProjectDesign({ sessionId, userId })
+    const sessionId = activeSessionId
+    const userId = activeUserId ?? undefined
+    const loadCurrent = !previewState && activeScene === 'drawing'
+      ? () => window.agentChat.readAccountDesign({ sessionId, userId })
       : undefined
     const card = window.appDiagram.resultCard(data, skillRestrictions, loadCurrent)
     card.id = id
@@ -1314,8 +1315,19 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   function importHardware(message, select) {
     void setupHardware(message, async () => {
       const imported = await select()
-      if (imported) hardwareProject = imported
-      hardwareSetupStatus.textContent = imported ? '项目已导入。请确认镜像后准备 Docker。' : ''
+      if (!imported) {
+        hardwareSetupStatus.textContent = hardwareProject ? '项目已导入。请准备 Docker。' : ''
+        return
+      }
+      hardwareProject = imported
+      previewOpSeq += 1
+      previewState = null
+      cachedHistoryItems = []
+      cachedHistoryNextCursor = null
+      showEmptyState('已导入项目', '可查看左侧历史，准备 Docker 后可继续对话。')
+      renderSidebarHistory()
+      hardwareSetupStatus.textContent = '项目已导入。请确认镜像后准备 Docker。'
+      void refreshHistoryBar()
     })
   }
   importHardwareZipBtn.onclick = () => importHardware('正在选择并导入 ZIP…', window.agentChat.importHardwareZip)
@@ -1338,7 +1350,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
     sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
     drawingModeBadge.hidden = !drawingActive && !developmentActive
-    drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '项目绘图'
+    drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
     skillSelect.disabled = drawingActive || sendBtn.disabled || skillSelect.options.length < 2
     skillArgsInput.disabled = skillSelect.disabled
@@ -1357,7 +1369,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     permissionModeInput.disabled = switchingSession
     thinkingCheckbox.disabled = switchingSession
     sessionSceneInput.disabled = switchingSession || workspaceInput.readOnly
+    workspaceField.hidden = sessionSceneInput.value === 'drawing'
   }
+
+  sessionSceneInput.onchange = updateControls
 
   function applyLiveEvent(ev) {
     if (ev.sessionInstanceId !== activeSessionInstanceId) {
@@ -1615,6 +1630,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (switchingSession || running || preparingHardware) return
     if (hardwareImportMode && !dockerContainer) {
       setDrawerOpen(true)
+      setStatus(hardwareProject ? '请先准备 Docker 再继续对话' : '请先导入项目并准备 Docker', 'idle')
       return
     }
     const resuming = sessionId !== undefined
@@ -1650,7 +1666,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         apiKeyInput.value = ''
         apiKeyInput.placeholder = '已保存 (' + view.savedApiKeyMask + ')，留空即沿用'
       }
-      if (view.scene === 'drawing') workspaceInput.value = view.workspaceRoot
+      if (view.scene === 'drawing') sessionSceneInput.value = view.scene
       const state = view.sessionState
       const shortId = state.sessionId.slice(0, 8)
       const account = userId ?? '默认空间'
@@ -1721,7 +1737,9 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       const empty = document.createElement('div')
       empty.className = 'history-empty'
       empty.textContent =
-        scopeUserId !== undefined
+        hardwareImportMode && !hardwareProject
+          ? '请导入项目查看该项目的历史会话。'
+          : scopeUserId !== undefined
           ? `账户「${scopeUserId}」暂无历史会话\n发送一条新对话后会自动出现在这里。`
           : '默认空间暂无历史会话\n点击「+ 新建会话」并发起首轮对话。'
       historyBar.replaceChildren(empty)
@@ -1784,8 +1802,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       const delBtn = document.createElement('button')
       delBtn.className = 'btn-danger-ghost btn-xs'
       delBtn.textContent = '删除'
-      delBtn.title = isCurrentActive ? '当前活跃会话不可直接删除' : `删除历史会话 ${s.sessionId}`
-      delBtn.disabled = switchingSession || isCurrentActive
+      const needsDocker = hardwareImportMode && !dockerContainer
+      delBtn.title = needsDocker ? '请先准备 Docker 再删除历史会话'
+        : isCurrentActive ? '当前活跃会话不可直接删除' : `删除历史会话 ${s.sessionId}`
+      delBtn.disabled = needsDocker || switchingSession || isCurrentActive
       delBtn.onclick = async (e) => {
         e.stopPropagation()
         delBtn.disabled = true
@@ -1909,6 +1929,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     historyBtn.onclick = () => { void refreshHistoryBar() }
   }
   function selectAccount() {
+    window.appDiagram?.close()
     accountDrafts.set(draftAccount, promptInput.value)
     draftAccount = userSelect.value
     promptInput.value = accountDrafts.get(draftAccount) ?? ''
@@ -2069,6 +2090,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     demoSkillsBtn.hidden = !demoSkillsDir
 
     renderHardwareSetup()
+    if (boot.defaults.hardwareRestoreError) hardwareSetupStatus.textContent = boot.defaults.hardwareRestoreError
+    else if (hardwareProject && !dockerContainer) hardwareSetupStatus.textContent = '已恢复上次选择的项目。请准备 Docker 后继续对话。'
     if (hardwareImportMode) void refreshHardwareDockerContexts()
     if (workspaceInput.readOnly) {
       dkInput.placeholder = '容器内绝对路径，留空不加载'
@@ -2079,7 +2102,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         ? '导入项目并准备 Docker 后启动技能开发会话。'
         : '按 Docker 配置使用容器工作区和技能目录。'
     }
-    sessionSceneInput.value = boot.defaults.scene
+    sessionSceneInput.value = (boot.sessionState && boot.userId === currentUserId() && boot.scene) || boot.defaults.scene
 
     if (modeBadge) {
       modeBadge.textContent = boot.defaults.mockMode ? 'Mock 模式' : '真实模型'
@@ -2096,7 +2119,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     setDrawerOpen((!hasReadyKey || (hardwareImportMode && !dockerContainer)) && !boot.sessionState)
 
     if (hardwareImportMode && !dockerContainer) {
-      setStatus('请导入硬件项目 ZIP 或目录并准备 Docker', 'idle')
+      setStatus(hardwareProject ? '可以查看历史，准备 Docker 后可继续对话' : '请导入硬件项目 ZIP 或目录并准备 Docker', 'idle')
     } else if (boot.defaults.mockMode) {
       setStatus('Mock 模式就绪：点击「+ 新建会话」或选择左侧历史', 'idle')
     } else if (boot.defaults.hasSavedApiKey || boot.defaults.hasPresetKey) {

@@ -4,29 +4,140 @@
     {
       "id": "ugv",
       "name": "UGV",
+      "description": "由 core 组件装配的无人地面载具模组，登记目标位姿导航、沿航点导航、对象观测和地面巡逻。",
+      "sdkId": "ugv",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "ugv/default",
+          "runtimeKind": "container"
+        }
+      ],
       "skills": [
         {
           "id": "navigation.follow_waypoints",
           "name": "沿航点导航",
-          "requires": []
+          "description": "按给定顺序沿笛卡尔坐标航点导航，支持遍历完整航点列表并报告未完成的航点。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "poses": {"type": "geometry_msgs/msg/PoseStamped[]", "required": true, "description": "Ordered Cartesian waypoints"},
+            "number_of_loops": {"type": "uint32", "required": true, "description": "Number of complete waypoint-list iterations"},
+            "goal_index": {"type": "uint32", "required": false, "default": 0, "description": "Initial waypoint index"}
+          },
+          "outputs": {
+            "missed_waypoints": {"type": "nav2_msgs/msg/WaypointStatus[]", "required": true, "description": "Waypoints that were not completed"}
+          },
+          "feedback": {
+            "current_waypoint": {"type": "uint32", "required": false, "description": "Current waypoint index"}
+          },
+          "errorIds": [
+            "no_valid_waypoints",
+            "task_executor_failed",
+            "stop_on_missed_waypoint",
+            "canceled"
+          ]
         },
         {
           "id": "navigation.navigate_to_pose",
           "name": "导航到目标位姿",
-          "requires": []
+          "description": "将地面移动机器人导航至导航坐标系中的目标位姿。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "pose": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose in the navigation frame"}
+          },
+          "feedback": {
+            "current_pose": {"type": "geometry_msgs/msg/PoseStamped", "required": false, "description": "Current robot pose"},
+            "distance_remaining": {"type": "float32", "required": false, "description": "Remaining path distance in metres"}
+          },
+          "errorIds": [
+            "transform_error",
+            "timeout",
+            "execution_error",
+            "canceled"
+          ]
         },
         {
           "id": "perception.observe_objects",
           "name": "对象观测",
-          "requires": []
+          "description": "在一个定位会话中持续观测并定位对象。执行期间反馈最新观测批次，结束时输出会话统计。",
+          "componentId": "core",
+          "category": "perception",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "locator_id": {"type": "string", "required": true, "description": "Locator pipeline identifier"},
+            "query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Class, confidence, and validity filters"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Time allowed for the first fresh input"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Maximum gap between later input samples"}
+          },
+          "outputs": {
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Final session statistics"}
+          },
+          "feedback": {
+            "batch": {"type": "perception_msgs/msg/ObservationBatch", "required": true, "description": "Latest processed observation batch"},
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Running session statistics"}
+          },
+          "errorIds": [
+            "busy",
+            "invalid_locator",
+            "input_unavailable",
+            "transform_unavailable",
+            "processing_failed",
+            "canceled"
+          ]
         },
         {
           "id": "ugv.patrol",
           "name": "地面机器人巡逻",
+          "description": "地面机器人经过一组离散巡逻位姿，同时持续观测对象。记录完成的遍数和观测对象数。",
+          "componentId": "core",
+          "category": "execution",
           "requires": [
             "navigation.navigate_to_pose",
             "navigation.follow_waypoints",
             "perception.observe_objects"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "poses": {"type": "geometry_msgs/msg/PoseStamped[]", "required": true, "description": "Ordered patrol waypoints"},
+            "object_query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Object observation filters"},
+            "loop_count": {"type": "uint32", "required": false, "default": 1, "description": "Total patrol traversals"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "First perception input timeout"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Later perception input timeout"}
+          },
+          "outputs": {
+            "completed_loops": {"type": "uint32", "required": true, "description": "Confirmed patrol loops"},
+            "objects_observed": {"type": "uint64", "required": true, "description": "Objects reported by perception"}
+          },
+          "feedback": {
+            "current_loop": {"type": "uint32", "required": false, "description": "Current patrol loop"},
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "observation_count": {"type": "uint64", "required": false, "description": "Objects observed so far"}
+          },
+          "errorIds": [
+            "navigation_failed",
+            "perception_failed",
+            "timeout",
+            "canceled"
           ]
         }
       ]
@@ -34,66 +145,306 @@
     {
       "id": "uav",
       "name": "UAV",
+      "description": "由 core 组件装配的无人机模组，登记起降、高度调整、航点飞行、对象观测和无人机巡逻。",
+      "sdkId": "uav",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "uav/default",
+          "runtimeKind": "container"
+        }
+      ],
       "skills": [
         {
           "id": "uav.change_altitude",
           "name": "调整飞行高度",
-          "requires": []
+          "description": "在导航地图坐标系中调整飞行高度，以地图原点为基准。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "target_altitude": {"type": "float64", "required": true, "description": "Target altitude above the map origin in metres"}
+          },
+          "outputs": {
+            "final_altitude": {"type": "float64", "required": true, "description": "Final altitude in metres"}
+          },
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current altitude"},
+            "altitude_error": {"type": "float64", "required": false, "description": "Remaining altitude error"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
         },
         {
           "id": "uav.follow_waypoints",
           "name": "按航点飞行",
-          "requires": []
+          "description": "按顺序飞越离散 WGS84 航点，支持以给定巡航速度遍历路径。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "waypoints": {"type": "geographic_msgs/msg/GeoPose[]", "required": true, "description": "Ordered WGS84 poses; altitude in metres"},
+            "cruise_speed": {"type": "float64", "required": true, "description": "Cruise speed in metres per second"},
+            "pass_count": {"type": "uint32", "required": false, "default": 1, "description": "Total path traversals"}
+          },
+          "outputs": {
+            "completed_waypoints": {"type": "uint32", "required": true, "description": "Confirmed completed waypoint count"}
+          },
+          "feedback": {
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "current_position": {"type": "geographic_msgs/msg/GeoPose", "required": false, "description": "Current WGS84 pose"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "mission_push_failed",
+            "timeout",
+            "canceled"
+          ]
         },
         {
           "id": "uav.land",
           "name": "降落",
-          "requires": []
+          "description": "执行无人机降落，过程中反馈当前高度。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current altitude"}
+          },
+          "errorIds": [
+            "invalid_goal",
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
         },
         {
           "id": "perception.observe_objects",
           "name": "对象观测",
-          "requires": []
+          "description": "在一个定位会话中持续观测并定位对象。执行期间反馈最新观测批次，结束时输出会话统计。",
+          "componentId": "core",
+          "category": "perception",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "locator_id": {"type": "string", "required": true, "description": "Locator pipeline identifier"},
+            "query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Class, confidence, and validity filters"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Time allowed for the first fresh input"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Maximum gap between later input samples"}
+          },
+          "outputs": {
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Final session statistics"}
+          },
+          "feedback": {
+            "batch": {"type": "perception_msgs/msg/ObservationBatch", "required": true, "description": "Latest processed observation batch"},
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Running session statistics"}
+          },
+          "errorIds": [
+            "busy",
+            "invalid_locator",
+            "input_unavailable",
+            "transform_unavailable",
+            "processing_failed",
+            "canceled"
+          ]
         },
         {
           "id": "uav.patrol",
           "name": "无人机巡逻",
+          "description": "沿离散地理航点巡逻，同时持续观测对象。记录完成的遍数和观测对象数。",
+          "componentId": "core",
+          "category": "execution",
           "requires": [
             "uav.takeoff",
             "uav.land",
             "uav.change_altitude",
             "uav.follow_waypoints",
             "perception.observe_objects"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "waypoints": {"type": "geographic_msgs/msg/GeoPose[]", "required": true, "description": "Ordered patrol waypoints"},
+            "object_query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Object observation filters"},
+            "loop_count": {"type": "uint32", "required": false, "default": 1, "description": "Total patrol traversals"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "First perception input timeout"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Later perception input timeout"}
+          },
+          "outputs": {
+            "completed_loops": {"type": "uint32", "required": true, "description": "Confirmed patrol loops"},
+            "objects_observed": {"type": "uint64", "required": true, "description": "Objects reported by perception"}
+          },
+          "feedback": {
+            "current_loop": {"type": "uint32", "required": false, "description": "Current patrol loop"},
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "observation_count": {"type": "uint64", "required": false, "description": "Objects observed so far"}
+          },
+          "errorIds": [
+            "takeoff_failed",
+            "navigation_failed",
+            "altitude_failed",
+            "perception_failed",
+            "landing_failed",
+            "timeout",
+            "canceled"
           ]
         },
         {
           "id": "uav.takeoff",
           "name": "起飞",
-          "requires": []
+          "description": "从当前起飞点起飞至相对该起飞点的目标高度。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "target_altitude": {"type": "float64", "required": true, "description": "Relative takeoff altitude in metres"}
+          },
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current relative altitude"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
         }
       ]
     },
     {
       "id": "tb3",
       "name": "TurtleBot 3 Waffle",
+      "description": "TurtleBot 3 Waffle 使用的 Nav2 导航模组，登记目标位姿导航、全局路径规划和路径跟踪。",
+      "sdkId": "tb3_nav2",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "tb3/sim",
+          "runtimeKind": "compose"
+        }
+      ],
       "skills": [
         {
           "id": "navigation.compute_path_to_pose",
           "name": "全局路径规划",
-          "requires": []
+          "description": "从起点到目标位姿计算考虑碰撞约束的全局路径。",
+          "componentId": "navigation",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "goal": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose"},
+            "start": {"type": "geometry_msgs/msg/PoseStamped", "required": false, "description": "Optional explicit start pose"},
+            "use_start": {"type": "bool", "required": false, "default": false, "description": "Use the explicit start instead of the robot pose"}
+          },
+          "outputs": {
+            "path": {"type": "nav_msgs/msg/Path", "required": true, "description": "Computed path"},
+            "planning_time": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Planner execution time"}
+          },
+          "errorIds": [
+            "start_outside_map",
+            "goal_outside_map",
+            "start_occupied",
+            "goal_occupied",
+            "no_valid_path",
+            "timeout"
+          ]
         },
         {
           "id": "navigation.follow_path",
           "name": "路径跟踪",
-          "requires": []
+          "description": "控制地面移动机器人沿输入路径行驶。",
+          "componentId": "navigation",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "path": {"type": "nav_msgs/msg/Path", "required": true, "description": "Path to follow"}
+          },
+          "feedback": {
+            "distance_to_goal": {"type": "float32", "required": false, "description": "Remaining path distance"},
+            "speed": {"type": "float32", "required": false, "description": "Current commanded speed"}
+          },
+          "errorIds": [
+            "invalid_path",
+            "failed_to_make_progress",
+            "no_valid_control",
+            "timeout"
+          ]
         },
         {
           "id": "navigation.navigate_to_pose",
           "name": "导航到目标位姿",
+          "description": "将移动机器人导航到全局坐标系中的目标位姿，依赖全局路径规划和路径跟踪。",
+          "componentId": "navigation",
           "requires": [
             "navigation.compute_path_to_pose",
             "navigation.follow_path"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "goal": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose in a frame understood by the navigation system"}
+          },
+          "feedback": {
+            "current_pose": {"type": "geometry_msgs/msg/PoseStamped", "required": false},
+            "distance_remaining": {"type": "float32", "required": false}
+          },
+          "errorIds": [
+            "failed_to_load_implementation",
+            "transform_error",
+            "timeout",
+            "execution_error"
           ]
+        }
+      ],
+      "dataFlows": [
+        {
+          "profileId": "tb3/sim",
+          "from": {
+            "skillId": "navigation.compute_path_to_pose",
+            "output": "path"
+          },
+          "to": {
+            "skillId": "navigation.follow_path",
+            "input": "path"
+          },
+          "type": "nav_msgs/msg/Path",
+          "evidence": "documented_baseline"
         }
       ]
     }

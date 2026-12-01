@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } = require('node:fs/promises')
+const { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { dirname, join } = require('node:path')
 const { test } = require('node:test')
 const { gzipSync } = require('node:zlib')
 const tar = require('tar-stream')
-const { importHardwareProject } = require('../dist/hardware-project')
+const { importHardwareProject, restoreHardwareProject } = require('../dist/hardware-project')
 const { unpackProjectArtifact, unpackProjectZip } = require('../dist/project-archive')
 
 function crc32(data) {
@@ -101,7 +101,7 @@ async function temp(t) {
 }
 
 test('resolves the QYWX profile and declared skill directories, materializes the artifact and preserves edits on reimport', async t => {
-  const directory = await temp(t)
+  const directory = await realpath(await temp(t))
   const zip = join(directory, 'fixture.zip')
   const home = join(directory, 'projects')
   await writeFile(zip, zipFile(projectFiles(await artifactArchive({ name: 'install/plugin', type: 'file' }))))
@@ -121,6 +121,9 @@ test('resolves the QYWX profile and declared skill directories, materializes the
   assert.deepEqual(await importHardwareProject(zip, home), project)
   assert.equal(await readFile(edit, 'utf8'), 'local change')
   assert.deepEqual(await readdir(home), [project.id])
+  await rm(zip)
+  assert.deepEqual(await restoreHardwareProject(home, project.id, project.info.profile), project)
+  assert.equal(await readFile(edit, 'utf8'), 'local change')
 })
 
 test('imports an unpacked project with the same Docker settings and keeps edits when the source is unchanged', async t => {
