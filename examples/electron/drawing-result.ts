@@ -55,7 +55,7 @@ export function validateDrawingSubmission(project: ProjectDesignStore, context: 
   if (filesCount) return { ok: false, error: '项目绘图需要把双图和复核放在 submit_result.data，省略 files' }
   if (readHostActionResult(data, context.allowedHostActions)) return { ok: true }
   try {
-    project.verify(drawing.base, data, [...drawing.confirmations.values()])
+    drawing.verify(data)
     return { ok: true }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }

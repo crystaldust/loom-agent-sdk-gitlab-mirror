@@ -186,10 +186,19 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
       }) ?? [start]
       if (rule.afterEdgeIds && previous?.mustVisit?.afterEdgeIds) {
         const included = new Set(rule.afterEdgeIds)
-        for (const id of previous.mustVisit.afterEdgeIds) {
+        const matched = new Set<string>()
+        for (const id of new Set(previous.mustVisit.afterEdgeIds)) {
           const old = priorEdges.get(id)
-          const retained = byEdge.get(id) ?? edges.find(edge => old && edge.source === old.source && edge.label === old.label)
-          if (retained && !included.has(retained.id)) throw new Error(`${label} 的必经校验须覆盖出口 ${retained.id}`)
+          let retained = byEdge.get(id)
+          if (!retained && old) {
+            const equivalents = edges.filter(edge => edge.source === old.source && edge.label === old.label)
+            if (equivalents.length === 1) retained = equivalents[0]
+          }
+          if (!retained || matched.has(retained.id)) {
+            throw new Error(`${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口`)
+          }
+          if (!included.has(retained.id)) throw new Error(`${label} 的必经校验须覆盖出口 ${retained.id}`)
+          matched.add(retained.id)
         }
       }
       // 跳过必经任务后仍能到达终点，说明存在漏做路径。
@@ -243,7 +252,7 @@ export class ProjectDesignStore {
 
   /** 工具执行期间核对正式成果及图上证据，校验不写入正式版本。 */
   verify(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[]): void {
-    checkReviewEvidence(base, this.prepareVersion(base, input, confirmations))
+    this.prepareVersion(base, input, confirmations)
   }
 
   private prepareVersion(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[]) {
@@ -271,6 +280,7 @@ export class ProjectDesignStore {
     if (Buffer.byteLength(JSON.stringify(version, null, 2) + '\n') > maxJsonBytes) {
       throw new Error('绘图成果超过 2 MiB')
     }
+    checkReviewEvidence(base, version)
     return version
   }
 

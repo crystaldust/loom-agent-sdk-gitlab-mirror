@@ -2,14 +2,17 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { PendingInteraction, RunResult } from '../../src/types.js'
+import { APP_DESIGN_SKILL } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
+import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { DrawingRun } from '../../examples/electron/drawing-run.js'
 import { assertProjectDesignIsolation, ProjectDesignStore } from '../../examples/electron/project-design.js'
 
-function withStore(test: (store: ProjectDesignStore, root: string) => void) {
+async function withStore(test: (store: ProjectDesignStore, root: string) => void | Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'loom-project-design-')))
   try {
-    test(new ProjectDesignStore(join(root, 'versions'), join(root, 'app-design.json')), root)
+    await test(new ProjectDesignStore(join(root, 'versions'), join(root, 'app-design.json')), root)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -73,6 +76,89 @@ describe('Electron 项目设计保存', () => {
       revision: '2', goals: first.goals,
       review: [{ status: 'pending', mustVisit: { nodeId: 'dispatch', afterEdgeIds: ['ready-for-dispatch'] } }],
     })
+  }))
+
+  it('不能通过同时替换判断节点和出口 ID 丢弃原适用分支', () => withStore(store => {
+    const base = store.read()
+    const initial = mockDrawingResult(base, false)
+    initial.goals[0] = { ...initial.goals[0], condition: '所有报修', acceptance: '每个出口均须派单后结束' }
+    initial.review[0].mustVisit = { nodeId: 'dispatch', afterEdgeIds: ['yes', 'no'] }
+    const first = store.commit(base, initial, [])
+    const update = mockDrawingResult(first, false)
+    const { nodes, edges } = update.design.workflow
+    nodes.find(node => node.id === 'complete')!.id = 'complete-v2'
+    for (const edge of edges) {
+      if (edge.source === 'complete') edge.source = 'complete-v2'
+      if (edge.target === 'complete') edge.target = 'complete-v2'
+    }
+    const branch = edges.find(edge => edge.id === 'no')!
+    branch.id = 'no-v2'
+    const retry = edges.find(edge => edge.id === 'retry')!
+    retry.target = 'end'
+    update.review[0].mustVisit = { nodeId: 'dispatch', afterEdgeIds: ['yes'] }
+    expect(() => store.verify(first, update, [])).toThrow(/无法确认原适用出口 no/)
+    expect(() => store.commit(first, update, [])).toThrow(/无法确认原适用出口 no/)
+    expect(store.read()).toEqual(first)
+
+    branch.id = 'no'
+    update.review[0].mustVisit.afterEdgeIds!.push('no')
+    expect(() => store.commit(first, update, [])).toThrow(/绕过必经任务 dispatch/)
+    retry.target = 'collect'
+    expect(() => store.verify(first, update, [])).not.toThrow()
+    expect(store.commit(first, update, []).revision).toBe('2')
+  }))
+
+  it.each([true, false])('按已生效的取消回执拒绝后续提交和此前已校验的成果（有目标提议 %s）', withProposal => withStore(async (store, root) => {
+    const base = store.read()
+    const first = store.commit(base, mockDrawingResult(base, false), [])
+    const run = new DrawingRun(store, root)
+    try {
+      run.runId = 'run-cancel-drawing'
+      const context = { projectDesign: store, drawingRun: run, allowedHostActions: new Set<string>() }
+      const result: RunResult = {
+        runId: run.runId, status: 'completed', text: '已取消本次变更。',
+        data: mockDrawingResult(first, true), files: [], referenceFiles: [],
+        invokedSkills: [{ name: APP_DESIGN_SKILL, skillDir: root, skillFile: join(root, 'SKILL.md'), trigger: 'explicit' }],
+      }
+      const validate = () => validateDrawingSubmission(store, context, {
+        runId: result.runId, data: result.data, filesCount: 0, signal: new AbortController().signal,
+      })
+      const ask = (interactionId: string) => {
+        const goal = first.goals[0]
+        const question = '继续修改派单流程吗？'
+        const options = [
+          { label: '保留原目标', changes: [] },
+          ...(withProposal ? [{ label: '先人工确认', changes: [{ goalId: goal.id, after: { ...goal, acceptance: '确认后派单' } }] }] : []),
+          { label: '取消本次变更', changes: [] },
+        ]
+        if (withProposal) writeFileSync(run.proposalPath, JSON.stringify({ baseRevision: first.revision, question, options }))
+        const interaction: Extract<PendingInteraction, { kind: 'question' }> = {
+          interactionId, runId: result.runId, kind: 'question',
+          questions: [{ id: 'q', question, options: options.map(({ label }) => ({ label })) }],
+        }
+        run.captureQuestion(interaction)
+      }
+      const answer = (interactionId: string, choice: string, resolution: 'responded' | 'cancelled') => {
+        return run.respond({ kind: 'question', interactionId, answers: { q: choice } }, async () => {
+          expect(validate()).toEqual({ ok: true })
+          run.resolve(interactionId, resolution)
+        })
+      }
+
+      ask('keep')
+      await answer('keep', '保留原目标', 'responded')
+      ask('expired')
+      await answer('expired', '取消本次变更', 'cancelled')
+      expect(validate()).toEqual({ ok: true })
+      ask('cancel')
+      await answer('cancel', '取消本次变更', 'responded')
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('用户已取消本轮改图') })
+      expect(() => completeDrawingResult({ runId: result.runId, result }, context, { docker: false }))
+        .toThrow(/用户已取消本轮改图/)
+      expect(store.read()).toEqual(first)
+    } finally {
+      run.dispose()
+    }
   }))
 
   it('沿用已有目标，只有用户实际选中的调整可以改变目标', () => withStore(store => {
