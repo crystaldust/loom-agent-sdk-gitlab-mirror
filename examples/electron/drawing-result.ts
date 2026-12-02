@@ -27,28 +27,38 @@ export function workspaceDesignStat(path: string) {
 }
 
 /** 将既有账户图稿迁移一次。空基线也落盘，后续启动只读取宿主目录。 */
-export function initializeAccountDesign(accountPath: string, legacyPath: string): void {
+export function initializeAccountDesign(accountPath: string, legacyPath: string): string | undefined {
   mkdirSync(dirname(accountPath), { recursive: true, mode: 0o700 })
   if (workspaceDesignStat(accountPath)) return
-  // 旧版可能已把不到 2 MiB 的草稿写成超限的缩进 JSON。迁移时限量读取并压紧这类图稿。
-  const legacy = readDesignJson(legacyPath, 4 * maxDesignJsonBytes)
-  const normalized = legacy === undefined ? emptyAccountDesign
-    : Buffer.byteLength(legacy) <= maxDesignJsonBytes ? legacy
-      : JSON.stringify(parseAppDesign(JSON.parse(legacy))) + '\n'
+  let contents = emptyAccountDesign
+  let warning: string | undefined
+  try {
+    // 旧版可能已把不到 2 MiB 的草稿写成超限的缩进 JSON。迁移时限量读取并压紧这类图稿。
+    const legacy = readDesignJson(legacyPath, 4 * maxDesignJsonBytes)
+    if (legacy !== undefined) {
+      const design = parseAppDesign(JSON.parse(legacy))
+      const normalized = Buffer.byteLength(legacy) <= maxDesignJsonBytes ? legacy : JSON.stringify(design) + '\n'
+      assertAccountDesignSize(normalized)
+      contents = normalized
+    }
+  } catch (error) {
+    warning = `旧账户图稿无法迁移，原文件已保留在 ${legacyPath}：${error instanceof Error ? error.message : String(error)}`
+  }
   const staged = join(dirname(accountPath), `.baseline-${randomUUID()}`)
   try {
-    writeBoundedAccountDesign(staged, normalized)
+    writePrivateFile(staged, contents)
     linkSync(staged, accountPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !workspaceDesignStat(accountPath)) throw error
+    return
   } finally {
     rmSync(staged, { force: true })
   }
+  return warning
 }
 
-function writeBoundedAccountDesign(path: string, contents: string): void {
+function assertAccountDesignSize(contents: string): void {
   if (Buffer.byteLength(contents) > maxDesignJsonBytes) throw new Error('账户设计保存后的大小超过 2 MiB')
-  writePrivateFile(path, contents)
 }
 
 function submissionCatalog(knowledgeDir?: string) {
@@ -94,7 +104,9 @@ export class AssistantDrawingDraft {
     if (readAccountDesignJson(this.accountPath) !== this.original) {
       throw new Error('账户设计已更新，请基于最新双图重新提交')
     }
-    writeBoundedAccountDesign(this.accountPath, JSON.stringify(design, null, 2) + '\n')
+    const contents = JSON.stringify(design, null, 2) + '\n'
+    assertAccountDesignSize(contents)
+    writePrivateFile(this.accountPath, contents)
   }
 
   dispose(): void {

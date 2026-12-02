@@ -692,6 +692,38 @@ describe('Electron configuration persistence', () => {
   })
 })
 
+it('keeps ordinary chat available when a damaged legacy drawing cannot be migrated', async () => {
+  const send = vi.fn(async () => ({ runId: 'chat-run' }))
+  const f = await fixture(async () => ({
+    sessionId: 'test',
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+    send,
+    dispose: async () => {},
+  }))
+  try {
+    const userData = realpathSync(f.dir)
+    const accountWorkspace = join(userData, 'drawing-workspaces', accountDirectoryName())
+    const storageRoot = join(userData, 'project-designs')
+    const storage = projectDesign.projectDesignDirectory(storageRoot, accountWorkspace)
+    mkdirSync(accountWorkspace, { recursive: true })
+    const legacyPath = join(accountWorkspace, 'app-design.json')
+    const damaged = ' '.repeat(projectDesign.maxDesignJsonBytes + 1) + '{'
+    writeFileSync(legacyPath, damaged)
+
+    const configured = await f.configure('fixture', { permissionMode: 'bypassPermissions' })
+    expect(configured.history).toContainEqual(expect.objectContaining({
+      id: 'design-migration-warning',
+      text: expect.stringContaining('旧账户图稿无法迁移，原文件已保留'),
+    }))
+    expect(readFileSync(legacyPath, 'utf8')).toBe(damaged)
+    expect(projectDesign.readAccountDesignJson(join(storage, 'app-design.json'))).toBeUndefined()
+    await expect(f.handlers.get('agent:send')!(f.trustedEvent, '继续普通问答')).resolves.toMatchObject({ runId: 'chat-run' })
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: '继续普通问答' }))
+  } finally {
+    f.cleanup()
+  }
+})
+
 it('accepts Write or Edit on the drawing file, and rejects failed or unrelated saves', async () => {
   let run = 0
   let accountPath: string

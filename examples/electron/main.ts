@@ -939,10 +939,11 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const regularWorkspace = dockerProfile?.workspaceRoot ?? config.workspaceRoot
   const storageDirectory = accountWorkspace && projectDesignDirectory(projectDesignRoot(), accountWorkspace, userId)
   const designPath = storageDirectory && join(storageDirectory, 'app-design.json')
+  let migrationWarning: string | undefined
   if (accountWorkspace && designPath) {
     assertProjectDesignIsolation(projectDesignRoot(), [scene === 'drawing' ? accountWorkspace : regularWorkspace, ...(skillsDirs ?? []),
       ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
-    initializeAccountDesign(designPath, join(accountWorkspace, 'app-design.json'))
+    migrationWarning = initializeAccountDesign(designPath, join(accountWorkspace, 'app-design.json'))
   }
   const projectDesign = scene === 'drawing' && storageDirectory && designPath ? new ProjectDesignStore(storageDirectory, designPath) : undefined
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
@@ -1024,6 +1025,9 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
     const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
+    if (migrationWarning) history.set('design-migration-warning', {
+      id: 'design-migration-warning', role: 'system', text: migrationWarning,
+    })
     if (designPath) {
       try {
         const { domainKnowledge } = sessionState
