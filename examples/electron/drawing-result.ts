@@ -1,14 +1,15 @@
 /** 处理绘图提交的校验与正式保存，同时保留常驻助手的文件交付。 */
 import type { RunResult, SubmittedResultValidationInput, SubmittedResultValidationOutcome } from '@loom/agent-sdk'
-import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { APP_DESIGN_SKILL, parseAppDesign, type AppDesign } from './app-design'
 import { diagramSkillRestrictions, readDiagramCatalog, validateCatalogDesign, type DiagramCatalog } from './diagram-availability'
 import type { DrawingRun } from './drawing-run'
 import { readHostActionResult, type HostActionResult } from './host-actions'
-import { PROJECT_DESIGN_RESULT_KIND, readDesignJson, type ProjectDesignStore } from './project-design'
+import { emptyAccountDesign, maxDesignJsonBytes, PROJECT_DESIGN_RESULT_KIND, readAccountDesignJson, readDesignJson, type ProjectDesignStore } from './project-design'
 import type { StoredDiagram } from './result-history'
-import { writePrivateJsonFile } from './settings'
+import { writePrivateFile } from './settings'
 
 type DrawingContext = {
   projectDesign?: ProjectDesignStore
@@ -25,6 +26,31 @@ export function workspaceDesignStat(path: string) {
   return info
 }
 
+/** 将既有账户图稿迁移一次。空基线也落盘，后续启动只读取宿主目录。 */
+export function initializeAccountDesign(accountPath: string, legacyPath: string): void {
+  mkdirSync(dirname(accountPath), { recursive: true, mode: 0o700 })
+  if (workspaceDesignStat(accountPath)) return
+  // 旧版可能已把不到 2 MiB 的草稿写成超限的缩进 JSON。迁移时限量读取并压紧这类图稿。
+  const legacy = readDesignJson(legacyPath, 4 * maxDesignJsonBytes)
+  const normalized = legacy === undefined ? emptyAccountDesign
+    : Buffer.byteLength(legacy) <= maxDesignJsonBytes ? legacy
+      : JSON.stringify(parseAppDesign(JSON.parse(legacy))) + '\n'
+  const staged = join(dirname(accountPath), `.baseline-${randomUUID()}`)
+  try {
+    writeBoundedAccountDesign(staged, normalized)
+    linkSync(staged, accountPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !workspaceDesignStat(accountPath)) throw error
+  } finally {
+    rmSync(staged, { force: true })
+  }
+}
+
+function writeBoundedAccountDesign(path: string, contents: string): void {
+  if (Buffer.byteLength(contents) > maxDesignJsonBytes) throw new Error('账户设计保存后的大小超过 2 MiB')
+  writePrivateFile(path, contents)
+}
+
 function submissionCatalog(knowledgeDir?: string) {
   const catalog = knowledgeDir ? readDiagramCatalog(knowledgeDir) : undefined
   if (!catalog) throw new Error('无法读取模组技能清单，本轮无法提交双图')
@@ -33,7 +59,7 @@ function submissionCatalog(knowledgeDir?: string) {
 
 export function readWorkspaceDesign(path: string, knowledgeDir?: string, requireV2 = false): StoredDiagram | undefined {
   workspaceDesignStat(path)
-  const json = readDesignJson(path)
+  const json = requireV2 ? readDesignJson(path) : readAccountDesignJson(path)
   if (json === undefined) return
   const data = JSON.parse(json)
   if (requireV2 && data?.schemaVersion !== 2) throw new Error('本轮设计文件须使用 app-design v2')
@@ -46,33 +72,33 @@ export function readWorkspaceDesign(path: string, knowledgeDir?: string, require
 /** Runtime edits a session draft. Only a validated result updates the account design. */
 export class AssistantDrawingDraft {
   readonly path: string
-  private readonly directory: string
+  readonly outputDir: string
   private original?: string
 
-  constructor(private readonly accountPath: string) {
+  constructor(private readonly accountPath: string, scratchParent: string) {
     workspaceDesignStat(accountPath)
-    this.directory = mkdtempSync(join(dirname(accountPath), '.assistant-drawing-'))
-    this.path = join(this.directory, 'app-design.json')
+    this.outputDir = mkdtempSync(join(scratchParent, '.assistant-drawing-'))
+    this.path = join(this.outputDir, 'app-design.json')
   }
 
   reset(): void {
     workspaceDesignStat(this.accountPath)
-    this.original = readDesignJson(this.accountPath)
-    if (realpathSync(this.directory) !== this.directory) throw new Error('会话绘图目录已变化')
+    this.original = readAccountDesignJson(this.accountPath)
+    if (realpathSync(this.outputDir) !== this.outputDir) throw new Error('会话绘图目录已变化')
     rmSync(this.path, { force: true })
     if (this.original !== undefined) writeFileSync(this.path, this.original, { flag: 'wx', mode: 0o600 })
   }
 
   commit(design: AppDesign): void {
     workspaceDesignStat(this.accountPath)
-    if (readDesignJson(this.accountPath) !== this.original) {
+    if (readAccountDesignJson(this.accountPath) !== this.original) {
       throw new Error('账户设计已更新，请基于最新双图重新提交')
     }
-    writePrivateJsonFile(this.accountPath, design)
+    writeBoundedAccountDesign(this.accountPath, JSON.stringify(design, null, 2) + '\n')
   }
 
   dispose(): void {
-    rmSync(this.directory, { recursive: true, force: true })
+    rmSync(this.outputDir, { recursive: true, force: true })
   }
 }
 

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   createSessionManager,
@@ -30,7 +30,7 @@ import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
 import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
 import { DrawingSessionWorkspace, type DrawingRun } from './drawing-run'
-import { AssistantDrawingDraft, completeDrawingResult, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
+import { AssistantDrawingDraft, completeDrawingResult, initializeAccountDesign, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
 import { accountDirectoryName, ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
 import { dialogActionSchema, projectLocatorSchema, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
@@ -569,11 +569,20 @@ function accountDrawingDirectory(userId?: string): string {
   return accountDir
 }
 
-function projectDesignStore(workspace: string, userId?: string): ProjectDesignStore {
-  return new ProjectDesignStore(
-    projectDesignDirectory(projectDesignRoot(), workspace, userId),
-    join(workspace, 'app-design.json'),
-  )
+function targetsProjectDesign(workspace: string, file: string): boolean {
+  const root = projectDesignRoot()
+  const path = resolve(workspace, file)
+  const candidates = [path]
+  try {
+    candidates.push(realpathSync(path))
+  } catch {
+    try {
+      candidates.push(join(realpathSync(dirname(path)), basename(path)))
+    } catch {
+      // Runtime still checks paths with a missing parent before any approved write.
+    }
+  }
+  return candidates.some(candidate => candidate === root || candidate.startsWith(root + sep))
 }
 
 function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>): RunInput {
@@ -642,8 +651,13 @@ function forwardEventToRenderer(event: AgentEvent): void {
   let uiSource: AgentEvent = event
   const { assistantDraft, projectDesign, drawingRun } = liveChat
   if (drawingRun && event.type === 'run.state' && event.status === 'started') drawingRun.runId ??= event.runId
-  if (projectDesign && event.type === 'interaction.requested') {
-    if (event.interaction.kind === 'approval') {
+  if (event.type === 'interaction.requested') {
+    const { interaction } = event
+    const protectedWrite = assistantDraft && interaction.kind === 'approval'
+      && (interaction.toolName === 'Write' || interaction.toolName === 'Edit')
+      && typeof interaction.input.file_path === 'string'
+      && targetsProjectDesign(liveChat.workspaceRoot, interaction.input.file_path)
+    if (interaction.kind === 'approval' && (projectDesign || protectedWrite)) {
       // 绘图工具可以读取当前设计。拒绝额外的 Bash 和正式目录写入审批。
       const chat = liveChat
       const { session } = chat
@@ -658,8 +672,8 @@ function forwardEventToRenderer(event: AgentEvent): void {
       }).catch(() => console.warn('ELECTRON_DRAWING_APPROVAL_CLEANUP_FAILED'))
       return
     }
-    if (drawingRun?.runId === event.runId) {
-      uiSource = { ...event, interaction: drawingRun.captureQuestion(event.interaction) }
+    if (interaction.kind === 'question' && drawingRun?.runId === event.runId) {
+      uiSource = { ...event, interaction: drawingRun.captureQuestion(interaction) }
     }
   }
   if (drawingRun && event.type === 'interaction.resolved' && drawingRun.runId === event.runId) {
@@ -920,16 +934,17 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
   const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions(), signal: startupShutdown.signal }) : undefined
   const assistantDrawing = scene === 'assistant' && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL)
-  const designDirectory = dockerMode ? undefined : accountDrawingDirectory(userId)
-  const designPath = designDirectory && join(designDirectory, 'app-design.json')
   const assistantCatalogPath = assistantDrawing && domainKnowledgeDir ? readDiagramCatalog(domainKnowledgeDir)?.path : undefined
-  const workspaceRoot = scene === 'drawing' && designDirectory ? designDirectory : dockerProfile?.workspaceRoot ?? config.workspaceRoot
-  const projectWorkspace = scene === 'drawing' ? workspaceRoot : undefined
-  if (projectWorkspace) {
-    assertProjectDesignIsolation(projectDesignRoot(), [projectWorkspace, ...(skillsDirs ?? []),
+  const accountWorkspace = dockerMode ? undefined : accountDrawingDirectory(userId)
+  const regularWorkspace = dockerProfile?.workspaceRoot ?? config.workspaceRoot
+  const storageDirectory = accountWorkspace && projectDesignDirectory(projectDesignRoot(), accountWorkspace, userId)
+  const designPath = storageDirectory && join(storageDirectory, 'app-design.json')
+  if (accountWorkspace && designPath) {
+    assertProjectDesignIsolation(projectDesignRoot(), [scene === 'drawing' ? accountWorkspace : regularWorkspace, ...(skillsDirs ?? []),
       ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
+    initializeAccountDesign(designPath, join(accountWorkspace, 'app-design.json'))
   }
-  const projectDesign = projectWorkspace ? projectDesignStore(projectWorkspace, userId) : undefined
+  const projectDesign = scene === 'drawing' && storageDirectory && designPath ? new ProjectDesignStore(storageDirectory, designPath) : undefined
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
   const maxContextTokens = readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens)
   const requestId = config.startupRequestId ?? randomUUID()
@@ -938,11 +953,12 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   if (initializeMs !== undefined && (!Number.isInteger(initializeMs) || initializeMs < 1 || initializeMs > 2_147_483_647)) {
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
-  const assistantDraft = designPath && assistantDrawing ? new AssistantDrawingDraft(designPath) : undefined
-  const drawingWorkspace = projectWorkspace ? new DrawingSessionWorkspace(projectWorkspace) : undefined
+  const assistantDraft = accountWorkspace && designPath && assistantDrawing ? new AssistantDrawingDraft(designPath, accountWorkspace) : undefined
+  const drawingWorkspace = projectDesign && accountWorkspace ? new DrawingSessionWorkspace(accountWorkspace) : undefined
+  const workspaceRoot = drawingWorkspace?.workspaceRoot ?? regularWorkspace
   const options: SessionOptions = {
     workspaceRoot,
-    outputDir: assistantDraft ? designDirectory : dockerProfile?.outputDir,
+    outputDir: assistantDraft?.outputDir ?? dockerProfile?.outputDir,
     ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
@@ -962,7 +978,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     ].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
-    permissionMode: projectDesign ? 'default' : config.permissionMode,
+    permissionMode: projectDesign || assistantDraft ? 'default' : config.permissionMode,
     ...(projectDesign && { validateSubmittedResult: submission => validateDrawingSubmission(projectDesign, liveChat, submission) }),
     model: {
       protocol: 'anthropic-messages',

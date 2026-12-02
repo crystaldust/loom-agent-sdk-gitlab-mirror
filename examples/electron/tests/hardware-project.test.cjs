@@ -117,9 +117,7 @@ test('resolves the QYWX profile and declared skill directories, materializes the
   })
   assert.equal(project.setupScript, '/opt/ros/jazzy/setup.bash')
   const artifactSource = join(project.root, project.artifactInputs[0].directory, 'install')
-  assert.deepEqual(project.artifacts, ['/opt/nav', '/ros2_ws/install'].map(target => ({
-    source: artifactSource, target, architecture: 'x86_64',
-  })))
+  assert.deepEqual(project.artifacts, [{ source: artifactSource, target: '/opt/nav', architecture: 'x86_64' }])
   assert.equal(await readFile(join(project.artifacts[0].source, 'plugin'), 'utf8'), 'artifact content')
   if (process.platform !== 'win32') {
     assert.equal((await stat(join(project.artifacts[0].source, 'plugin'))).mode & 0o777, 0o755)
@@ -241,8 +239,7 @@ test('selects a direct container profile and keeps its root workspace separate f
 
   const offline = await importHardwareProject(source, home, 'directory', async () => 'usv_px4/offline')
   assert.notEqual(offline.id, project.id)
-  assert.deepEqual(offline.artifacts.map(artifact => artifact.target), ['/opt/agent_platform', '/workspace/install'])
-  assert.equal(offline.artifacts[0].source, offline.artifacts[1].source)
+  assert.deepEqual(offline.artifacts.map(artifact => artifact.target), ['/opt/agent_platform'])
   assert.equal(await readFile(join(offline.root, 'workspace/project.txt'), 'utf8'), 'original source')
 })
 
@@ -280,9 +277,8 @@ test('applies each Artifact contract independently and restores a missing execut
   manifest[1] = JSON.stringify(legacy)
   await writeFile(zip, zipFile(files))
   const project = await importHardwareProject(zip, home)
-  const [artifact, workspaceArtifact] = project.artifacts
+  const [artifact] = project.artifacts
   assert.equal(artifact.setup, '/opt/nav/setup.bash')
-  assert.equal(workspaceArtifact.setup, '/ros2_ws/install/setup.bash')
   assert.equal(artifact.rosDistro, 'jazzy')
   await writeFile(join(project.root, 'state/session-fixture'), 'saved state')
   await rm(dirname(artifact.source), { recursive: true })
@@ -292,24 +288,28 @@ test('applies each Artifact contract independently and restores a missing execut
   if (process.platform !== 'win32') assert.equal((await stat(join(artifact.source, 'plugin'))).mode & 0o777, 0o755)
 })
 
-test('deduplicates matching Artifact targets and rejects conflicting workspace targets', async t => {
+test('mounts Artifacts only at explicit Profile targets, leaving the colcon output writable', async t => {
   const directory = await temp(t)
   const zip = join(directory, 'workspace-mount.zip')
   const home = join(directory, 'projects')
   const payload = await artifactArchive({ name: 'install/plugin', type: 'file' })
   const files = projectFiles(payload)
   const profile = files.find(([file]) => file.endsWith('/profile.yaml'))
-  profile[1] = profile[1].replace('/opt/nav', '/ros2_ws/install')
+  profile[1] += 'build:\n  workdir: /ros2_ws\n  command: [colcon, build, --merge-install]\n'
+  profile[1] = profile[1].replace('/opt/nav', '/ros2_ws/prebuilt-nav')
   await writeFile(zip, zipFile(files))
   const project = await importHardwareProject(zip, home)
-  assert.deepEqual(project.artifacts.map(artifact => artifact.target), ['/ros2_ws/install'])
+  assert.deepEqual(project.artifacts.map(artifact => artifact.target), ['/ros2_ws/prebuilt-nav'])
+  assert.deepEqual(project.operations.build, {
+    name: 'build', workdir: '/ros2_ws', setup: [], command: ['colcon', 'build', '--merge-install'],
+  })
 
-  profile[1] = profile[1].replace('/ros2_ws/install', '/ros2_ws/delivery')
+  profile[1] = profile[1].replace('/ros2_ws/prebuilt-nav', '/ros2_ws/delivery')
   await writeFile(zip, zipFile(files))
   await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/delivery/)
 
   profile[1] = profile[1].replace('/ros2_ws/delivery', '/opt/nav')
-  profile[1] += '  - id: other\n    target: /opt/other\n    delivery: mount\n'
+  profile[1] = profile[1].replace('build:', '  - id: other\n    target: /opt/other\n    delivery: mount\nbuild:')
   const release = files.find(([file]) => file.endsWith('/release-manifest.json'))
   const manifest = files.find(([file]) => file.endsWith('/artifact.json'))
   const meta = JSON.parse(release[1])
@@ -317,7 +317,33 @@ test('deduplicates matching Artifact targets and rejects conflicting workspace t
   release[1] = JSON.stringify(meta)
   files.push([manifest[0].replace('artifact.json', 'other.json'), JSON.stringify({ ...JSON.parse(manifest[1]), id: 'other' })])
   await writeFile(zip, zipFile(files))
-  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/install/)
+  const both = await importHardwareProject(zip, home)
+  assert.deepEqual(both.artifacts.map(artifact => artifact.target), ['/opt/nav', '/opt/other'])
+
+  profile[1] = profile[1].replace('/opt/other', '/opt/nav/overlap')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/opt\/nav/)
+})
+
+test('accepts QYWX v1.2.0 Compose instance scheduling and validates its fields', async t => {
+  const directory = await temp(t)
+  const zip = join(directory, 'schedule.zip')
+  const home = join(directory, 'projects')
+  const payload = await artifactArchive({ name: 'install/setup.bash', type: 'file' })
+  const files = projectFiles(payload)
+  const entry = files.find(([file]) => file.endsWith('/qywx.yaml'))
+  entry[1] = entry[1].replace('v1.2.1', 'v1.2.0')
+  const artifact = files.find(([file]) => file.endsWith('/artifact.json'))
+  artifact[1] = JSON.stringify({ ...JSON.parse(artifact[1]), rosDistro: 'jazzy', setup: 'setup.bash' })
+  const profile = files.find(([file]) => file.endsWith('/profile.yaml'))
+  profile[1] += 'startup:\n  instances:\n    main:\n      service: robot\n      scheduling:\n        mode: sequential\n        interval_seconds: 1\n      groups:\n        robot:\n          command: [ros2, run, example, driver]\n'
+  await writeFile(zip, zipFile(files))
+  const project = await importHardwareProject(zip, home)
+  assert.deepEqual(project.operations.startup.map(group => group.name), ['startup.instances.main.groups.robot'])
+
+  profile[1] = profile[1].replace('sequential', 'invalid-mode')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /profile\.yaml/)
 })
 
 test('rejects unsupported versions and duplicate manifest keys with file diagnostics', async t => {

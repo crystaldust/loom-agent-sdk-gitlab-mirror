@@ -429,9 +429,7 @@ async function resolveHardwareProject(
     }
     const input = await readArtifact(bundle, record.manifest, artifactId, sdk.apiVersion)
     const installPath = join(root, input.directory, input.install)
-    for (const destination of new Set([target, posix.join(workspaceRoot, input.install)])) {
-      addArtifactMount(installPath, destination, input)
-    }
+    addArtifactMount(installPath, target, input)
     if (stage) await materializeArtifact(stage, input)
     artifactInputs.push(stage ? {
       ...input, path: join(root, relative(stage, input.path)), payloadPath: join(root, relative(stage, input.payloadPath)),

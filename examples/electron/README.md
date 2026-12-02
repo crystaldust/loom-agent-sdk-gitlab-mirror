@@ -98,7 +98,7 @@ npm run start:docker
 
 - Compose 镜像开发模式从单一服务读取镜像，并使用 Demo 的安全启动参数。原 Compose 的服务编排、特权、设备和额外挂载由项目平台管理，已准备的容器可按下一节接入。
 - Docker Run Profile 声明 `runtime.kind: container`，直接指定镜像、容器工作区、网络、IPC、环境变量和初始命令。Demo 管理工作区、Bundle、SDK 挂载和非 root 执行用户。非空 `container.mounts` 和 Artifact 的 `copy` 模式使用项目平台准备容器。
-- Demo 保留每个 Artifact 在 Profile 中显式声明的只读目标，同时把同一安装树只读挂到同一个容器工作区的 installRoot 相对位置。示例中 /opt/agent_platform 与 /workspace/install 指向同一安装树。两个规则指向同一目标时只挂一次。工作区内的子挂载会遮蔽该位置原有的容器视图，宿主工作副本保留，安装树路径不可用作可写构建输出。
+- Demo 将 Artifact 只读挂载到 Profile 的 `artifacts[].target`。`installRoot` 定位归档内的安装树。构建与制品挂载使用不同路径，例如 TB3 在 `/ros2_ws/install` 写入构建结果，Profile 单独指定预构建制品的挂载位置。
 - v1.2.0 制品检查 ROS 发行版和清单声明的 setup 文件。v1.2.1 的业务环境从 Profile 或调用平台声明。两种版本都校验所选制品摘要，并保留普通文件的执行位。
 
 项目数据存在 Electron 用户数据目录下的 hardware-projects。目录导入会复制 Bundle、开发提示和验证说明，跳过外层其他文件。重启 Demo 会恢复上次选择的项目和 Profile，选中相同 User ID 即可在准备 Docker 前查看历史并预览消息。继续对话或删除历史前，请先准备 Docker。旧版升级后首次打开时，重新导入相同内容并选择同一 Profile 即可复用原工作区和会话历史。不同 Profile 分别使用独立的工作副本。退出 Demo 后，其容器可供下次复用。要换项目，重新启动 Demo 后选择另一个 ZIP、目录或 Profile。

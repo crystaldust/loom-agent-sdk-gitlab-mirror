@@ -163,6 +163,18 @@ it('accepts the original UAV skill IDs from the Electron catalog', () => {
   expect(diagramSkillRestrictions(parsed.systemDesign, catalog)).toEqual({})
 })
 
+it('requires a module on unqualified catalog IDs before checking dependencies', () => {
+  const rawSkill = { id: 'navigation.follow_waypoints', name: '按航点行驶', requires: ['navigation.localization'] }
+  const catalog = readCatalog({ modules: [{ id: 'ugv', name: 'UGV', skills: [rawSkill] }] })!
+  const input = parseAppDesign(design)
+  input.workflow.nodes[1].data.skillIds = [rawSkill.id]
+  input.systemDesign.nodes = [{ id: rawSkill.id, position: { x: 0, y: 0 }, data: { label: rawSkill.name, level: 'business' } }]
+  input.systemDesign.edges = []
+  expect(() => validateCatalogDesign(parseAppDesign(input), catalog)).toThrow('须填写模组')
+  input.systemDesign.nodes[0].data.module = 'ugv'
+  expect(() => validateCatalogDesign(parseAppDesign(input), catalog)).toThrow('gap.ugv.navigation.localization')
+})
+
 it('resolves mixed ID forms for dependencies and applies absence under the graph node IDs', () => {
   const catalog = readCatalog({ modules: [{
     id: 'uav', name: 'UAV', skills: [patrol, { ...takeoff, availability: 'unavailable' }],

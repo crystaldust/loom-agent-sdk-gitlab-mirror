@@ -25,20 +25,20 @@ const cancelOption = '取消本次变更'
 /** 会话绑定固定入口，每轮提供独立的图稿基线和提议文件。 */
 export class DrawingSessionWorkspace {
   readonly contextPath: string
-  private readonly directory: string
+  readonly workspaceRoot: string
 
   constructor(workspace: string) {
-    this.directory = mkdtempSync(join(realpathSync(workspace), '.loom-drawing-session-'))
-    this.contextPath = join(this.directory, 'drawing-context.json')
+    this.workspaceRoot = mkdtempSync(join(realpathSync(workspace), '.loom-drawing-session-'))
+    this.contextPath = join(this.workspaceRoot, 'drawing-context.json')
   }
 
   start(store: ProjectDesignStore, catalog: DiagramCatalog | null, previousSaveError?: string): DrawingRun {
-    if (realpathSync(this.directory) !== this.directory) throw new Error('绘图会话目录已变化')
-    return new DrawingRun(store, this.directory, catalog, { path: this.contextPath, previousSaveError })
+    if (realpathSync(this.workspaceRoot) !== this.workspaceRoot) throw new Error('绘图会话目录已变化')
+    return new DrawingRun(store, this.workspaceRoot, catalog, { path: this.contextPath, previousSaveError })
   }
 
   dispose(): void {
-    rmSync(this.directory, { recursive: true, force: true })
+    rmSync(this.workspaceRoot, { recursive: true, force: true })
   }
 }
 

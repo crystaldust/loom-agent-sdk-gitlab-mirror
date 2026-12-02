@@ -71,7 +71,7 @@ export const startupSchema = z.union([
   z.strictObject({ executor: z.literal('tmux').optional(), groups, scheduling }),
   z.strictObject({
     executor: z.literal('tmux').optional(), scheduling,
-    instances: z.record(text, z.strictObject({ service: text, groups })).refine(entries => Object.keys(entries).length > 0),
+    instances: z.record(text, z.strictObject({ service: text, groups, scheduling })).refine(entries => Object.keys(entries).length > 0),
   }),
 ])
 

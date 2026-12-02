@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
@@ -50,6 +50,8 @@ async function fixture(
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
+  const workspace = join(dir, 'workspace')
+  mkdirSync(workspace)
   const exampleDistDir = join(dir, 'dist')
   mkdirSync(join(dir, 'skills'))
   cpSync(join(exampleDir, 'domainKnowledge'), join(dir, 'domainKnowledge'), { recursive: true })
@@ -231,7 +233,7 @@ async function fixture(
   }
   const trustedEvent = await launch()
   const configure = (model: string, options: Record<string, unknown> = {}) => handlers.get('agent:configure')!(trustedEvent, {
-    baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
+    baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: workspace, ...options,
   })
   return {
     dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
@@ -692,16 +694,19 @@ describe('Electron configuration persistence', () => {
 
 it('accepts Write or Edit on the drawing file, and rejects failed or unrelated saves', async () => {
   let run = 0
+  let accountPath: string
+  const deniedApprovals: unknown[] = []
   const followup = { ...diagramMock.mockAppDesign, title: '续聊修改后的双图' }
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
-    const accountPath = join(options.outputDir!, 'app-design.json')
     const otherPath = join(options.workspaceRoot, 'app-design.json')
     const { designPath } = JSON.parse(/<host_design>\n(.+)\n<\/host_design>/.exec(options.instructions!)![1])
-    expect(designPath).not.toBe(accountPath)
-    writeFileSync(accountPath, JSON.stringify(diagramMock.mockAppDesign))
+    expect(designPath).toBe(join(options.outputDir!, 'app-design.json'))
+    expect(options.outputDir).not.toBe(dirname(accountPath))
+    expect(options.permissionMode).toBe('default')
     return {
       getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+      respond: async (response: unknown) => { deniedApprovals.push(response) },
       send: async (request: RunInput) => {
         const runId = 'design-' + ++run
         const reusesDrawingContext = run === 2 || run === 4
@@ -709,12 +714,18 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
           name: appDesign.APP_DESIGN_SKILL, args: JSON.stringify({ designPath }),
         })
         const base = { sessionId: 'test', sessionInstanceId: 'instance', runId, timestamp: Date.now() }
+        if (run === 1) {
+          options.onEvent({ ...base, sequence: 1, type: 'interaction.requested', interaction: {
+            kind: 'approval', runId, interactionId: 'protected-file', toolName: 'Write', toolUseId: 'probe',
+            input: { file_path: accountPath },
+          } })
+        }
         if (run !== 2) {
           const toolName = run < 4 ? 'Write' : 'Edit'
           const filePath = run === 6 ? './app-design.json'
             : run >= 4 ? relative(realpathSync(options.workspaceRoot), designPath) : designPath
           options.onEvent({ ...base, sequence: 1, type: 'tool.started', toolUseId: 'save', toolName, input: { file_path: filePath } })
-          if (run === 4) writeFileSync(designPath, JSON.stringify(followup))
+          if (run === 1 || run === 4) writeFileSync(designPath, JSON.stringify(followup))
           if (run === 7) {
             const invalid = structuredClone(diagramMock.mockAppDesign)
             invalid.systemDesign.nodes[0].data.module = 'outside-catalog'
@@ -731,6 +742,7 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
               : [{ name: appDesign.APP_DESIGN_SKILL, trigger: 'explicit', skillDir: '', skillFile: '' }],
           },
         })
+        if (run === 1) expect(JSON.parse(readFileSync(accountPath, 'utf8'))).toEqual(diagramMock.mockAppDesign)
         if (run === 7) expect(JSON.parse(readFileSync(accountPath, 'utf8'))).toEqual(followup)
         return { runId }
       },
@@ -738,6 +750,12 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
     }
   })
   try {
+    const userData = realpathSync(f.dir)
+    const accountWorkspace = join(userData, 'drawing-workspaces', accountDirectoryName())
+    const directory = projectDesign.projectDesignDirectory(join(userData, 'project-designs'), accountWorkspace)
+    accountPath = join(directory, 'app-design.json')
+    mkdirSync(accountWorkspace, { recursive: true })
+    writeFileSync(join(accountWorkspace, 'app-design.json'), JSON.stringify(diagramMock.mockAppDesign))
     f.listSkills.mockResolvedValueOnce({
       status: 'loaded', directories: [], warnings: [], truncated: false, totalSkills: 1,
       skills: [{
@@ -745,7 +763,7 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
         userInvocable: true, disableModelInvocation: false,
       }],
     })
-    await f.configure('fixture', { skillsDirs: [exampleDir] })
+    await f.configure('fixture', { skillsDirs: [exampleDir], permissionMode: 'bypassPermissions' })
     const send = f.handlers.get('agent:send')!
     const drawingRequest = {
       text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
@@ -758,6 +776,7 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改其他文件', skill: appDesign.APP_DESIGN_SKILL })
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '含清单外模组', skill: appDesign.APP_DESIGN_SKILL })
     const completed = f.sentEvents.filter(entry => (entry.event as { type?: string }).type === 'run.completed')
+    expect(deniedApprovals).toEqual([expect.objectContaining({ interactionId: 'protected-file', decision: 'deny' })])
     expect(completed.map(entry => entry.event)).toEqual([
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('文件路径与当前账户的设计路径不一致') }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
@@ -822,6 +841,8 @@ it('saves final project designs and binds changes to the proposal shown in the q
     expect(options.permissionMode).toBe('default')
     const hostContext = /<host_drawing_context>\n(.+)\n<\/host_drawing_context>/.exec(options.instructions!)![1]
     contextPath = JSON.parse(hostContext).contextPath
+    expect(options.workspaceRoot).toBe(dirname(contextPath))
+    expect(basename(options.workspaceRoot)).toMatch(/^\.loom-drawing-session-/)
     expect(existsSync(contextPath)).toBe(false)
     return {
       sessionId: options.sessionId,
@@ -936,10 +957,8 @@ it('saves final project designs and binds changes to the proposal shown in the q
       expect.objectContaining({ diagram: expect.any(Object) }),
     ])
     const accountWorkspace = join(realpathSync(f.dir), 'drawing-workspaces', accountDirectoryName())
-    const store = new projectDesign.ProjectDesignStore(
-      projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), accountWorkspace),
-      join(accountWorkspace, 'app-design.json'),
-    )
+    const directory = projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), accountWorkspace)
+    const store = new projectDesign.ProjectDesignStore(directory, join(directory, 'app-design.json'))
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
     expect(existsSync(contextPath!)).toBe(false)
     expect(runPaths.every(path => !existsSync(path))).toBe(true)
