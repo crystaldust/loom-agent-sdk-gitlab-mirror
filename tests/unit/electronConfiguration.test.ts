@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -13,6 +13,7 @@ import * as appDesign from '../../examples/electron/app-design.js'
 import * as projectDesign from '../../examples/electron/project-design.js'
 import * as drawingRun from '../../examples/electron/drawing-run.js'
 import * as drawingResult from '../../examples/electron/drawing-result.js'
+import * as diagramAvailability from '../../examples/electron/diagram-availability.js'
 import * as diagramMock from '../../examples/electron/diagram-mock.js'
 import * as hostActions from '../../examples/electron/host-actions.js'
 import * as hostCatalog from '../../examples/electron/host-catalog.js'
@@ -185,6 +186,7 @@ async function fixture(
       : name === './platform-knowledge' ? platformKnowledge
       : name === './project-navigation-mock' ? projectNavigationMock
       : name === './project-navigation-smoke' ? { checkProjectNavigation: async () => {} }
+      : name === './diagram-availability' ? diagramAvailability
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
@@ -690,17 +692,20 @@ describe('Electron configuration persistence', () => {
 
 it('accepts Write or Edit on the drawing file, and rejects failed or unrelated saves', async () => {
   let run = 0
+  const followup = { ...diagramMock.mockAppDesign, title: '续聊修改后的双图' }
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
-    const designPath = join(options.outputDir!, 'app-design.json')
+    const accountPath = join(options.outputDir!, 'app-design.json')
     const otherPath = join(options.workspaceRoot, 'app-design.json')
-    expect(options.instructions).toContain(`<host_design>\n${JSON.stringify({ designPath })}\n</host_design>`)
-    writeFileSync(designPath, JSON.stringify(diagramMock.mockAppDesign))
+    const { designPath } = JSON.parse(/<host_design>\n(.+)\n<\/host_design>/.exec(options.instructions!)![1])
+    expect(designPath).not.toBe(accountPath)
+    writeFileSync(accountPath, JSON.stringify(diagramMock.mockAppDesign))
     return {
       getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
       send: async (request: RunInput) => {
         const runId = 'design-' + ++run
-        expect(request.skill).toEqual(run === 4 ? undefined : {
+        const reusesDrawingContext = run === 2 || run === 4
+        expect(request.skill).toEqual(reusesDrawingContext ? undefined : {
           name: appDesign.APP_DESIGN_SKILL, args: JSON.stringify({ designPath }),
         })
         const base = { sessionId: 'test', sessionInstanceId: 'instance', runId, timestamp: Date.now() }
@@ -709,6 +714,12 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
           const filePath = run === 6 ? './app-design.json'
             : run >= 4 ? relative(realpathSync(options.workspaceRoot), designPath) : designPath
           options.onEvent({ ...base, sequence: 1, type: 'tool.started', toolUseId: 'save', toolName, input: { file_path: filePath } })
+          if (run === 4) writeFileSync(designPath, JSON.stringify(followup))
+          if (run === 7) {
+            const invalid = structuredClone(diagramMock.mockAppDesign)
+            invalid.systemDesign.nodes[0].data.module = 'outside-catalog'
+            writeFileSync(designPath, JSON.stringify(invalid))
+          }
           options.onEvent({ ...base, sequence: 2, type: 'tool.completed', toolUseId: 'save', toolName, isError: run === 5, outputPreview: '' })
         }
         options.onEvent({
@@ -716,9 +727,11 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
           result: {
             runId, status: 'completed', text: '', referenceFiles: [],
             files: [{ path: run === 1 ? otherPath : designPath, name: 'app-design.json' }],
-            invokedSkills: [{ name: appDesign.APP_DESIGN_SKILL, trigger: run === 4 ? 'model' : 'explicit', skillDir: '', skillFile: '' }],
+            invokedSkills: reusesDrawingContext ? []
+              : [{ name: appDesign.APP_DESIGN_SKILL, trigger: 'explicit', skillDir: '', skillFile: '' }],
           },
         })
+        if (run === 7) expect(JSON.parse(readFileSync(accountPath, 'utf8'))).toEqual(followup)
         return { runId }
       },
       dispose: async () => {},
@@ -733,22 +746,26 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
       }],
     })
     await f.configure('fixture', { skillsDirs: [exampleDir] })
-    for (let index = 0; index < 3; index++) {
-      await f.handlers.get('agent:send')!(f.trustedEvent, {
-        text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
-      })
+    const send = f.handlers.get('agent:send')!
+    const drawingRequest = {
+      text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
     }
+    await send(f.trustedEvent, drawingRequest)
+    await send(f.trustedEvent, { text: '提交本轮设计' })
+    await send(f.trustedEvent, drawingRequest)
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '更新工作区设计' })
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改失败', skill: appDesign.APP_DESIGN_SKILL })
     await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改其他文件', skill: appDesign.APP_DESIGN_SKILL })
+    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '含清单外模组', skill: appDesign.APP_DESIGN_SKILL })
     const completed = f.sentEvents.filter(entry => (entry.event as { type?: string }).type === 'run.completed')
     expect(completed.map(entry => entry.event)).toEqual([
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('文件路径与当前账户的设计路径不一致') }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
-      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
-      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: undefined }, diagramError: undefined }),
+      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: {} }, diagramError: undefined }),
+      expect.objectContaining({ diagram: { data: followup, skillRestrictions: {} }, diagramError: undefined }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('本轮保存 app-design.json 失败') }),
       expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
+      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('清单没有模组 outside-catalog') }),
     ])
   } finally {
     f.cleanup()
@@ -796,26 +813,44 @@ it('preserves allowed host actions when result validation is active in drawing m
 
 it('saves final project designs and binds changes to the proposal shown in the question', async () => {
   let requestCount = 0
+  let contextPath: string
+  const runPaths: string[] = []
   let answer: (apply: boolean) => Promise<void> = async () => {}
   const deniedApprovals: string[] = []
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
     expect(options.permissionMode).toBe('default')
+    const hostContext = /<host_drawing_context>\n(.+)\n<\/host_drawing_context>/.exec(options.instructions!)![1]
+    contextPath = JSON.parse(hostContext).contextPath
+    expect(existsSync(contextPath)).toBe(false)
     return {
       sessionId: options.sessionId,
       getState: () => ({ lifecycle: 'ready', sessionId: options.sessionId, sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
       send: async (request: RunInput) => {
         const runId = `design-${++requestCount}`
-        const { currentDesignPath, proposalPath } = JSON.parse((request.skill as { args: string }).args)
+        expect(request.skill).toBeUndefined()
+        const { currentDesignPath, proposalPath, baseRevision, catalogPath, previousSaveError } = JSON.parse(readFileSync(contextPath, 'utf8'))
+        expect(catalogPath).toBe(realpathSync(join(options.domainKnowledgeDir!, 'cethik_skills_cascade.json')))
+        expect(runPaths).not.toContain(currentDesignPath)
+        runPaths.push(currentDesignPath)
         const current = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
+        expect(baseRevision).toBe(current.revision)
+        expect(baseRevision).toBe([null, '1', '2', '2'][requestCount - 1])
+        if (requestCount === 4) expect(previousSaveError).toContain('与本轮用户确认不一致')
         const data = diagramMock.mockDrawingResult(current, requestCount === 2)
         const eventBase = { sessionId: options.sessionId!, sessionInstanceId: 'instance', runId, timestamp: Date.now() }
         options.onEvent({ ...eventBase, sequence: 1, type: 'run.state', status: 'started' })
+        const validate = (candidate: unknown) => options.validateSubmittedResult!({
+          runId, data: candidate, filesCount: 0, signal: new AbortController().signal,
+        })
+        if (requestCount <= 2) expect(await validate(data)).toEqual({ ok: true })
+        if (requestCount === 2) await expect(Promise.resolve(validate({ ...data, baseRevision: null })))
+          .resolves.toMatchObject({ ok: false, error: expect.stringContaining('基线版本') })
         const complete = () => {
           options.onEvent({
             ...eventBase, sequence: 5, type: 'run.completed',
             result: { runId, status: 'completed', text: '', data, files: [], referenceFiles: [],
-              invokedSkills: [{ name: appDesign.APP_DESIGN_SKILL, trigger: 'explicit', skillDir: '', skillFile: '' }] },
+              invokedSkills: [] },
           })
         }
         if (requestCount === 1) {
@@ -871,6 +906,7 @@ it('saves final project designs and binds changes to the proposal shown in the q
     const send = f.handlers.get('agent:send')!
     const respond = f.handlers.get('agent:respond')!
     await send(f.trustedEvent, '生成报修设计')
+    expect(existsSync(contextPath!)).toBe(false)
     expect(deniedApprovals).toEqual(['Write', 'Edit', 'Bash'])
     await expect(respond(f.trustedEvent, { interactionId: 'Write', kind: 'approval', decision: 'allow' }))
       .rejects.toThrow('项目绘图不允许开启额外工具权限')
@@ -905,6 +941,8 @@ it('saves final project designs and binds changes to the proposal shown in the q
       join(accountWorkspace, 'app-design.json'),
     )
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
+    expect(existsSync(contextPath!)).toBe(false)
+    expect(runPaths.every(path => !existsSync(path))).toBe(true)
   } finally {
     f.cleanup()
   }

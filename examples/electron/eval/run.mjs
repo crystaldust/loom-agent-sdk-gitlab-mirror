@@ -49,7 +49,7 @@ function safeReadKey() {
 }
 
 function gitRead(...args) {
-  return execFileSync('git', ['-C', resolve(root, '../loom-agent-sdk'), ...args], {
+  return execFileSync('git', ['-C', root, ...args], {
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'ignore'],
   })
 }
@@ -145,7 +145,7 @@ function checkResult(testCase, turns, allowedHostActions) {
       soft.push(...paths.soft)
     }
     if (testCase.graph === 'blocked') {
-      if (!last.reads?.includes('cethik_skills_cascade.json')) soft.push('catalog-not-read')
+      if (!last.reads?.includes('patrol_cascade.json')) soft.push('catalog-not-read')
       for (const id of ['UAV-01.UAV-PATROL.basic.return-to-base', 'UAV-01.UAV-PATROL.business.area-patrol']) {
         if (!graph?.systemDesign.nodes.some(skill => skill.id === id)) soft.push('missing-catalog-skill:' + id)
       }

@@ -27,9 +27,10 @@ import {
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
 import { APP_DESIGN_SKILL } from './app-design'
+import { readDiagramCatalog } from './diagram-availability'
 import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
-import { DrawingRun } from './drawing-run'
-import { completeDrawingResult, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission, workspaceDesignStat } from './drawing-result'
+import { DrawingSessionWorkspace, type DrawingRun } from './drawing-run'
+import { AssistantDrawingDraft, completeDrawingResult, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
 import { accountDirectoryName, ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
 import { dialogActionSchema, projectLocatorSchema, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
@@ -114,7 +115,10 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
   designPath?: string
+  assistantDraft?: AssistantDrawingDraft
+  knowledgeDir?: string
   projectDesign?: ProjectDesignStore
+  drawingWorkspace?: DrawingSessionWorkspace
   drawingRun?: DrawingRun
   drawingError?: string
   designSave?: { runId: string; toolUseId: string; succeeded?: boolean }
@@ -491,7 +495,7 @@ async function ensureMockSseServer(): Promise<string> {
         }
         const drawing = mockDrawingTurn({
           text: textPreview, systemText, messages, blocks, tools: body.tools, submitted: Boolean(diagramResult),
-          designPath: liveChat?.designPath, allowModelDrawing: smokeMode,
+          designPath: liveChat?.assistantDraft?.path, allowModelDrawing: smokeMode,
           probeProjectRoot: smokeMode ? projectDesignRoot : undefined,
         })
         if (drawing) {
@@ -578,16 +582,13 @@ function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>
   if (dockerMode) throw new Error('应用绘图仅支持本机工作区')
   if (!chat.designPath || manager.getSession() !== chat.session) throw new Error('当前会话没有可用的设计工作区')
   if (chat.projectDesign) {
-    const workspace = dirname(chat.designPath)
-    if (realpathSync(workspace) !== workspace) throw new Error('绘图工作区路径已变化')
-    const drawing = new DrawingRun(chat.projectDesign, workspace)
-    chat.drawingRun = drawing
-    const { currentDesignPath, proposalPath } = drawing
-    return { ...input, skill: { name: APP_DESIGN_SKILL,
-      args: JSON.stringify({ currentDesignPath, proposalPath, previousSaveError: chat.drawingError }) } }
+    if (!chat.drawingWorkspace) throw new Error('当前会话没有绘图上下文入口')
+    const catalog = readDiagramCatalog(bundledDomainKnowledgeDir)
+    chat.drawingRun = chat.drawingWorkspace.start(chat.projectDesign, catalog ?? null, chat.drawingError)
+    return { text: input.text, ...(skillName?.trim() === APP_DESIGN_SKILL && { skill: APP_DESIGN_SKILL }) }
   }
-  workspaceDesignStat(chat.designPath)
-  return { ...input, skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: chat.designPath }) } }
+  if (!chat.assistantDraft) throw new Error('当前会话没有可用的绘图工作区')
+  return { ...input, skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: chat.assistantDraft.path }) } }
 }
 
 function finishDrawingRun(chat: NonNullable<typeof liveChat>): void {
@@ -600,6 +601,14 @@ function finishDrawingRun(chat: NonNullable<typeof liveChat>): void {
   }
 }
 
+function disposeDrawingWorkspace(workspace: DrawingSessionWorkspace | AssistantDrawingDraft | undefined): void {
+  try {
+    workspace?.dispose()
+  } catch (error) {
+    console.warn('ELECTRON_DRAWING_WORKSPACE_CLEANUP_FAILED:', (error as NodeJS.ErrnoException).code ?? 'cleanup failed')
+  }
+}
+
 async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSession, input: RunInput) => Promise<Result>): Promise<Result> {
   const session = requireSession()
   const chat = liveChat
@@ -608,6 +617,7 @@ async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSes
     if (chat.projectDesign) throw new Error('当前绘图仍在进行，请等待本轮结束')
     return submit(session, prepareDrawingInput(input, chat))
   }
+  chat.assistantDraft?.reset()
   const prepared = prepareDrawingInput(input, chat)
   const budget = new RunBudget(executionBudgetMs(), () => {
     if (liveChat !== chat || chat.runBudget !== budget) return
@@ -630,7 +640,7 @@ async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSes
 function forwardEventToRenderer(event: AgentEvent): void {
   if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
   let uiSource: AgentEvent = event
-  const { designPath, projectDesign, drawingRun } = liveChat
+  const { assistantDraft, projectDesign, drawingRun } = liveChat
   if (drawingRun && event.type === 'run.state' && event.status === 'started') drawingRun.runId ??= event.runId
   if (projectDesign && event.type === 'interaction.requested') {
     if (event.interaction.kind === 'approval') {
@@ -655,9 +665,9 @@ function forwardEventToRenderer(event: AgentEvent): void {
   if (drawingRun && event.type === 'interaction.resolved' && drawingRun.runId === event.runId) {
     drawingRun.resolve(event.interactionId, event.resolution)
   }
-  if (!projectDesign && designPath && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
+  if (assistantDraft && event.type === 'tool.started' && (event.toolName === 'Write' || event.toolName === 'Edit')
     && typeof event.input.file_path === 'string'
-    && resolve(liveChat.workspaceRoot, event.input.file_path) === designPath) {
+    && resolve(liveChat.workspaceRoot, event.input.file_path) === assistantDraft.path) {
     liveChat.designSave = { runId: event.runId, toolUseId: event.toolUseId }
   } else if (event.type === 'tool.completed' && liveChat.designSave?.runId === event.runId
     && liveChat.designSave.toolUseId === event.toolUseId) {
@@ -730,7 +740,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
     if (status === 'completed' && (data !== undefined || files.length || legacySave)) {
       try {
         const state = liveChat.session.getState()
-        const knowledgeDir = !dockerProfile && state.domainKnowledge?.status !== 'error' ? state.domainKnowledge?.directory : undefined
+        const knowledgeDir = !dockerProfile && state.domainKnowledge?.status !== 'error' ? state.domainKnowledge?.directory ?? liveChat.knowledgeDir : undefined
         const drawing = completeDrawingResult(event, liveChat, { legacySave, docker: Boolean(dockerProfile), knowledgeDir })
         if (drawing && 'hostActions' in drawing) {
           hostActions = drawing.hostActions
@@ -767,6 +777,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
   } else if (event.type === 'session.state' && event.state === 'closed') {
     stopRunBudget(liveChat)
     finishDrawingRun(liveChat)
+    disposeDrawingWorkspace(liveChat.drawingWorkspace ?? liveChat.assistantDraft)
     liveChat = undefined
   } else if (event.type === 'session.state' && event.state !== 'ready') {
     liveChat.runBudget?.pause()
@@ -911,6 +922,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const assistantDrawing = scene === 'assistant' && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL)
   const designDirectory = dockerMode ? undefined : accountDrawingDirectory(userId)
   const designPath = designDirectory && join(designDirectory, 'app-design.json')
+  const assistantCatalogPath = assistantDrawing && domainKnowledgeDir ? readDiagramCatalog(domainKnowledgeDir)?.path : undefined
   const workspaceRoot = scene === 'drawing' && designDirectory ? designDirectory : dockerProfile?.workspaceRoot ?? config.workspaceRoot
   const projectWorkspace = scene === 'drawing' ? workspaceRoot : undefined
   if (projectWorkspace) {
@@ -919,15 +931,18 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   }
   const projectDesign = projectWorkspace ? projectDesignStore(projectWorkspace, userId) : undefined
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
+  const maxContextTokens = readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens)
   const requestId = config.startupRequestId ?? randomUUID()
   const configuredInitializeMs = process.env.LOOM_DEMO_INITIALIZE_TIMEOUT_MS
   const initializeMs = configuredInitializeMs === undefined ? undefined : Number(configuredInitializeMs)
   if (initializeMs !== undefined && (!Number.isInteger(initializeMs) || initializeMs < 1 || initializeMs > 2_147_483_647)) {
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
+  const assistantDraft = designPath && assistantDrawing ? new AssistantDrawingDraft(designPath) : undefined
+  const drawingWorkspace = projectWorkspace ? new DrawingSessionWorkspace(projectWorkspace) : undefined
   const options: SessionOptions = {
     workspaceRoot,
-    outputDir: assistantDrawing ? designDirectory : dockerProfile?.outputDir,
+    outputDir: assistantDraft ? designDirectory : dockerProfile?.outputDir,
     ...targetOptions(),
     domainKnowledgeDir,
     skillsDirs,
@@ -937,8 +952,13 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       config.thinking === true
         ? '请用简体中文输出每轮的思考过程和最终回答。调用 Read 等工具前后的分析也用简体中文。代码、文件路径和工具名保留原文。'
         : undefined,
-      designPath && assistantDrawing &&
-        `<host_design>\n${JSON.stringify({ designPath })}\n</host_design>`,
+      drawingWorkspace && `<host_drawing_context>\n${JSON.stringify({
+        contextPath: drawingWorkspace.contextPath,
+        authoringPath: join(demoSkillsDir, APP_DESIGN_SKILL, 'references', 'authoring.md'),
+      })}\n</host_drawing_context>`,
+      assistantDraft &&
+        `<host_design>\n${JSON.stringify({ designPath: assistantDraft.path })}\n</host_design>`,
+      assistantCatalogPath && `<host_diagram_catalog>\n${JSON.stringify({ catalogPath: assistantCatalogPath })}\n</host_diagram_catalog>`,
     ].filter(Boolean).join('\n\n'),
     sessionId,
     userId,
@@ -949,7 +969,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       baseUrl: config.baseUrl,
       model: config.model,
       apiKey: config.apiKey,
-      maxContextTokens: readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens),
+      maxContextTokens,
       maxOutputTokens,
       thinking: config.thinking,
       requestTimeoutMs: 120_000,
@@ -971,15 +991,15 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     onEvent: forwardEventToRenderer,
   }
   const persistence = config.persistence ?? (smokeMode ? 'disabled' : 'create_or_resume')
-  if (persistence === 'resume_only' && config.sessionId === undefined) {
-    throw new Error('持久化续聊须提供 sessionId')
-  }
-  const resumed = persistence === 'resume_only'
-    ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
-    : undefined
-  const session = resumed?.session ?? await manager.replaceSession({ ...options, persistence })
-
+  let session: AgentSession | undefined
   try {
+    if (persistence === 'resume_only' && config.sessionId === undefined) {
+      throw new Error('持久化续聊须提供 sessionId')
+    }
+    const resumed = persistence === 'resume_only'
+      ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
+      : undefined
+    session = resumed?.session ?? await manager.replaceSession({ ...options, persistence })
     // A normal create_or_resume call can also open an existing journal. Explicit resume
     // already supplied this page while holding the journal lock.
     const page = resumed ?? (session.getState().persistence?.restored
@@ -991,7 +1011,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (designPath) {
       try {
         const { domainKnowledge } = sessionState
-        const knowledgeDir = domainKnowledge?.status !== 'error' ? domainKnowledge?.directory : undefined
+        const knowledgeDir = !dockerProfile && domainKnowledge?.status !== 'error' ? domainKnowledge?.directory ?? domainKnowledgeDir : undefined
         const savedDesign = projectDesign?.read().design
         const diagram = projectDesign ? savedDesign && storedDiagramFromDesign(savedDesign, knowledgeDir)
           : readWorkspaceDesign(designPath, knowledgeDir)
@@ -1013,7 +1033,8 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
       workspaceRoot: designPath ? realpathSync(workspaceRoot) : workspaceRoot,
-      allowedHostActions: knowledge.allowedHostActions, designPath, projectDesign,
+      allowedHostActions: knowledge.allowedHostActions, designPath, assistantDraft, projectDesign, drawingWorkspace,
+      knowledgeDir: !dockerProfile ? domainKnowledgeDir : undefined,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
@@ -1024,7 +1045,8 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
-    if (!quitting && manager.getSession() === session) await manager.closeSession()
+    disposeDrawingWorkspace(drawingWorkspace ?? assistantDraft)
+    if (session && !quitting && manager.getSession() === session) await manager.closeSession()
     throw err
   }
 }

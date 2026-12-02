@@ -6,6 +6,7 @@ import type { PendingInteraction, RunResult } from '../../src/types.js'
 import { APP_DESIGN_SKILL } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
 import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
+import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
 import { DrawingRun } from '../../examples/electron/drawing-run.js'
 import { assertProjectDesignIsolation, ProjectDesignStore } from '../../examples/electron/project-design.js'
 
@@ -17,6 +18,24 @@ async function withStore(test: (store: ProjectDesignStore, root: string) => void
     rmSync(root, { recursive: true, force: true })
   }
 }
+
+it('applies the catalog to directly submitted diagrams', () => withStore((_store, root) => {
+  writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
+    modules: [{ id: 'uav', name: 'UAV', skills: [] }],
+  }))
+  const data = structuredClone(mockAppDesign)
+  data.systemDesign.nodes[0].data.module = 'unlisted-module'
+  const result: RunResult = {
+    runId: 'direct-catalog', status: 'completed', text: '', data, files: [], referenceFiles: [], invokedSkills: [],
+  }
+  const complete = () => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
+    { docker: false, knowledgeDir: root })
+  expect(complete).toThrow('清单没有模组 unlisted-module')
+  delete data.systemDesign.nodes[0].data.module
+  expect(complete()).toMatchObject({ diagram: { data }, savedProject: false })
+  expect(() => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
+    { docker: false })).toThrow('无法读取模组技能清单')
+}))
 
 describe('Electron 项目设计保存', () => {
   it('拒绝漏走必经任务，修正后允许提交，校验本身不保存', () => withStore(store => {
@@ -51,6 +70,38 @@ describe('Electron 项目设计保存', () => {
     result.review[0].note = '目录中的派工能力依赖受阻'
     expect(() => store.verify(base, result, [])).not.toThrow()
     expect(store.read()).toEqual(base)
+  }))
+
+  it('按本轮清单拒绝待定和错误达成结论，缺失目标可按未达成提交', () => withStore((store, root) => {
+    writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
+      modules: [{ id: 'uav', name: 'UAV', skills: [] }],
+    }))
+    const run = new DrawingRun(store, root, readDiagramCatalog(root))
+    try {
+      run.runId = 'run-catalog'
+      const result = mockDrawingResult(run.base, false)
+      const task = result.design.workflow.nodes.find(node => node.id === 'dispatch')!
+      task.data.skillIds = ['gap.uav.inspection']
+      task.data.module = 'other-module'
+      result.design.systemDesign.nodes.push({
+        id: 'gap.uav.inspection', position: { x: 0, y: 0 },
+        data: { label: '采集巡检数据', level: 'basic', module: 'uav', capabilityGap: '清单缺少巡检采集技能' },
+      })
+      const validate = () => validateDrawingSubmission(store, {
+        projectDesign: store, drawingRun: run, allowedHostActions: new Set(),
+      }, { runId: 'run-catalog', data: result, filesCount: 0, signal: new AbortController().signal })
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('清单没有模组 other-module') })
+      task.data.module = 'uav'
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('应标为 unmet') })
+      result.review[0].status = 'pending'
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('met 或 unmet') })
+      result.review[0].status = 'unmet'
+      result.review[0].note = '清单缺少巡检采集技能'
+      expect(validate()).toEqual({ ok: true })
+      expect(run.commit(result)).toMatchObject({ revision: '1', review: [{ status: 'unmet' }] })
+    } finally {
+      run.dispose()
+    }
   }))
 
   it('允许一次交付双图并清理本轮文件', () => withStore((store, root) => {

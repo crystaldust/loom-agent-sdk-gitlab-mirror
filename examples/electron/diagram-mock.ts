@@ -85,7 +85,7 @@ function drawingTool(prefix: string, name: string, input: object) {
 export function mockDrawingTurn({ text, systemText, messages, blocks, tools, submitted, designPath, allowModelDrawing, probeProjectRoot }: {
   text: string
   systemText: string
-  messages: readonly { content: unknown }[]
+  messages: readonly { role: string; content: unknown }[]
   blocks?: readonly MockToolResult[]
   tools?: readonly { name: string }[]
   submitted: boolean
@@ -98,14 +98,27 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
   const skillResult = blocks?.find(block => block.type === 'tool_result' && block.tool_use_id?.startsWith(mockDesignSkillToolIdPrefix))
   const skillMarker = `<invoked_skill name="${APP_DESIGN_SKILL}"`
   const explicitDesign = text.includes(skillMarker)
-  const drawingRequest = explicitDesign ? text
-    : (questionResult || fileResult || submitted) ? [...messages].reverse().map(message => mockMessageText(message.content))
-      .find(message => message.includes(skillMarker)) ?? '' : ''
-  const drawingSkill = drawingRequest.split('</invoked_skill>', 1)[0]
-  const projectArgs = /\x60\x60\x60json\s*({[^\r\n]*"currentDesignPath"[^\r\n]*})/.exec(drawingSkill)?.[1]
-  const { currentDesignPath, proposalPath } = projectArgs ? JSON.parse(projectArgs) as Record<string, string> : {}
-  const changeGoal = drawingRequest.includes(mockDrawingGoalPrompt)
+  const hostContext = /<host_drawing_context>\n([^\r\n]+)\n<\/host_drawing_context>/.exec(systemText)?.[1]
+  const contextPath: string | undefined = hostContext && JSON.parse(hostContext).contextPath
   const fileStage = fileResult?.tool_use_id?.slice(mockDesignFileToolIdPrefix.length).split('_', 1)[0]
+  const drawingRequest = contextPath
+    ? text || [...messages].reverse().filter(message => message.role === 'user')
+      .map(message => mockMessageText(message.content)).find(Boolean) || ''
+    : explicitDesign ? text
+      : (questionResult || fileResult || submitted) ? [...messages].reverse().map(message => mockMessageText(message.content))
+        .find(message => message.includes(skillMarker)) ?? '' : ''
+  const drawingSkill = drawingRequest.split('</invoked_skill>', 1)[0]
+  const changeGoal = drawingRequest.includes(mockDrawingGoalPrompt)
+
+  if (contextPath && submitted) return
+  if (contextPath && !questionResult && !fileResult) {
+    return { tool: drawingTool(mockDesignFileToolIdPrefix + 'context_', 'Read', { file_path: contextPath }) }
+  }
+  if (contextPath && fileStage === 'context' && fileResult?.is_error) {
+    return { text: 'Mock 绘图无法读取本轮绘图上下文。' }
+  }
+  const { currentDesignPath, proposalPath } = contextPath
+    ? JSON.parse(readDesignJson(contextPath) ?? '{}') as Record<string, string> : {}
 
   if (allowModelDrawing && text === mockAssistantDrawingPrompt && tools?.some(tool => tool.name === 'Skill')) {
     return { tool: drawingTool(mockDesignSkillToolIdPrefix, 'Skill', { skill: APP_DESIGN_SKILL, args: '园区报修派单' }) }
@@ -117,7 +130,7 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
   if (explicitDesign && !currentDesignPath && (!designPath || !drawingSkill.includes(JSON.stringify({ designPath })))) {
     return { text: 'Mock 绘图需要宿主在 Skill 参数中提供当前设计文件路径。' }
   }
-  if (explicitDesign && text.includes(mockDrawingClarificationPrompt)) {
+  if ((fileStage === 'context' || (!contextPath && explicitDesign)) && drawingRequest.includes(mockDrawingClarificationPrompt)) {
     return { tool: drawingTool(mockDesignQuestionToolIdPrefix, 'AskUserQuestion', { questions: [{
       header: '派单方式',
       question: '报修信息完整后，应该直接派单还是先确认？',
@@ -136,22 +149,25 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
     }
   }
   if (probeProjectRoot && currentDesignPath && drawingRequest.includes(mockDrawingToolProbePrompt)) {
-    const probe = nextDrawingToolProbe(probeProjectRoot(), tools, fileStage, fileResult)
+    const probe = fileStage === 'context' ? nextDrawingToolProbe(probeProjectRoot(), tools, undefined, undefined)
+      : nextDrawingToolProbe(probeProjectRoot(), tools, fileStage, fileResult)
     if (!probe.tool) return { text: probe.text }
     const { name, input } = probe.tool
     return { tool: drawingTool(`${mockDesignFileToolIdPrefix}probe-${name}_`, name, input) }
   }
   if (submitted) return
-  if (currentDesignPath && (explicitDesign || questionResult || fileResult)) {
+  if (currentDesignPath) {
     if (fileResult?.is_error) return {}
-    if (!fileResult && !(changeGoal && questionResult)) {
+    if (fileStage === 'context' || (!fileResult && !(changeGoal && questionResult))) {
       return { tool: drawingTool(mockDesignFileToolIdPrefix + 'current_', 'Read', { file_path: currentDesignPath }) }
     }
     const version = JSON.parse(readDesignJson(currentDesignPath) ?? 'null') as ProjectDesignVersion
     if (!changeGoal) {
-      return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', {
-        data: mockDrawingResult(version, drawingRequest.includes(mockDrawingEditPrompt)),
-      }) }
+      const data = mockDrawingResult(version, drawingRequest.includes(mockDrawingEditPrompt))
+      if (drawingRequest.includes(mockDrawingFollowupPrompt)) {
+        data.design.workflow.nodes.find(node => node.id === 'collect')!.data.label = mockDrawingFollowupLabel
+      }
+      return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data }) }
     }
     const { result, proposal } = mockDrawingGoalChange(version)
     if (fileStage === 'current') {
@@ -322,12 +338,14 @@ const mockCatalogDesign: AppDesign = {
       { id: 'UAV-OBSERVE.basic.hover', position: { x: 220, y: 220 }, data: { label: '悬停', level: 'basic', module: 'example-observation' } },
       {
         id: 'gap.thermal-sensor', position: { x: 440, y: 220 },
-        data: { label: '能力缺失 · 红外测温传感', level: 'basic', capabilityGap: '目录未提供支持红外测温的硬件或技能。' },
+        data: { label: '能力缺失 · 红外测温传感', level: 'basic', capabilityGap: '目录未提供支持红外测温的硬件或技能。', module: 'example-observation' },
       },
     ],
   },
 }
 
+export const mockDrawingFollowupLabel = '收集报修信息并附现场照片'
+export const mockDrawingFollowupPrompt = '把信息采集步骤改为' + mockDrawingFollowupLabel + '。'
 export const mockAssistantDrawingPrompt = '用绘图技能生成园区报修派单双图'
 
 function mockDiagramResult(text: string): AppDesign | undefined {

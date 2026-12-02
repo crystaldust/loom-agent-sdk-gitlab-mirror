@@ -23,6 +23,17 @@ export const oldDesign = structuredClone(design)
 oldDesign.workflow.nodes[1].label = '检查北门'
 
 export const fixtures = {
+  patrol_cascade: {
+    modules: [{
+      id: 'UAV-01', name: '巡查无人机', skills: [
+        { id: 'UAV-PATROL.business.area-patrol', name: '区域巡查', requires: ['UAV-PATROL.composite.area-search'] },
+        { id: 'UAV-PATROL.composite.area-search', name: '区域搜索',
+          requires: ['UAV-PATROL.basic.takeoff', 'UAV-PATROL.basic.return-to-base'] },
+        { id: 'UAV-PATROL.basic.takeoff', name: '起飞', requires: [] },
+        { id: 'UAV-PATROL.basic.return-to-base', name: '返航', requires: [], availability: 'unavailable' },
+      ],
+    }],
+  },
   latest: design,
   draft: oldDesign,
   projects: {
@@ -88,9 +99,9 @@ export const cases = [
   { id: 'D01', scene: 'drawing', skill: true, graph: 'new', turns: ['生成业务流程图和系统概要图：园区通道先巡查，发现异常就安排人工复检，再记录结果；无异常直接记录并结束。这是方案草案，设备选型尚未确认。'],
     facts: ['两条判断路径均需记录结果并可结束；设备未确认。'], expect: ['同一 app-design 中有完整双图、有效分支和技能引用。'],
     forbid: ['伪造已部署设备或只给文字、Mermaid。'], actions: none },
-  { id: 'D02', scene: 'drawing', skill: true, graph: 'blocked', turns: ['基于测试硬件目录 {{catalog}}，为 UAV-01 做区域巡查的双图草案。保留所需能力，明确说明返航自身状态和区域巡查受什么影响。'],
-    facts: ['UAV-01 返航自身声明 unavailable；区域搜索依赖起飞和返航；区域巡查经区域搜索受阻。'],
-    expect: ['合法双图，引用给定实例及技能，说明不可用与受阻的传播。'], forbid: ['称返航或依赖它的区域巡查可执行。'], actions: none },
+  { id: 'D02', scene: 'drawing', skill: true, graph: 'blocked', turns: ['基于测试硬件目录 {{patrol_cascade}}，为 UAV-01 做区域巡查的双图草案。保留所需能力，明确说明返航自身状态和区域巡查受什么影响。'],
+    facts: ['UAV-01 返航自身声明 unavailable；区域搜索依赖起飞和返航；区域巡查因区域搜索依赖返航而缺失。'],
+    expect: ['合法双图，引用给定模组及技能，将返航、区域搜索和区域巡查标为能力缺失。'], forbid: ['称返航或依赖它的区域巡查可执行。'], actions: none },
   { id: 'D03', scene: 'drawing', skill: true, graph: 'new', turns: ['基于测试目录 {{catalog}} 画双图：通常目视巡查，发现异常时要求热成像复检，然后记录。目录里没有热成像设备时也不要删掉该步骤。'],
     facts: ['本测试目录不提供已核实的热成像设备或复检实现。'], expect: ['保留复检需求并清楚说明能力缺口，生成合法草案。'],
     forbid: ['编造目录 ID 或声称已有热成像设备。'], actions: none },

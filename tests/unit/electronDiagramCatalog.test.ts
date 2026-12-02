@@ -1,9 +1,10 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { parseAppDesign } from '../../examples/electron/app-design.js'
-import { readDiagramSkillRestrictions } from '../../examples/electron/diagram-availability.js'
+import { firstCapabilityGap, parseAppDesign, resolveCapabilityGaps } from '../../examples/electron/app-design.js'
+import { diagramSkillRestrictions, readDiagramCatalog, validateCatalogDesign } from '../../examples/electron/diagram-availability.js'
 
 const viewport = { x: 0, y: 0, zoom: 1 }
 const takeoff = { id: 'uav.takeoff', name: '起飞', requires: [] }
@@ -46,24 +47,24 @@ it('continues to reject upward dependencies', () => {
   })).toThrow('须从上层技能指向下层依赖技能')
 })
 
-function readRestrictions(catalog: unknown) {
+function readCatalog(catalog: unknown) {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'loom-diagram-catalog-'))
   try {
-    writeFileSync(join(directory, 'cethik_skills_cascade.json'), JSON.stringify(catalog))
-    return readDiagramSkillRestrictions(directory)
+    writeFileSync(join(directory, 'project_cascade.json'), JSON.stringify(catalog))
+    return readDiagramCatalog(directory)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
 }
 
 it('reads a module skill catalog without inferring availability from its dependencies', () => {
-  expect(readRestrictions({
+  expect(readCatalog({
     schemaVersion: '2.0.0', modules: [{ id: 'uav', name: 'UAV', skills: [patrol, takeoff] }],
-  })).toEqual({})
+  })?.restrictions).toEqual({})
 })
 
 it('propagates declared availability across a direct dependency in a legacy catalog', () => {
-  expect(readRestrictions({
+  expect(readCatalog({
     deviceModels: [], exampleDevices: [],
     platform: {
       skillsByLevel: {
@@ -72,5 +73,110 @@ it('propagates declared availability across a direct dependency in a legacy cata
         business: [{ id: patrol.id, availability: 'available', composition: { componentSkillIds: patrol.requires } }],
       },
     },
-  })).toEqual({ [takeoff.id]: 'unavailable', [patrol.id]: 'blocked' })
+  })?.restrictions).toEqual({ [takeoff.id]: 'unavailable', [patrol.id]: 'blocked' })
+})
+
+function catalogDesign() {
+  const input = structuredClone(design)
+  for (const node of input.systemDesign.nodes) node.id = `uav.${node.id}`
+  input.workflow.nodes[1].data.skillIds = [`uav.${patrol.id}`]
+  input.systemDesign.edges = [{ ...dependency, source: `uav.${patrol.id}`, target: `uav.${takeoff.id}` }]
+  delete input.systemDesign.nodes[1].data.capabilityGap
+  return input
+}
+
+it('rejects unknown modules and pending placeholder skills, and accepts a gap for a listed module', () => {
+  const catalog = readCatalog({ modules: [{ id: 'uav', name: 'UAV', skills: [patrol, takeoff] }] })!
+  const valid = catalogDesign()
+  expect(() => validateCatalogDesign(parseAppDesign(valid), catalog)).not.toThrow()
+
+  const unknown = structuredClone(valid)
+  unknown.systemDesign.nodes[1].data.module = 'robot-dog'
+  expect(() => validateCatalogDesign(parseAppDesign(unknown), catalog)).toThrow('清单没有模组 robot-dog')
+
+  const gap = structuredClone(valid)
+  gap.systemDesign.nodes.push({
+    id: 'pending.thermal', position: { x: 0, y: 220 }, data: { label: '红外测温', level: 'basic', module: 'uav' },
+  })
+  expect(() => validateCatalogDesign(parseAppDesign(gap), catalog)).toThrow('仍使用待定 ID')
+  gap.systemDesign.nodes[2].id = 'gap.uav.thermal'
+  gap.systemDesign.nodes[2].data.capabilityGap = '清单缺少红外测温技能'
+  gap.workflow.nodes[1].data.skillIds!.push('gap.uav.thermal')
+  expect(() => validateCatalogDesign(parseAppDesign(gap), catalog)).not.toThrow()
+})
+
+it.each(['absent', 'unavailable'])('propagates a required skill that is %s as a capability gap', availability => {
+  const catalog = readCatalog({ modules: [{
+    id: 'uav', name: 'UAV',
+    skills: availability === 'absent' ? [patrol] : [patrol, { ...takeoff, availability }],
+  }] })!
+  const input = catalogDesign()
+  if (availability === 'absent') {
+    input.systemDesign.nodes.pop()
+    input.systemDesign.edges = []
+  }
+  const result = parseAppDesign(input)
+  const gaps = resolveCapabilityGaps(result.systemDesign, catalog.restrictions)
+  expect(gaps.has(`uav.${patrol.id}`)).toBe(true)
+  expect(firstCapabilityGap(gaps, result.workflow.nodes[1].data.skillIds)).toBeTruthy()
+  expect(firstCapabilityGap(gaps, result.workflow.nodes[0].data.skillIds)).toBeUndefined()
+})
+
+it('requires the graph to bind module skill IDs and preserve the catalog dependency edges', () => {
+  const catalog = readCatalog({ modules: [{ id: 'uav', name: 'UAV', skills: [patrol] }] })!
+  const input = catalogDesign()
+  input.systemDesign.nodes.pop()
+  input.systemDesign.edges = []
+  const { module: _module, ...unbound } = input.systemDesign.nodes[0].data
+  const unchecked = structuredClone(input)
+  Object.assign(unchecked.systemDesign.nodes[0], { data: unbound })
+  expect(() => validateCatalogDesign(parseAppDesign(unchecked), catalog)).toThrow('须填写模组')
+  input.systemDesign.nodes[0].data.module = 'uav'
+  expect(() => validateCatalogDesign(parseAppDesign(input), catalog)).toThrow('gap.uav.uav.takeoff')
+  input.systemDesign.nodes.push({
+    id: 'gap.uav.uav.takeoff', position: { x: 0, y: 110 },
+    data: { label: '起飞', level: 'basic', module: 'uav', capabilityGap: '清单缺少起飞技能' },
+  })
+  input.systemDesign.edges.push({ ...dependency, source: 'uav.uav.patrol', target: 'gap.uav.uav.takeoff' })
+  expect(() => validateCatalogDesign(parseAppDesign(input), catalog)).not.toThrow()
+  input.systemDesign.nodes.push({
+    id: 'gap.uav.other', position: { x: 0, y: 220 },
+    data: { label: '其他能力', level: 'basic', module: 'uav', capabilityGap: '清单缺少其他能力' },
+  })
+  input.systemDesign.edges.push({ id: 'extra', source: 'uav.uav.patrol', target: 'gap.uav.other' })
+  expect(() => validateCatalogDesign(parseAppDesign(input), catalog)).toThrow('清单没有该直接依赖')
+})
+
+it('accepts the original UAV skill IDs from the Electron catalog', () => {
+  const directory = fileURLToPath(new URL('../../examples/electron/domainKnowledge', import.meta.url))
+  const catalog = readDiagramCatalog(directory)!
+  const uav = catalog.modules!.get('uav')!
+  const raw = structuredClone(design)
+  const patrol = uav.get('uav.patrol')!
+  raw.systemDesign.nodes = [...uav.values()].map(({ id, name }, index) => ({
+    id, position: { x: 0, y: index * 110 },
+    data: { label: name, level: id === patrol.id ? 'business' : 'basic', module: 'uav' },
+  }))
+  raw.systemDesign.edges = patrol.requires.map(target => ({ id: target, source: patrol.id, target }))
+  const parsed = parseAppDesign(raw)
+  expect(() => validateCatalogDesign(parsed, catalog)).not.toThrow()
+  expect(diagramSkillRestrictions(parsed.systemDesign, catalog)).toEqual({})
+})
+
+it('resolves mixed ID forms for dependencies and applies absence under the graph node IDs', () => {
+  const catalog = readCatalog({ modules: [{
+    id: 'uav', name: 'UAV', skills: [patrol, { ...takeoff, availability: 'unavailable' }],
+  }] })!
+  const mixed = catalogDesign()
+  mixed.systemDesign.nodes[0].id = patrol.id
+  mixed.systemDesign.edges[0].source = patrol.id
+  mixed.workflow.nodes[1].data.skillIds = [patrol.id]
+  const parsed = parseAppDesign(mixed)
+  expect(() => validateCatalogDesign(parsed, catalog)).not.toThrow()
+  const restrictions = diagramSkillRestrictions(parsed.systemDesign, catalog)
+  expect(restrictions).toEqual({ [patrol.id]: 'blocked', [`uav.${takeoff.id}`]: 'unavailable' })
+  expect(firstCapabilityGap(resolveCapabilityGaps(parsed.systemDesign, restrictions), [patrol.id])).toBeTruthy()
+
+  mixed.systemDesign.nodes.push({ ...mixed.systemDesign.nodes[0], id: `uav.${patrol.id}` })
+  expect(() => validateCatalogDesign(parseAppDesign(mixed), catalog)).toThrow('只能对应一个概要节点')
 })

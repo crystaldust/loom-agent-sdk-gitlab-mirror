@@ -3,11 +3,12 @@
  * 模型对话和成果内容都不能代替用户回执。
  */
 import type { InteractionResponse, PendingInteraction } from '@loom/agent-sdk'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { goalProposalSchema, readDesignJson, type Goal, type GoalChange, type GoalConfirmation, type ProjectDesignStore } from './project-design'
 import { writePrivateJsonFile } from './settings'
+import type { DiagramCatalog } from './diagram-availability'
 
 type Question = Extract<PendingInteraction, { kind: 'question' }>
 type DrawingQuestion = Question & {
@@ -21,6 +22,26 @@ type BoundQuestion = {
 }
 const cancelOption = '取消本次变更'
 
+/** 会话绑定固定入口，每轮提供独立的图稿基线和提议文件。 */
+export class DrawingSessionWorkspace {
+  readonly contextPath: string
+  private readonly directory: string
+
+  constructor(workspace: string) {
+    this.directory = mkdtempSync(join(realpathSync(workspace), '.loom-drawing-session-'))
+    this.contextPath = join(this.directory, 'drawing-context.json')
+  }
+
+  start(store: ProjectDesignStore, catalog: DiagramCatalog | null, previousSaveError?: string): DrawingRun {
+    if (realpathSync(this.directory) !== this.directory) throw new Error('绘图会话目录已变化')
+    return new DrawingRun(store, this.directory, catalog, { path: this.contextPath, previousSaveError })
+  }
+
+  dispose(): void {
+    rmSync(this.directory, { recursive: true, force: true })
+  }
+}
+
 export class DrawingRun {
   readonly base
   readonly currentDesignPath: string
@@ -32,13 +53,21 @@ export class DrawingRun {
   private cancelled = false
   private disposed = false
 
-  constructor(readonly store: ProjectDesignStore, workspace: string) {
+  constructor(readonly store: ProjectDesignStore, workspace: string, readonly catalog?: DiagramCatalog | null,
+    private readonly context?: { path: string; previousSaveError?: string }) {
     this.base = store.read()
     this.directory = mkdtempSync(join(workspace, '.loom-drawing-'))
     this.currentDesignPath = join(this.directory, 'current-design.json')
     this.proposalPath = join(this.directory, 'goal-proposal.json')
     try {
       writePrivateJsonFile(this.currentDesignPath, this.base)
+      if (context) writePrivateJsonFile(context.path, {
+        currentDesignPath: this.currentDesignPath,
+        proposalPath: this.proposalPath,
+        baseRevision: this.base.revision,
+        catalogPath: catalog?.path,
+        previousSaveError: context.previousSaveError,
+      })
     } catch (error) {
       this.dispose()
       throw error
@@ -110,17 +139,18 @@ export class DrawingRun {
   private assertAcceptingSubmission(): void {
     if (this.disposed) throw new Error('本轮绘图已结束')
     if (this.cancelled) throw new Error('用户已取消本轮改图，请直接回复取消结果')
+    if (this.catalog === null) throw new Error('无法读取模组技能清单，本轮无法提交双图')
   }
 
   verify(data: unknown): void {
     this.assertAcceptingSubmission()
-    this.store.verify(this.base, data, [...this.confirmations.values()])
+    this.store.verify(this.base, data, [...this.confirmations.values()], this.catalog ?? undefined)
   }
 
   /** 本轮结束时使用本轮读取的版本和已生效的用户选择保存正式成果。 */
   commit(data: unknown) {
     this.assertAcceptingSubmission()
-    return this.store.commit(this.base, data, [...this.confirmations.values()])
+    return this.store.commit(this.base, data, [...this.confirmations.values()], this.catalog ?? undefined)
   }
 
   async respond<T>(response: InteractionResponse, submit: () => Promise<T>): Promise<T> {
@@ -151,7 +181,11 @@ export class DrawingRun {
 
   dispose(): void {
     this.disposed = true
-    // 只清理由本轮创建的临时目录。正式版本由 ProjectDesignStore 单独维护。
-    rmSync(this.directory, { recursive: true, force: true })
+    // 收回本轮入口和临时文件。正式版本由 ProjectDesignStore 单独维护。
+    try {
+      if (this.context) rmSync(this.context.path, { force: true })
+    } finally {
+      rmSync(this.directory, { recursive: true, force: true })
+    }
   }
 }

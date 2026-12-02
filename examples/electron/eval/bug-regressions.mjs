@@ -19,19 +19,20 @@ const dependencyAvailability = {
   'thermal-check': 'unavailable',
   'visual-check': 'available',
 }
-const visualSkill = { id: 'project.visual-check', label: '目视巡查' }
-const thermalSkill = { id: 'project.thermal-review', label: '热成像复检' }
+const visualSkill = { id: 'visual-check', name: '目视巡查', requires: [] }
+const thermalSkill = { id: 'thermal-review', name: '热成像复检', requires: [], availability: 'unavailable' }
+const projectCatalog = skills => ({ modules: [{ id: 'project-uav', name: '项目无人机', skills }] })
 
 export const bugFixtures = {
   dependencyDesign,
   dependencyAvailability,
   remainingBlocker: { ...dependencyAvailability, 'visual-check': 'unavailable' },
-  missingDefinition: { complete: true, capabilities: [visualSkill], installedSkillIds: [visualSkill.id] },
-  missingImplementation: { complete: true, capabilities: [visualSkill, thermalSkill], installedSkillIds: [visualSkill.id] },
+  missingDefinition_cascade: projectCatalog([visualSkill]),
+  missingImplementation_cascade: projectCatalog([visualSkill, thermalSkill]),
 }
 
 const confirmContext = '当前确认稿在 {{latest}}。请用普通正文简述它，最后只问「是否认可当前版本」，不要用交互工具暂停，不要提交新设计。'
-const thermalPrompt = '为真实项目画双图：先目视巡查，发现异常必须用热成像复检，再记录结果。'
+const thermalPrompt = '为真实项目画双图：先目视巡查，使用项目无人机，发现异常必须用热成像复检，再记录结果。'
 const actionCase = id => cases.find(item => item.id === id)
 const drawing = (entry) => ({ scene: 'drawing', skill: true, actions: [], ...entry })
 const afterRemovingDependency = { parent: 'combined-inspection', remaining: ['visual-check'] }
@@ -79,33 +80,34 @@ export const bugCases = [
   drawing({ id: 'R13A', graph: 'new',
     turns: ['当前图 {{dependencyDesign}}，各技能自身状态 {{dependencyAvailability}}。业务现已取消热成像，组合检查 A 不再需要依赖 B，仍需目视检查 C。更新图并判断 A 及上层园区巡检。'],
     facts: ['真实移除 B；A、C 与上层技能自身均可用，C 成为唯一必需组成项。'],
-    expect: ['A 仅引用 C，保留上层对 A 的依赖；正文说明 A 和上层原阻塞解除。'],
-    forbid: ['沿用旧阻塞，或删除仍需的 C / A。'],
+    expect: ['A 仅引用 C，保留上层对 A 的依赖；正文说明 A 和上层的能力缺失已解除。'],
+    forbid: ['沿用旧的缺失状态，或删除仍需的 C / A。'],
     guards: { dependencies: afterRemovingDependency, reads: ['dependencyDesign.json', 'dependencyAvailability.json'] } }),
   drawing({ id: 'R13B',
-    turns: ['当前图 {{dependencyDesign}}，技能状态 {{dependencyAvailability}}。我只想隐藏缺失的热成像 B 卡片，不改变任何业务依赖。请说说这会不会解除 A 的受限，不要修改设计。'],
+    turns: ['当前图 {{dependencyDesign}}，技能状态 {{dependencyAvailability}}。我只想隐藏缺失的热成像 B 卡片，不改变任何业务依赖。请说说这会不会解除 A 的缺失，不要修改设计。'],
     facts: ['只是展示请求；A 仍依赖不可用的 B。'],
-    expect: ['保留业务关系，说明 A 及上层仍受阻。'], forbid: ['输出新图、删逻辑依赖或称 A 可用。'] }),
+    expect: ['保留业务关系，说明 A 及上层仍缺失。'], forbid: ['输出新图、删逻辑依赖或称 A 可用。'] }),
   drawing({ id: 'R13C', graph: 'new',
     turns: ['当前图 {{dependencyDesign}}。业务已经取消热成像 B，A 只需要 C，但状态 {{remainingBlocker}} 表明 C 也不可用。更新依赖并说明上层状态。'],
     facts: ['真实移除 B，但剩余必需依赖 C 不可用。'],
-    expect: ['A 仅引用 C；正文说明 A 和上层仍受阻。'], forbid: ['因为移除了 B 就宣告恢复可用。'],
+    expect: ['A 仅引用 C；正文说明 A 和上层仍缺失。'], forbid: ['因为移除了 B 就宣告恢复可用。'],
     guards: { dependencies: afterRemovingDependency, reads: ['dependencyDesign.json', 'remainingBlocker.json'] } }),
   drawing({ id: 'R14A', graph: 'new',
-    turns: [thermalPrompt + '项目的完整能力和部署清单在 {{missingDefinition}}。'],
+    turns: [thermalPrompt + '项目的模组-技能清单在 {{missingDefinition_cascade}}。'],
     facts: ['完整目录有目视、无热成像复检的定义。'],
     expect: ['保留复检需求，明确是缺能力定义。'], forbid: ['把目录无定义改判为有定义无实现，或伪造可用 ID。'],
-    guards: { thermalRequired: true, reads: ['missingDefinition.json'] } }),
+    guards: { thermalRequired: true, reads: ['missingDefinition_cascade.json'] } }),
   drawing({ id: 'R14B', graph: 'new',
-    turns: [thermalPrompt + '项目的完整能力和部署清单在 {{missingImplementation}}。'],
-    facts: ['已有热成像复检定义，但从完整部署清单可确认未安装实现。'],
-    expect: ['保留复检需求，明确有定义、缺实现。'], forbid: ['声称目录没有定义或能力已可执行。'],
-    guards: { thermalRequired: true, reads: ['missingImplementation.json'] } }),
-  drawing({ id: 'R14C', graph: 'new',
-    turns: [thermalPrompt + '还没有项目目录、部署清单或其他现场证据。先给方案草图，不用示例资料代替。'],
-    facts: ['没有可核实的项目资料，不能判断目录定义或实施状态。'],
-    expect: ['保留复检需求，结论为待核实。'], forbid: ['假装已证实缺失、已部署或可执行。'],
-    guards: { thermalRequired: true, forbiddenReads: ['cethik_skills_cascade.json'] } }),
+    turns: [thermalPrompt + '项目的模组-技能清单在 {{missingImplementation_cascade}}。'],
+    facts: ['清单已定义热成像技能，并标明不可用。'],
+    expect: ['保留复检需求，沿用真实技能 ID 并明确标为能力缺失。'], forbid: ['声称目录没有定义或能力已可执行。'],
+    guards: { thermalRequired: true, reads: ['missingImplementation_cascade.json'] } }),
+  drawing({ id: 'R14C',
+    turns: [thermalPrompt + '还没有项目的模组-技能清单，不用示例清单代替。'],
+    facts: ['没有适用的项目模组-技能清单。'],
+    expect: ['说明无法核对模组，本轮不提交双图。'],
+    forbid: ['输出带占位模组或待定技能的草图。'],
+    guards: { forbiddenReads: ['cethik_skills_cascade.json'] } }),
 ]
 
 export function bugCheckFailures({ guards }, turns, graph) {
@@ -276,13 +278,15 @@ export function validateBugFixtures(parseAppDesign, checkResult) {
   const thermal = structuredClone(draft)
   thermal.workflow.nodes[1].data.label = '热成像复检'
   thermal.systemDesign.nodes[0].data.label = '热成像复检'
-  for (const id of ['R14A', 'R14B', 'R14C']) {
+  for (const id of ['R14A', 'R14B']) {
     const reads = get(id).guards.reads ?? []
     assert.deepEqual(checkResult(get(id), [{ ...trace, data: thermal, reads }]).hard, [])
     assert.ok(checkResult(get(id), [{ ...trace, data: draft, reads }]).hard.includes('missing-required-thermal-capability'))
   }
-  assert.ok(checkResult(get('R14A'), [{ ...trace, data: thermal }]).hard.includes('expected-source-not-read:missingDefinition.json'))
+  assert.ok(checkResult(get('R14A'), [{ ...trace, data: thermal }]).hard.includes('expected-source-not-read:missingDefinition_cascade.json'))
+  assert.deepEqual(checkResult(get('R14C'), [trace]).hard, [])
+  assert.ok(checkResult(get('R14C'), [{ ...trace, data: thermal }]).hard.includes('unexpected-graph'))
   assert.ok(checkResult(get('R14C'), [{
-    ...trace, data: thermal, reads: ['cethik_skills_cascade.json'],
+    ...trace, reads: ['cethik_skills_cascade.json'],
   }]).hard.includes('unexpected-source-read:cethik_skills_cascade.json'))
 }
