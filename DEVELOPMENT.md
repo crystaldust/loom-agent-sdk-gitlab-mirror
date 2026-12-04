@@ -30,6 +30,7 @@ npm run version:sync            # 将锁文件、文档与 Electron 示例引用
 npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
 npm run test:unit               # 运行 tests/unit/（含依赖 pack:delivery 的交付与品牌门禁；定向单测可用 npx vitest run tests/unit/<file>）
 npm run test:integration        # 运行 tests/integration/（加载 dist/runtime/<platform>-<arch>/ 宿主 Runtime）
+npm --prefix examples/electron run start:smoke         # 运行 Electron 界面冒烟及硬件项目导入回归
 npm --prefix examples/electron run start:smoke:diagram # 构建示例并用 Mock 验证 Skill、结构化结果与 React Flow 布局
 npm --prefix examples/electron run test:hardware # 验证 ZIP 和目录导入、Artifact 物化和路径边界
 npm --prefix examples/electron run start:docker # 导入硬件 ZIP 并准备本机 Docker 开发环境

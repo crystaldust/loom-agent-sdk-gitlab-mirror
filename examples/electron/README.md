@@ -83,6 +83,7 @@ npm run start:smoke
 - 验证应用设计 Skill 的结构化结果、两张图的切换、纵向和横向布局，以及样例流程的无重叠和连线避让。
 - 验证不同账户各自保存双图、同一账户的新会话和续聊复用双图，以及旧绘图会话的恢复。
 - 验证宿主动作的空白表单、上下文预填、对象定位、示意弹窗、批量提交和历史恢复，以及忽略无效动作。
+- 界面冒烟通过后，使用临时 Bundle 验证硬件项目导入、Artifact 挂载目标和构建输出目录保护。
 
 ### 4. 导入硬件项目并准备 Docker
 
@@ -98,7 +99,7 @@ npm run start:docker
 
 - Compose 镜像开发模式从单一服务读取镜像，并使用 Demo 的安全启动参数。原 Compose 的服务编排、特权、设备和额外挂载由项目平台管理，已准备的容器可按下一节接入。
 - Docker Run Profile 声明 `runtime.kind: container`，直接指定镜像、容器工作区、网络、IPC、环境变量和初始命令。Demo 管理工作区、Bundle、SDK 挂载和非 root 执行用户。非空 `container.mounts` 和 Artifact 的 `copy` 模式使用项目平台准备容器。
-- Demo 保留每个 Artifact 在 Profile 中显式声明的只读目标，同时把同一安装树只读挂到同一个容器工作区的 installRoot 相对位置。示例中 /opt/agent_platform 与 /workspace/install 指向同一安装树。两个规则指向同一目标时只挂一次。工作区内的子挂载会遮蔽该位置原有的容器视图，宿主工作副本保留，安装树路径不可用作可写构建输出。
+- Demo 按 Profile 中 Artifact 的 `target` 只读挂载预制件。归档清单的 `installRoot` 用于定位归档内的安装树。要将同一安装树额外挂到工作区，在该 Artifact 条目中显式填写容器绝对路径 `workspace_target`，例如 `/workspace/vendor/nav`。两个目标相同时只挂一次。工作区根目录、Agent 初始工作目录和 Profile 构建目录下的 `build`、`install`、`log` 留给可写输出。依赖旧版自动工作区别名的 Profile 需声明新目标，并同步更新启动脚本的路径引用。
 - v1.2.0 制品检查 ROS 发行版和清单声明的 setup 文件。v1.2.1 的业务环境从 Profile 或调用平台声明。两种版本都校验所选制品摘要，并保留普通文件的执行位。
 
 项目数据存在 Electron 用户数据目录下的 hardware-projects。目录导入会复制 Bundle、开发提示和验证说明，跳过外层其他文件。重启 Demo 会恢复上次选择的项目和 Profile，选中相同 User ID 即可在准备 Docker 前查看历史并预览消息。继续对话或删除历史前，请先准备 Docker。旧版升级后首次打开时，重新导入相同内容并选择同一 Profile 即可复用原工作区和会话历史。不同 Profile 分别使用独立的工作副本。退出 Demo 后，其容器可供下次复用。要换项目，重新启动 Demo 后选择另一个 ZIP、目录或 Profile。

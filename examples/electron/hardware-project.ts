@@ -61,7 +61,8 @@ const profileSchema = z.strictObject({
   build: operationSchema.optional(),
   startup: startupSchema.optional(),
   artifacts: z.array(z.strictObject({
-    id: qywxId, target: containerPath, delivery: z.enum(['mount', 'copy']), read_only: z.literal(true).default(true),
+    id: qywxId, target: containerPath, workspace_target: containerPath.optional(),
+    delivery: z.enum(['mount', 'copy']), read_only: z.literal(true).default(true),
   })).default([]),
 })
 const composeSchema = z.object({ services: z.record(text, z.object({ image: imageName })) })
@@ -417,9 +418,11 @@ async function resolveHardwareProject(
   }
   const skillsDirs = await readDevelopmentSkills(qywxDir, domainKnowledgeDir)
 
+  const buildOutputs = [...new Set([workspaceRoot, workingDirectory, operations.build?.workdir ?? workspaceRoot])]
+    .flatMap(workdir => ['build', 'install', 'log'].map(name => posix.join(workdir, name)))
   const artifacts: HardwareProject['artifacts'] = []
   const artifactInputs: HardwareProject['artifactInputs'] = []
-  for (const { id: artifactId, target, delivery } of declaredArtifacts) {
+  for (const { id: artifactId, target, workspace_target: workspaceTarget, delivery } of declaredArtifacts) {
     const record = release.artifacts.find(artifact => artifact.id === artifactId)
     if (!record || artifactInputs.some(input => input.artifact.id === artifactId)) {
       throw new Error(`Artifact 清单缺失或 Profile 重复选择制品：${artifactId}`)
@@ -427,10 +430,14 @@ async function resolveHardwareProject(
     if (delivery === 'copy') {
       throw new Error(`Demo 暂不支持 Artifact delivery: copy：${artifactId}`)
     }
+    if (workspaceTarget && !isWithin(workspaceRoot, workspaceTarget)) {
+      throw new Error(`Artifact ${artifactId} 的 workspace_target 必须在工作区内：${workspaceTarget}`)
+    }
     const input = await readArtifact(bundle, record.manifest, artifactId, sdk.apiVersion)
     const installPath = join(root, input.directory, input.install)
-    for (const destination of new Set([target, posix.join(workspaceRoot, input.install)])) {
-      addArtifactMount(installPath, destination, input)
+    addArtifactMount(installPath, target, input)
+    if (workspaceTarget && workspaceTarget !== target) {
+      addArtifactMount(installPath, workspaceTarget, input)
     }
     if (stage) await materializeArtifact(stage, input)
     artifactInputs.push(stage ? {
@@ -463,7 +470,7 @@ async function resolveHardwareProject(
     const reserved = [
       '/opt/loom', '/opt/ros', '/var/loom-home/.loom', HARDWARE_BUNDLE_MOUNT,
       posix.join(workingDirectory, '.qywx'), posix.join(workspaceRoot, 'delivery'),
-      posix.join(workspaceRoot, 'log', 'ros'), ...artifacts.map(artifact => artifact.target),
+      ...buildOutputs, ...artifacts.map(artifact => artifact.target),
     ]
     const overlap = reserved.find(path => isWithin(path, target) || isWithin(target, path))
     if (overlap || isWithin(target, workspaceRoot) || isWithin(target, workingDirectory)) {
