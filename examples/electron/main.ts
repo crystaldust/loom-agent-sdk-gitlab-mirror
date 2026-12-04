@@ -48,6 +48,7 @@ import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-do
 export type DemoAgentEvent = AgentEvent & {
   toolActivities?: ToolActivity[]
   diagram?: StoredDiagram
+  savedProject?: boolean
   diagramError?: string
   hostActions?: HostActionResult
   executionBudgetMessage?: string
@@ -558,23 +559,33 @@ function projectDesignRoot(): string {
   return join(realpathSync(app.getPath('userData')), 'project-designs')
 }
 
-async function openProjectDesignStore(userId: string | undefined, allowDraftImport: boolean): Promise<ProjectDesignStore> {
-  const root = projectDesignRoot()
+async function openProjectDesignStore(
+  root: string, userId: string | undefined, allowDraftImport: boolean,
+): Promise<{ store: ProjectDesignStore; warning?: string }> {
   const accountKey = accountDirectoryName(userId)
   const directory = join(root, accountKey)
-  const oldWorkspace = join(realpathSync(app.getPath('userData')), 'drawing-workspaces', accountKey)
+  const oldWorkspace = join(dirname(root), 'drawing-workspaces', accountKey)
+  const legacyDirectory = legacyProjectDesignDirectory(root, oldWorkspace, userId)
   const store = new ProjectDesignStore(directory)
-  store.migrate(legacyProjectDesignDirectory(root, oldWorkspace, userId))
-  if (existsSync(store.path) || !allowDraftImport || !mainWindow) return store
+  try {
+    store.migrate(legacyDirectory)
+  } catch (error) {
+    return { store, warning: error instanceof Error ? error.message : String(error) }
+  }
+  if (existsSync(store.path) || !allowDraftImport || !mainWindow) return { store }
 
   let draft
-  try {
-    draft = readLegacyDesignDraft(join(oldWorkspace, 'app-design.json'))
-  } catch {
-    // 旧稿不可用时仍允许聊天和创建新图。
-    console.warn('ELECTRON_LEGACY_DRAWING_UNAVAILABLE')
+  let warning: string | undefined
+  // 旧版助手在哈希目录保存图稿，工作区中的迁移来源仍保留。
+  for (const source of [legacyDirectory, oldWorkspace]) {
+    try {
+      draft = readLegacyDesignDraft(join(source, 'app-design.json'))
+      if (draft) break
+    } catch (error) {
+      warning ??= `旧账户图稿无法读取，原文件已保留。${error instanceof Error ? error.message : String(error)}`
+    }
   }
-  if (!draft?.design) return store
+  if (!draft?.design) return { store, warning }
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'question',
     message: '是否从此账户的旧图稿开始？',
@@ -583,7 +594,11 @@ async function openProjectDesignStore(userId: string | undefined, allowDraftImpo
     defaultId: 1,
     cancelId: 1,
   })
-  return response === 0 ? new ProjectDesignStore(directory, draft) : store
+  return { store: response === 0 ? new ProjectDesignStore(directory, draft) : store, warning }
+}
+
+function setAccountDesignCard(history: Map<string, ChatRecord>, diagram: StoredDiagram): void {
+  history.set('design-workspace', { id: 'design-workspace', role: 'system', text: '', runId: 'workspace', diagram })
 }
 
 function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>): RunInput {
@@ -690,6 +705,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
     else liveChat.runBudget?.resume()
   }
   let diagram: StoredDiagram | undefined
+  let savedProject = false
   let diagramError: string | undefined
   let hostActions: HostActionResult | undefined
   for (const toolActivity of toolActivities ?? []) {
@@ -755,8 +771,12 @@ function forwardEventToRenderer(event: AgentEvent): void {
             resultHistory.save(event.sessionId, liveChat.userId, event.runId, { hostActions })
           }
         } else if (drawing) {
-          if (drawing.savedProject) liveChat.drawingError = undefined
           diagram = drawing.diagram
+          savedProject = drawing.savedProject
+          if (savedProject) {
+            liveChat.drawingError = undefined
+            setAccountDesignCard(liveChat.history, diagram)
+          }
           const id = `design-${event.runId}`
           liveChat.history.set(id, { id, role: 'system', text: '', runId: event.runId, diagram })
           if (state.persistence.mode !== 'disabled') resultHistory.save(event.sessionId, liveChat.userId, event.runId, diagram)
@@ -790,7 +810,8 @@ function forwardEventToRenderer(event: AgentEvent): void {
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
     const uiEvent: DemoAgentEvent = toolActivities || diagram || diagramError || hostActions || executionBudgetMessage
-      ? { ...uiSource, toolActivities, diagram, diagramError, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
+      ? { ...uiSource, toolActivities, diagram, ...(savedProject && { savedProject }), diagramError, hostActions,
+        ...(executionBudgetMessage && { executionBudgetMessage }) }
       : uiSource
     mainWindow.webContents.send('agent:event', uiEvent)
   }
@@ -923,17 +944,29 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const configuredSkills = hardwareImportMode ? dockerProfile?.skillsDirs
     : scene === 'drawing' ? [demoSkillsDir] : config.skillsDirs ?? dockerProfile?.skillsDirs
   const skillsDirs = configuredSkills?.length ? configuredSkills : undefined
-  const initialSkills = skillsDirs ? await listSkills({ skillsDirs, ...targetOptions(), signal: startupShutdown.signal }) : undefined
-  const drawingEnabled = scene === 'drawing' || (scene === 'assistant'
-    && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL))
   const configuredWorkspace = dockerProfile?.workspaceRoot ?? config.workspaceRoot
-  if (drawingEnabled) {
-    assertProjectDesignIsolation(projectDesignRoot(), [
+  const designRoot = dockerMode ? undefined : projectDesignRoot()
+  const checkedToolRoots = designRoot
+    ? assertProjectDesignIsolation(designRoot, [
       ...(scene === 'assistant' ? [configuredWorkspace] : []),
       ...(skillsDirs ?? []), ...(domainKnowledgeDir ? [domainKnowledgeDir] : []),
     ])
+    : undefined
+  const sessionToolPath = (path: string) => {
+    if (!checkedToolRoots) return path
+    const checked = checkedToolRoots.get(path)
+    if (!checked) throw new Error(`绘图工具目录未经校验：${path}`)
+    return checked.sessionPath
   }
-  const projectDesign = !dockerMode ? await openProjectDesignStore(userId, Boolean(drawingEnabled)) : undefined
+  const effectiveSkillsDirs = skillsDirs?.map(sessionToolPath)
+  const effectiveKnowledgeDir = domainKnowledgeDir && sessionToolPath(domainKnowledgeDir)
+  const initialSkills = effectiveSkillsDirs
+    ? await listSkills({ skillsDirs: effectiveSkillsDirs, ...targetOptions(), signal: startupShutdown.signal })
+    : undefined
+  const drawingEnabled = scene === 'drawing' || (scene === 'assistant'
+    && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL))
+  const openedDesign = designRoot ? await openProjectDesignStore(designRoot, userId, Boolean(drawingEnabled)) : undefined
+  const projectDesign = openedDesign?.store
   const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
   const maxContextTokens = readMaxContextTokens(config.maxContextTokens ?? defaultMaxContextTokens, maxOutputTokens)
   const requestId = config.startupRequestId ?? randomUUID()
@@ -945,19 +978,20 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   let drawingWorkspace: DrawingSessionWorkspace | undefined
   let session: AgentSession | undefined
   try {
-    if (drawingEnabled) {
+    if (drawingEnabled && designRoot && checkedToolRoots) {
       drawingWorkspace = new DrawingSessionWorkspace(
         app.getPath('temp'), join(demoSkillsDir, APP_DESIGN_SKILL, 'references', 'authoring.md'),
       )
-      assertProjectDesignIsolation(projectDesignRoot(), [drawingWorkspace.directory])
+      const directory = drawingWorkspace.directory
+      checkedToolRoots.set(directory, { sessionPath: directory, realPath: directory })
     }
     const workspaceRoot = scene === 'drawing' && drawingWorkspace ? drawingWorkspace.directory : configuredWorkspace
     const options: SessionOptions = {
-      workspaceRoot,
+      workspaceRoot: sessionToolPath(workspaceRoot),
       outputDir: scene === 'assistant' ? drawingWorkspace?.directory : dockerProfile?.outputDir,
       ...targetOptions(),
-      domainKnowledgeDir,
-      skillsDirs,
+      domainKnowledgeDir: effectiveKnowledgeDir,
+      skillsDirs: effectiveSkillsDirs,
       instructions: [
         knowledge.instructions,
         config.instructions?.trim(),
@@ -1002,6 +1036,13 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (persistence === 'resume_only' && config.sessionId === undefined) {
       throw new Error('持久化续聊须提供 sessionId')
     }
+    if (designRoot && checkedToolRoots) {
+      // 技能扫描和迁移确认可能等待用户，启动前复核实际传入 SDK 的目录。
+      const expectedRoots = new Map([...checkedToolRoots.values()].map(({ sessionPath, realPath }) => [sessionPath, realPath]))
+      for (const [path, { realPath }] of assertProjectDesignIsolation(designRoot, [...expectedRoots.keys()])) {
+        if (realPath !== expectedRoots.get(path)) throw new Error(`绘图工具目录已变化：${path}`)
+      }
+    }
     const resumed = persistence === 'resume_only'
       ? await manager.resumeSession({ ...options, sessionId: sessionId!, historyLimitTurns: 50 })
       : undefined
@@ -1014,13 +1055,13 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     if (quitting || manager.getSession() !== session) throw new Error('会话配置已失效')
     const sessionState = session.getState()
     const history = historyRecords(resultHistory.withResults(session.sessionId, userId, page.turns))
-    if (projectDesign) {
+    if (openedDesign?.warning) {
+      const id = 'design-migration-warning'
+      history.set(id, { id, role: 'system', text: openedDesign.warning })
+    } else if (projectDesign) {
       try {
         const design = projectDesign.readSaved()?.design
-        if (design) {
-          const diagram = storedDiagramFromDesign(design, drawingCatalogDirectory())
-          history.set('design-workspace', { id: 'design-workspace', role: 'system', text: '', runId: 'workspace', diagram })
-        }
+        if (design) setAccountDesignCard(history, storedDiagramFromDesign(design, drawingCatalogDirectory()))
       } catch (error) {
         const text = `读取账户设计失败：${error instanceof Error ? error.message : String(error)}`
         history.set('design-workspace-error', { id: 'design-workspace-error', role: 'system', text })
@@ -1038,7 +1079,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
       allowedHostActions: knowledge.allowedHostActions, projectDesign, drawingWorkspace,
-      knowledgeDir: !dockerProfile ? domainKnowledgeDir : undefined,
+      knowledgeDir: !dockerProfile ? effectiveKnowledgeDir : undefined,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),

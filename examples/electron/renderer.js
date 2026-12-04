@@ -333,12 +333,11 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     return true
   }
 
-  function appendDesignCard(container, runId, { data, skillRestrictions }) {
-    const id = `design-${runId}`
+  function appendDesignCard(container, id, { data, skillRestrictions }) {
     if (messageNodes.has(id)) return false
     const sessionId = activeSessionId
     const userId = activeUserId ?? undefined
-    const loadCurrent = !previewState && sessionId && (activeScene === 'drawing' || activeScene === 'assistant')
+    const loadCurrent = id === 'design-workspace' && !previewState && sessionId
       ? () => window.agentChat.readAccountDesign({ sessionId, userId })
       : undefined
     const card = window.appDiagram.resultCard(data, skillRestrictions, loadCurrent)
@@ -484,7 +483,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           appended += 1
         }
       }
-      if (turn.diagram && appendDesignCard(fragment, turn.runId, turn.diagram)) appended += 1
+      if (turn.diagram && appendDesignCard(fragment, `design-${turn.runId}`, turn.diagram)) appended += 1
       if (appendHostActions(fragment, turn.runId, turn.hostActions)) appended += 1
     }
     return { fragment, appended }
@@ -645,7 +644,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       }
       for (const item of history) {
         if (item.toolActivity) renderToolActivity(item.toolActivity, item.runId)
-        else if (item.diagram) appendDesignCard(messagesEl, item.runId, item.diagram)
+        else if (item.diagram) appendDesignCard(messagesEl, item.id, item.diagram)
         else if (item.hostActions) appendHostActions(messagesEl, item.runId, item.hostActions)
         else if (item.role === 'thinking') {
           renderThinkingBlock(item.runId, item.id, item.text, item.status === 'completed', {
@@ -1521,7 +1520,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           } else if (isHostActionData(ev.result.data)) {
             if (appendHostActions(messagesEl, ev.runId, ev.hostActions)) scrollToBottom()
           } else if (ev.diagram) {
-            if (appendDesignCard(messagesEl, ev.runId, ev.diagram)) scrollToBottom()
+            if (ev.savedProject) appendDesignCard(messagesEl, 'design-workspace', ev.diagram)
+            if (appendDesignCard(messagesEl, `design-${ev.runId}`, ev.diagram)) scrollToBottom()
           } else if (ev.diagramError) {
             appendMessage(`design-error-${ev.runId}`, 'system', ev.diagramError)
           } else if (ev.result.data !== undefined || ev.result.files.length > 0) {

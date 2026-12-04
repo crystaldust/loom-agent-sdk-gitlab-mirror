@@ -243,6 +243,32 @@ describe('Electron 项目设计保存', () => {
     expect(existsSync(join(root, 'versions', '1.json'))).toBe(true)
   }))
 
+  it('迁移失败时禁止从空基线保存，迁移成功后接续旧版本', () => withStore((store, root) => {
+    const empty = store.read()
+    const submission = mockDrawingResult(empty, false)
+    const legacyDirectory = join(root, 'versions')
+    const legacyFile = join(legacyDirectory, '7.json')
+    mkdirSync(legacyDirectory)
+    writeFileSync(legacyFile, '{')
+
+    expect(() => store.migrate(legacyDirectory)).toThrow()
+    expect(() => store.read()).toThrow(/旧账户设计无法迁移/)
+    expect(() => store.verify(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
+    expect(() => store.commit(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
+    expect(existsSync(store.path)).toBe(false)
+    expect(readFileSync(legacyFile, 'utf8')).toBe('{')
+
+    const { design, goals, review } = submission
+    const recovered = JSON.stringify({ revision: '7', design, goals, review, confirmations: [] })
+    writeFileSync(legacyFile, recovered)
+    store.migrate(legacyDirectory)
+
+    const base = store.read()
+    expect(base).toMatchObject({ revision: '7', design, goals, review })
+    expect(store.commit(base, mockDrawingResult(base, false), []).revision).toBe('8')
+    expect(readFileSync(legacyFile, 'utf8')).toBe(recovered)
+  }))
+
   it('以工作区旧图为起点，拒绝另一会话重复提交同一版本', () => withStore((store, root) => {
     const legacyPath = join(root, 'app-design.json')
     writeFileSync(legacyPath, JSON.stringify(mockAppDesign))
@@ -264,5 +290,8 @@ describe('Electron 项目设计保存', () => {
     mkdirSync(workspace)
     expect(() => assertProjectDesignIsolation(join(root, 'versions'), [root])).toThrow(/重合/)
     expect(() => assertProjectDesignIsolation(join(root, 'versions'), [workspace])).not.toThrow()
+    const file = join(root, 'not-a-directory')
+    writeFileSync(file, '')
+    expect(() => assertProjectDesignIsolation(join(root, 'versions'), [file])).toThrow(/路径必须指向目录/)
   }))
 })

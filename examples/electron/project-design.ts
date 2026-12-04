@@ -86,24 +86,37 @@ function within(root: string, target: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-/** 正式存储不能落在绘图 Runtime 自动放行的任何根目录内。 */
-export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[]): void {
+type CheckedToolRoot = {
+  realPath: string
+  sessionPath: string
+}
+
+/** 固定已校验的真实目录，并记录 SDK 启动用的路径。 */
+export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[]): Map<string, CheckedToolRoot> {
   const existing = lstatSync(storeRoot, { throwIfNoEntry: false })
   if (existing && (!existing.isDirectory() || realpathSync(storeRoot) !== storeRoot)) {
     throw new Error('正式设计存储目录已变化')
   }
-  for (const root of toolRoots) {
+  const windows = process.platform === 'win32'
+  return new Map(toolRoots.map(root => {
     const literal = resolve(root)
-    let real = literal
-    try {
-      real = realpathSync(literal)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    if (windows && [root, literal].some(path => /^[\\/]{2}/.test(path.trim()))) {
+      throw new Error('Windows 本机会话的工具目录须使用本地路径')
     }
-    if ([literal, real].some(path => within(path, storeRoot) || within(storeRoot, path))) {
+    let realPath: string
+    try {
+      realPath = realpathSync(literal)
+      if (!lstatSync(realPath).isDirectory()) throw new Error('路径必须指向目录')
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(`无法校验绘图工具目录 ${root}：${detail}`, { cause: error })
+    }
+    if ([literal, realPath].some(path => within(path, storeRoot) || within(storeRoot, path))) {
       throw new Error('绘图工具目录与正式设计存储重合，请选择项目专用工作区')
     }
-  }
+    // Windows SDK 验证原路径，拒绝符号链接、junction 和设备路径。
+    return [root, { realPath, sessionPath: windows ? root : realPath }]
+  }))
 }
 
 /** 读取交互提议和项目版本时拒绝链接、特殊文件及超大输入。 */
@@ -247,12 +260,13 @@ function checkedDesignFile(design: AppDesign, project: z.infer<typeof projectMet
 /** 旧文件只有经用户确认才可作为首次结构化提交的输入。 */
 export function readLegacyDesignDraft(path: string): ProjectDesignVersion | undefined {
   const raw = readDesignJson(path)
-  if (raw === undefined) return
+  if (raw === undefined || raw.trim() === 'null') return
   return { revision: `legacy:${hash(raw)}`, design: parseAppDesign(JSON.parse(raw)), goals: [], review: [] }
 }
 
 export class ProjectDesignStore {
   readonly path: string
+  private migrationFailure?: Error
 
   constructor(private readonly directory: string, private initialDraft?: ProjectDesignVersion) {
     this.path = join(directory, 'app-design.json')
@@ -260,6 +274,17 @@ export class ProjectDesignStore {
 
   /** 将旧账户正式版本迁入单文件存储。旧目录只读。 */
   migrate(legacyDirectory: string): void {
+    try {
+      this.migrateSavedVersion(legacyDirectory)
+      this.migrationFailure = undefined
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.migrationFailure = new Error(`旧账户设计无法迁移，原文件已保留。${detail}`, { cause: error })
+      throw this.migrationFailure
+    }
+  }
+
+  private migrateSavedVersion(legacyDirectory: string): void {
     if (readDesignJson(this.path) !== undefined) return
     const previous = lstatSync(legacyDirectory, { throwIfNoEntry: false })
     if (!previous) return
@@ -278,6 +303,7 @@ export class ProjectDesignStore {
   }
 
   readSaved(): ProjectDesignVersion | undefined {
+    if (this.migrationFailure) throw this.migrationFailure
     const raw = readDesignJson(this.path)
     if (raw === undefined) return
     const { project, ...design } = JSON.parse(raw)

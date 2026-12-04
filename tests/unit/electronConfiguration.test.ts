@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -51,6 +51,8 @@ async function fixture(
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
   const exampleDistDir = join(dir, 'dist')
+  const workspaceRoot = join(dir, 'workspace')
+  mkdirSync(workspaceRoot)
   mkdirSync(join(dir, 'skills'))
   const authoring = join('skills', appDesign.APP_DESIGN_SKILL, 'references', 'authoring.md')
   mkdirSync(join(dir, dirname(authoring)), { recursive: true })
@@ -235,7 +237,7 @@ async function fixture(
   }
   const trustedEvent = await launch()
   const configure = (model: string, options: Record<string, unknown> = {}) => handlers.get('agent:configure')!(trustedEvent, {
-    baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: dir, ...options,
+    baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot, ...options,
   })
   return {
     dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
@@ -423,7 +425,9 @@ describe('Electron configuration persistence', () => {
       await f.save({ domainKnowledgeDir: legacy })
       expect((await f.bootstrap()).defaults.domainKnowledgeDir).toBe(domainKnowledgeDir)
       await f.configure('fixture', { domainKnowledgeDir: legacy })
-      expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ domainKnowledgeDir }))
+      expect(f.create).toHaveBeenCalledWith(expect.objectContaining({
+        domainKnowledgeDir: process.platform === 'win32' ? domainKnowledgeDir : realpathSync(domainKnowledgeDir),
+      }))
     } finally {
       f.cleanup()
     }
@@ -694,6 +698,198 @@ describe('Electron configuration persistence', () => {
   })
 })
 
+it.each(['workspaceRoot', 'domainKnowledgeDir', 'skillsDirs'])(
+  'keeps the account design store outside an ordinary assistant’s %s',
+  async field => {
+    const f = await fixture(async () => ({ getState: () => ({ lifecycle: 'ready' }), dispose: async () => {} }))
+    try {
+      await expect(f.configure('fixture', { [field]: field === 'skillsDirs' ? [f.dir] : f.dir }))
+        .rejects.toThrow(/正式设计存储重合/)
+      expect(f.create).not.toHaveBeenCalled()
+      expect(f.listSkills).not.toHaveBeenCalled()
+    } finally {
+      f.cleanup()
+    }
+  },
+)
+
+it.each(['workspaceRoot', 'domainKnowledgeDir', 'skillsDirs'])(
+  'rejects an unavailable %s before starting the local session',
+  async field => {
+    const f = await fixture(async () => ({ getState: () => ({ lifecycle: 'ready' }), dispose: async () => {} }))
+    try {
+      const missing = join(f.dir, 'missing-tool-directory')
+      await expect(f.configure('fixture', { [field]: field === 'skillsDirs' ? [missing] : missing }))
+        .rejects.toThrow(/无法校验绘图工具目录/)
+      expect(f.listSkills).not.toHaveBeenCalled()
+      expect(f.create).not.toHaveBeenCalled()
+    } finally {
+      f.cleanup()
+    }
+  },
+)
+
+it.skipIf(process.platform === 'win32')('uses the checked workspace when an alias changes during startup', async () => {
+  const f = await fixture(async () => ({ getState: () => ({ lifecycle: 'ready' }), dispose: async () => {} }))
+  try {
+    const original = join(f.dir, 'workspace')
+    const replacement = join(f.dir, 'another-workspace')
+    const alias = join(f.dir, 'workspace-alias')
+    mkdirSync(replacement)
+    symlinkSync(original, alias, 'dir')
+    const scan = f.listSkills.getMockImplementation()!
+    f.listSkills.mockImplementationOnce(async options => {
+      unlinkSync(alias)
+      symlinkSync(replacement, alias, 'dir')
+      return scan(options)
+    })
+
+    await f.configure('fixture', { workspaceRoot: alias, skillsDirs: [join(f.dir, 'skills')] })
+    expect(realpathSync(alias)).toBe(realpathSync(replacement))
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ workspaceRoot: realpathSync(original) }))
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('rechecks the authorized workspace after the skill scan', async () => {
+  const f = await fixture(async () => ({ getState: () => ({ lifecycle: 'ready' }), dispose: async () => {} }))
+  try {
+    const workspace = join(f.dir, 'workspace')
+    const scan = f.listSkills.getMockImplementation()!
+    f.listSkills.mockImplementationOnce(async options => {
+      renameSync(workspace, join(f.dir, 'moved-workspace'))
+      return scan(options)
+    })
+
+    await expect(f.configure('fixture', { workspaceRoot: workspace, skillsDirs: [join(f.dir, 'skills')] }))
+      .rejects.toThrow(/无法校验绘图工具目录/)
+    expect(f.listSkills).toHaveBeenCalledOnce()
+    expect(f.create).not.toHaveBeenCalled()
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('keeps chat and history available while a corrupt old formal version blocks drawing', async () => {
+  const send = vi.fn(async (_input: RunInput) => ({ runId: 'chat-after-migration' }))
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    const sessionId = options.sessionId ?? 'chat'
+    return {
+      sessionId, send,
+      getState: () => ({ lifecycle: 'ready', sessionId, sessionInstanceId: sessionId }),
+      dispose: async () => options.onEvent({
+        sessionId, sessionInstanceId: sessionId, sequence: 1, timestamp: Date.now(),
+        type: 'session.state', state: 'closed',
+      }),
+    }
+  })
+  try {
+    const userId = 'migration-warning'
+    const accountKey = accountDirectoryName(userId)
+    const root = realpathSync(f.dir)
+    const designs = join(root, 'project-designs')
+    const oldWorkspace = join(root, 'drawing-workspaces', accountKey)
+    const versions = projectDesign.legacyProjectDesignDirectory(designs, oldWorkspace, userId)
+    const oldVersion = join(versions, '1.json')
+    mkdirSync(versions, { recursive: true })
+    writeFileSync(oldVersion, '{')
+
+    f.listSkills.mockResolvedValue({
+      status: 'loaded', directories: [], skills: [{
+        name: appDesign.APP_DESIGN_SKILL, description: '', skillDir: '', skillFile: '',
+        userInvocable: true, disableModelInvocation: false,
+      }], warnings: [], totalSkills: 1, truncated: false,
+    })
+    const { history, sessionState } = await f.configure('fixture', {
+      userId, sessionId: 'chat', persistence: 'resume_only', skillsDirs: [join(f.dir, 'skills')],
+    })
+    expect(history).toContainEqual(expect.objectContaining({ role: 'system', text: expect.stringContaining('旧账户设计无法迁移') }))
+    expect(history).toContainEqual(expect.objectContaining({ id: 'm-1', text: 'hello history' }))
+    const sendMessage = f.handlers.get('agent:send')!
+    await expect(sendMessage(f.trustedEvent, { text: '改图', skill: appDesign.APP_DESIGN_SKILL }))
+      .rejects.toThrow(/旧账户设计无法迁移/)
+    const readDesign = f.handlers.get('agent:readAccountDesign')!
+    expect(() => readDesign(f.trustedEvent, { sessionId: sessionState.sessionId, userId }))
+      .toThrow(/旧账户设计无法迁移/)
+    await expect(sendMessage(f.trustedEvent, '继续对话')).resolves.toEqual({ runId: 'chat-after-migration' })
+    expect(send).toHaveBeenCalledWith({ text: '继续对话', skill: undefined })
+
+    await f.configure('fixture', { userId, scene: 'drawing' })
+    await expect(sendMessage(f.trustedEvent, '开始绘图')).rejects.toThrow(/旧账户设计无法迁移/)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(readFileSync(oldVersion, 'utf8')).toBe('{')
+    expect(existsSync(join(designs, accountKey, 'app-design.json'))).toBe(false)
+  } finally {
+    await f.appEvents.get('before-quit')!({ preventDefault() {} })
+    f.cleanup()
+  }
+})
+
+it.each([
+  { hashedTitle: '旧版助手后来保存的图', malformed: false, response: 0, expected: '旧版助手后来保存的图' },
+  { hashedTitle: null, malformed: false, response: 0, expected: '更早的工作区图稿' },
+  { hashedTitle: null, malformed: true, response: 0, expected: '更早的工作区图稿' },
+  { hashedTitle: '旧版助手后来保存的图', malformed: false, response: 1, expected: undefined },
+])('uses the confirmed legacy drawing baseline ($hashedTitle, $malformed, $response)', async ({ hashedTitle, malformed, response, expected }) => {
+  let baseline: projectDesign.ProjectDesignVersion | undefined
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    const { contextPath } = JSON.parse(/<host_drawing_context>\n(.+)\n<\/host_drawing_context>/.exec(options.instructions!)![1])
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionId: options.sessionId, sessionInstanceId: 'drawing-instance' }),
+      send: async () => {
+        const { currentDesignPath } = JSON.parse(readFileSync(contextPath, 'utf8'))
+        baseline = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
+        return { runId: 'legacy-drawing' }
+      },
+      dispose: async () => options.onEvent({
+        sessionId: options.sessionId!, sessionInstanceId: 'drawing-instance', sequence: 1, timestamp: Date.now(),
+        type: 'session.state', state: 'closed',
+      }),
+    }
+  })
+  try {
+    const userId = 'draft-import'
+    const accountKey = accountDirectoryName(userId)
+    const root = realpathSync(f.dir)
+    const designs = join(root, 'project-designs')
+    const oldWorkspace = join(root, 'drawing-workspaces', accountKey)
+    const versions = projectDesign.legacyProjectDesignDirectory(designs, oldWorkspace, userId)
+    mkdirSync(versions, { recursive: true })
+    mkdirSync(oldWorkspace, { recursive: true })
+    const hashedPath = join(versions, 'app-design.json')
+    const originalPath = join(oldWorkspace, 'app-design.json')
+    const hashedDraft = hashedTitle === null ? null : { ...diagramMock.mockAppDesign, title: hashedTitle }
+    const hashed = malformed ? '{' : JSON.stringify(hashedDraft) + '\n'
+    const original = JSON.stringify({ ...diagramMock.mockAppDesign, title: '更早的工作区图稿' })
+    writeFileSync(hashedPath, hashed)
+    writeFileSync(originalPath, original)
+    f.showProfileDialog.mockResolvedValueOnce({ response })
+
+    const { history } = await f.configure('fixture', { scene: 'drawing', userId })
+    if (malformed) {
+      expect(history).toContainEqual(expect.objectContaining({ role: 'system', text: expect.stringContaining('旧账户图稿无法读取') }))
+    } else {
+      expect(history).toEqual([])
+    }
+    expect(f.showProfileDialog).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      detail: hashedTitle ?? '更早的工作区图稿',
+    }))
+    await f.handlers.get('agent:send')!(f.trustedEvent, '查看现有基础')
+    expect(baseline).toMatchObject(expected === undefined
+      ? { revision: null, design: null }
+      : { revision: expect.stringMatching(/^legacy:/), design: { title: expected } })
+    expect(existsSync(join(designs, accountKey, 'app-design.json'))).toBe(false)
+    expect(readFileSync(hashedPath, 'utf8')).toBe(hashed)
+    expect(readFileSync(originalPath, 'utf8')).toBe(original)
+  } finally {
+    await f.appEvents.get('before-quit')!({ preventDefault() {} })
+    f.cleanup()
+  }
+})
+
 it('shares one formal app-design.json between assistant and drawing sessions', async () => {
   let run = 0
   let formalPath: string
@@ -763,6 +959,9 @@ it('shares one formal app-design.json between assistant and drawing sessions', a
       expect(JSON.parse(readFileSync(formalPath, 'utf8'))).toMatchObject({
         title: labels[run - 1], project: { revision: String(run), goals: [{ id: 'dispatch-complete' }] },
       })
+      expect((await f.bootstrap()).history).toContainEqual(expect.objectContaining({
+        id: 'design-workspace', diagram: expect.objectContaining({ data: expect.objectContaining({ title: labels[run - 1] }) }),
+      }))
       await expect(Promise.resolve().then(() => read(f.trustedEvent, { sessionId: sessionState.sessionId, userId: 'other' })))
         .rejects.toThrow(/当前账户/)
     }
