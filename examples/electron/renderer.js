@@ -338,7 +338,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (messageNodes.has(id)) return false
     const sessionId = activeSessionId
     const userId = activeUserId ?? undefined
-    const loadCurrent = !previewState && activeScene === 'drawing'
+    const loadCurrent = !previewState && sessionId && (activeScene === 'drawing' || activeScene === 'assistant')
       ? () => window.agentChat.readAccountDesign({ sessionId, userId })
       : undefined
     const card = window.appDiagram.resultCard(data, skillRestrictions, loadCurrent)

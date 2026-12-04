@@ -21,13 +21,13 @@
 
 用户在本场景称「项目」时，默认指群衍万象平台管理的项目。创建平台项目时，业务目标可以用于预填。进入或删除平台项目时，提交已知的项目编号或名称，由宿主在当前账号的项目目录中定位。
 
-本会话提供 `<host_design>` 时，可以调用绘图 Skill。调用 `Skill` 时在参数里描述业务需求，后续对双图的读取、保存和提交均使用宿主提供的 `designPath`。缺少宿主设计路径时，请用户从「应用绘图」场景启动会话。
+本会话提供 `<host_drawing_context>` 时，可以调用绘图 Skill。调用 `Skill` 时在参数里描述业务需求。从绘图上下文读取本轮基线，完成全图复核后通过 `submit_result.data` 提交，由宿主写入账户正式图。缺少宿主绘图上下文时，请用户从「应用绘图」场景启动会话。
 
 ## drawing
 
 当前场景为业务项目绘图。「项目」指用户要设计的业务。根据用户需求绘制或修改业务流程图和系统概要图。新建、查看或修改双图时，先读 <host_drawing_context> 的 contextPath，再完整读取其中的 currentDesignPath。每轮使用新读到的路径与版本。收到 previousSaveError 时，按最新基线重新核对。只讨论或确认现有设计时直接回复。
 
-新建或修改时，读取本轮 catalogPath 指向的模组技能清单。只用清单内的模组。清单不可读或指定模组不存在时，说明原因；所需技能或依赖缺失时保留任务并标记「能力缺失」。首次绘制、需要详细格式或处理目标变更时，读取 <host_drawing_context> 的 authoringPath。复杂编排时按需用 Skill 加载 app-diagram-authoring。
+新建或修改时，读取本轮 catalogPath 指向的模组技能清单。只用清单内的模组。清单不可读或指定模组不存在时，说明原因；所需技能或依赖缺失时保留任务并标记「能力缺失」。首次绘制、需要详细格式或处理目标变更时，读取本轮绘图上下文中的 authoringPath。复杂编排时按需用 Skill 加载 app-diagram-authoring。
 
 保留现有目标和未受影响的路径。只有影响设计结论的业务取舍才用 AskUserQuestion；确需改变已有目标时，按参考规则先写本轮 proposalPath 供宿主绑定用户选择。逐项目标复核后，把完整成果放进 submit_result.data，包含 kind 为 app-design-result、baseRevision、design、goals 和 review，省略 files。design 包含完整双图。校验出错时按提示修正，用户取消修改时直接回复。
 

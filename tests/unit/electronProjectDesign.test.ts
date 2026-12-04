@@ -8,34 +8,24 @@ import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagra
 import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
 import { DrawingRun } from '../../examples/electron/drawing-run.js'
-import { assertProjectDesignIsolation, ProjectDesignStore } from '../../examples/electron/project-design.js'
+import { assertProjectDesignIsolation, ProjectDesignStore, readLegacyDesignDraft } from '../../examples/electron/project-design.js'
 
 async function withStore(test: (store: ProjectDesignStore, root: string) => void | Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'loom-project-design-')))
   try {
-    await test(new ProjectDesignStore(join(root, 'versions'), join(root, 'app-design.json')), root)
+    await test(new ProjectDesignStore(join(root, 'formal')), root)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-it('applies the catalog to directly submitted diagrams', () => withStore((_store, root) => {
-  writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
-    modules: [{ id: 'uav', name: 'UAV', skills: [] }],
-  }))
-  const data = structuredClone(mockAppDesign)
-  data.systemDesign.nodes[0].data.module = 'unlisted-module'
+it('requires a structured account submission for local diagrams', () => {
   const result: RunResult = {
-    runId: 'direct-catalog', status: 'completed', text: '', data, files: [], referenceFiles: [], invokedSkills: [],
+    runId: 'direct-catalog', status: 'completed', text: '', data: mockAppDesign, files: [], referenceFiles: [], invokedSkills: [],
   }
-  const complete = () => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
-    { docker: false, knowledgeDir: root })
-  expect(complete).toThrow('清单没有模组 unlisted-module')
-  delete data.systemDesign.nodes[0].data.module
-  expect(complete()).toMatchObject({ diagram: { data }, savedProject: false })
   expect(() => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
-    { docker: false })).toThrow('无法读取模组技能清单')
-}))
+    { docker: false })).toThrow('submit_result.data')
+})
 
 describe('Electron 项目设计保存', () => {
   it('拒绝漏走必经任务，修正后允许提交，校验本身不保存', () => withStore(store => {
@@ -244,19 +234,27 @@ describe('Electron 项目设计保存', () => {
     writeFileSync(join(root, 'versions', '1.json'), JSON.stringify({
       revision: '1', design, goals: [{ ...goals[0], mustVisit }], review: [legacyReview], confirmations: [],
     }))
+    store.migrate(join(root, 'versions'))
     expect(store.read()).toMatchObject({ goals, review })
     expect(store.read().goals[0]).not.toHaveProperty('mustVisit')
+    expect(JSON.parse(readFileSync(store.path, 'utf8'))).toMatchObject({
+      kind: 'app-design', schemaVersion: 2, project: { revision: '1' },
+    })
+    expect(existsSync(join(root, 'versions', '1.json'))).toBe(true)
   }))
 
   it('以工作区旧图为起点，拒绝另一会话重复提交同一版本', () => withStore((store, root) => {
     const legacyPath = join(root, 'app-design.json')
     writeFileSync(legacyPath, JSON.stringify(mockAppDesign))
-    const another = new ProjectDesignStore(join(root, 'versions'), legacyPath)
+    const another = new ProjectDesignStore(join(root, 'formal'), readLegacyDesignDraft(legacyPath))
     const base = another.read()
     const result = mockDrawingResult(base, false)
     result.design.title = '正式设计'
-    expect(store.commit(base, result, []).revision).toBe('1')
+    expect(store.read().revision).toBeNull()
+    expect(another.readSaved()).toBeUndefined()
+    expect(another.commit(base, result, []).revision).toBe('1')
     expect(() => another.commit(base, result, [])).toThrow(/已更新/)
+    expect(() => store.commit(base, result, [])).toThrow(/已更新/)
     expect(store.read().design?.title).toBe('正式设计')
     expect(JSON.parse(readFileSync(legacyPath, 'utf8')).title).toBe(mockAppDesign.title)
   }))

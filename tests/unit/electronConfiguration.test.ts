@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
@@ -52,6 +52,9 @@ async function fixture(
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
   const exampleDistDir = join(dir, 'dist')
   mkdirSync(join(dir, 'skills'))
+  const authoring = join('skills', appDesign.APP_DESIGN_SKILL, 'references', 'authoring.md')
+  mkdirSync(join(dir, dirname(authoring)), { recursive: true })
+  cpSync(join(exampleDir, authoring), join(dir, authoring))
   cpSync(join(exampleDir, 'domainKnowledge'), join(dir, 'domainKnowledge'), { recursive: true })
   writeFileSync(join(dir, 'host-actions.md'), readFileSync(join(exampleDir, 'host-actions.md')))
   writeFileSync(join(dir, 'scene-instructions.md'), readFileSync(join(exampleDir, 'scene-instructions.md')))
@@ -104,6 +107,7 @@ async function fixture(
   const webContentsListeners = new Map<string, (...args: any[]) => void>()
   const electron = {
     app: {
+      requestSingleInstanceLock: () => true,
       whenReady: () => Promise.resolve(), getPath: () => dir, setPath: () => {},
       on: (event: string, callback: (...args: any[]) => Promise<any>) => appEvents.set(event, callback),
       quit: () => {}, exit: (code: number) => { exitCodes.push(code) },
@@ -690,83 +694,84 @@ describe('Electron configuration persistence', () => {
   })
 })
 
-it('accepts Write or Edit on the drawing file, and rejects failed or unrelated saves', async () => {
+it('shares one formal app-design.json between assistant and drawing sessions', async () => {
   let run = 0
-  const followup = { ...diagramMock.mockAppDesign, title: '续聊修改后的双图' }
+  let formalPath: string
+  const labels = ['助手首稿', '绘图场景修改', '常驻助手续改']
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
-    const accountPath = join(options.outputDir!, 'app-design.json')
-    const otherPath = join(options.workspaceRoot, 'app-design.json')
-    const { designPath } = JSON.parse(/<host_design>\n(.+)\n<\/host_design>/.exec(options.instructions!)![1])
-    expect(designPath).not.toBe(accountPath)
-    writeFileSync(accountPath, JSON.stringify(diagramMock.mockAppDesign))
+    const context = /<host_drawing_context>\n(.+)\n<\/host_drawing_context>/.exec(options.instructions!)![1]
+    const { contextPath } = JSON.parse(context)
+    const sessionId = options.sessionId ?? 'assistant-test'
+    expect(options.permissionMode).toBe('default')
+    expect(dirname(contextPath)).toBe(options.outputDir ?? options.workspaceRoot)
+    expect([options.workspaceRoot, options.outputDir]).not.toContain(dirname(formalPath))
+    const getState = () => ({ lifecycle: 'ready', sessionId, sessionInstanceId: sessionId, persistence: { mode: 'disabled' } })
     return {
-      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
-      send: async (request: RunInput) => {
-        const runId = 'design-' + ++run
-        const reusesDrawingContext = run === 2 || run === 4
-        expect(request.skill).toEqual(reusesDrawingContext ? undefined : {
-          name: appDesign.APP_DESIGN_SKILL, args: JSON.stringify({ designPath }),
+      sessionId, getState,
+      send: async () => {
+        const runId = `design-${++run}`
+        const event = { sessionId, sessionInstanceId: sessionId, runId, timestamp: Date.now() }
+        options.onEvent({ ...event, sequence: 1, type: 'run.state', status: 'started' })
+        const skill = { name: appDesign.APP_DESIGN_SKILL, trigger: 'model', skillDir: '', skillFile: '' } as const
+        options.onEvent({ ...event, sequence: 2, type: 'context.skill_invoked', skill })
+        const { currentDesignPath } = JSON.parse(readFileSync(contextPath, 'utf8'))
+        const baseline = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
+        const previousIndex = Math.min(run - 2, labels.length - 1)
+        expect(baseline.revision).toBe(run === 1 ? null : String(previousIndex + 1))
+        if (run > 1) expect(baseline.design.title).toBe(labels[previousIndex])
+        const data = diagramMock.mockDrawingResult(baseline, false)
+        data.design.title = labels[run - 1] ?? '取消的修改'
+        const validate = (candidate: unknown, filesCount = 0) => options.validateSubmittedResult!({
+          runId, data: candidate, filesCount, signal: new AbortController().signal,
         })
-        const base = { sessionId: 'test', sessionInstanceId: 'instance', runId, timestamp: Date.now() }
-        if (run !== 2) {
-          const toolName = run < 4 ? 'Write' : 'Edit'
-          const filePath = run === 6 ? './app-design.json'
-            : run >= 4 ? relative(realpathSync(options.workspaceRoot), designPath) : designPath
-          options.onEvent({ ...base, sequence: 1, type: 'tool.started', toolUseId: 'save', toolName, input: { file_path: filePath } })
-          if (run === 4) writeFileSync(designPath, JSON.stringify(followup))
-          if (run === 7) {
-            const invalid = structuredClone(diagramMock.mockAppDesign)
-            invalid.systemDesign.nodes[0].data.module = 'outside-catalog'
-            writeFileSync(designPath, JSON.stringify(invalid))
-          }
-          options.onEvent({ ...base, sequence: 2, type: 'tool.completed', toolUseId: 'save', toolName, isError: run === 5, outputPreview: '' })
-        }
-        options.onEvent({
-          ...base, sequence: 3, type: 'run.completed',
-          result: {
-            runId, status: 'completed', text: '', referenceFiles: [],
-            files: [{ path: run === 1 ? otherPath : designPath, name: 'app-design.json' }],
-            invokedSkills: reusesDrawingContext ? []
-              : [{ name: appDesign.APP_DESIGN_SKILL, trigger: 'explicit', skillDir: '', skillFile: '' }],
-          },
+        expect(await validate(undefined, 1)).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
+        expect(await validate(data.design)).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
+        expect(await validate(data)).toEqual({ ok: true })
+        if (run === 1) expect(existsSync(formalPath)).toBe(false)
+        else expect(JSON.parse(readFileSync(formalPath, 'utf8')).title).toBe(labels[previousIndex])
+        options.onEvent({ ...event, sequence: 3, type: 'run.completed',
+          result: { runId, status: run <= labels.length ? 'completed' : 'cancelled', text: '', data, files: [],
+            referenceFiles: [], invokedSkills: [skill] },
         })
-        if (run === 7) expect(JSON.parse(readFileSync(accountPath, 'utf8'))).toEqual(followup)
         return { runId }
       },
-      dispose: async () => {},
+      dispose: async () => {
+        options.onEvent({ sessionId, sessionInstanceId: sessionId, sequence: 4, timestamp: Date.now(),
+          type: 'session.state', state: 'closed' })
+      },
     }
   })
   try {
-    f.listSkills.mockResolvedValueOnce({
+    const userId = 'shared-account'
+    const workspace = join(f.dir, 'general-workspace')
+    mkdirSync(workspace)
+    formalPath = join(realpathSync(f.dir), 'project-designs', accountDirectoryName(userId), 'app-design.json')
+    f.listSkills.mockResolvedValue({
       status: 'loaded', directories: [], warnings: [], truncated: false, totalSkills: 1,
-      skills: [{
-        name: appDesign.APP_DESIGN_SKILL, description: '', sourceDir: '', skillDir: '', skillFile: '',
-        userInvocable: true, disableModelInvocation: false,
-      }],
+      skills: [{ name: appDesign.APP_DESIGN_SKILL, description: '', skillDir: '', skillFile: '',
+        userInvocable: true, disableModelInvocation: false }],
     })
-    await f.configure('fixture', { skillsDirs: [exampleDir] })
     const send = f.handlers.get('agent:send')!
-    const drawingRequest = {
-      text: '更新设计', skill: { name: appDesign.APP_DESIGN_SKILL, args: '{"designPath":"other.json"}' },
+    const read = f.handlers.get('agent:readAccountDesign')!
+    for (const scene of ['assistant', 'drawing', 'assistant']) {
+      const { sessionState } = await f.configure('fixture', {
+        scene, workspaceRoot: workspace, userId, skillsDirs: [exampleDir], permissionMode: 'bypassPermissions',
+      })
+      if (run) expect((await read(f.trustedEvent, { sessionId: sessionState.sessionId, userId })).data.title).toBe(labels[run - 1])
+      await send(f.trustedEvent, '请改图')
+      expect(JSON.parse(readFileSync(formalPath, 'utf8'))).toMatchObject({
+        title: labels[run - 1], project: { revision: String(run), goals: [{ id: 'dispatch-complete' }] },
+      })
+      await expect(Promise.resolve().then(() => read(f.trustedEvent, { sessionId: sessionState.sessionId, userId: 'other' })))
+        .rejects.toThrow(/当前账户/)
     }
-    await send(f.trustedEvent, drawingRequest)
-    await send(f.trustedEvent, { text: '提交本轮设计' })
-    await send(f.trustedEvent, drawingRequest)
-    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '更新工作区设计' })
-    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改失败', skill: appDesign.APP_DESIGN_SKILL })
-    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '修改其他文件', skill: appDesign.APP_DESIGN_SKILL })
-    await f.handlers.get('agent:send')!(f.trustedEvent, { text: '含清单外模组', skill: appDesign.APP_DESIGN_SKILL })
-    const completed = f.sentEvents.filter(entry => (entry.event as { type?: string }).type === 'run.completed')
-    expect(completed.map(entry => entry.event)).toEqual([
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('文件路径与当前账户的设计路径不一致') }),
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
-      expect.objectContaining({ diagram: { data: diagramMock.mockAppDesign, skillRestrictions: {} }, diagramError: undefined }),
-      expect.objectContaining({ diagram: { data: followup, skillRestrictions: {} }, diagramError: undefined }),
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('本轮保存 app-design.json 失败') }),
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('未通过 Write 或 Edit 成功保存') }),
-      expect.objectContaining({ diagram: undefined, diagramError: expect.stringContaining('清单没有模组 outside-catalog') }),
-    ])
+    const saved = readFileSync(formalPath, 'utf8')
+    await send(f.trustedEvent, '请改图后取消')
+    expect(readFileSync(formalPath, 'utf8')).toBe(saved)
+    await expect(f.configure('fixture', {
+      scene: 'assistant', userId, workspaceRoot: f.dir, skillsDirs: [exampleDir],
+    })).rejects.toThrow(/重合/)
   } finally {
     f.cleanup()
   }
@@ -830,7 +835,8 @@ it('saves final project designs and binds changes to the proposal shown in the q
         const runId = `design-${++requestCount}`
         expect(request.skill).toBeUndefined()
         const { currentDesignPath, proposalPath, baseRevision, catalogPath, previousSaveError } = JSON.parse(readFileSync(contextPath, 'utf8'))
-        expect(catalogPath).toBe(realpathSync(join(options.domainKnowledgeDir!, 'cethik_skills_cascade.json')))
+        expect(dirname(catalogPath)).toBe(dirname(currentDesignPath))
+        expect(readFileSync(catalogPath, 'utf8')).toBe(readFileSync(join(options.domainKnowledgeDir!, 'cethik_skills_cascade.json'), 'utf8'))
         expect(runPaths).not.toContain(currentDesignPath)
         runPaths.push(currentDesignPath)
         const current = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
@@ -935,11 +941,7 @@ it('saves final project designs and binds changes to the proposal shown in the q
       }),
       expect.objectContaining({ diagram: expect.any(Object) }),
     ])
-    const accountWorkspace = join(realpathSync(f.dir), 'drawing-workspaces', accountDirectoryName())
-    const store = new projectDesign.ProjectDesignStore(
-      projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), accountWorkspace),
-      join(accountWorkspace, 'app-design.json'),
-    )
+    const store = new projectDesign.ProjectDesignStore(join(realpathSync(f.dir), 'project-designs', accountDirectoryName()))
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
     expect(existsSync(contextPath!)).toBe(false)
     expect(runPaths.every(path => !existsSync(path))).toBe(true)

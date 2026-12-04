@@ -7,10 +7,10 @@ description: 为用户描述的业务项目编排应用、绘制业务流程图�
 
 新建或修改设计时，交付完整双图。业务流程图描述作业步骤、判断条件和结果。系统概要图记录各步骤引用的模组技能、技能之间的直接组成关系和已知缺口。
 
-应用绘图场景从宿主的 `<host_drawing_context>` 获取 `contextPath`，读取该文件得到本轮路径与版本。独立演示可由 Loom 通过 `input.skill.args` 注入参数。只使用宿主给定的绝对路径。读取 Skill 附件时，相对路径从本 Skill 的目录解析。
+应用绘图和常驻助手都从宿主的 `<host_drawing_context>` 获取 `contextPath`，读取该文件得到本轮路径与版本。模型自行激活 Skill 时，参数可描述绘图需求。只使用宿主提供的绝对路径。读取 Skill 附件时，相对路径从本 Skill 的目录解析。
 
 - 收到 `currentDesignPath` 时，读取该文件作为当前设计，确需提议变更目标时写 `proposalPath`。首稿和普通修改都用 `submit_result.data` 交付 `{kind: "app-design-result", baseRevision, design, goals, review}`。双图自身的 `kind: "app-design"` 放在 `design` 内。
-- 常驻助手的独立绘图使用宿主在 `<host_design>` 中提供的 `designPath`。模型自行激活 Skill 时，工具参数仅描述业务需求。显式激活且没有该段指令时，可用宿主注入到本轮参数的 `designPath`。缺少宿主路径时，请用户从「应用绘图」场景启动会话。详见[独立演示交付规则](references/authoring.md#独立演示交付规则)。
+- 缺少宿主绘图上下文时，请用户从「应用绘图」场景启动会话。独立评测若通过显式参数提供 `designPath`，按[独立演示交付规则](references/authoring.md#独立演示交付规则)处理。
 
 ```json
 $ARGUMENTS
