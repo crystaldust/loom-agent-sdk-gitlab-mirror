@@ -17,6 +17,8 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 
 站立前探先确认是否需要到点转向和主动停稳。保持原朝向的场景沿用[共用验收约定](references/stand-probe.md)里的已验证节点行为。复测恢复时先用 `summary` 读取已验证报告，按待跑项继续。
 
+站立前探开发前用项目入口的 `survey` 定位当前 Profile、能力配置和验收用例。拿到路径后只读本次改动所需的接口。
+
 ## 在仿真容器里调用脚本
 
 用当前 Profile 的 ROS 与执行器 overlay。这些命令以 `${LOOM_SKILL_DIR}` 指向的只读 Skill 目录运行，输出写入当前 Bundle。

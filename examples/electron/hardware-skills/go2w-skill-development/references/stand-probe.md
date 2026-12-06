@@ -1,6 +1,6 @@
 # 站立前探共用验收
 
-Bundle 中的 `sim/go2w/acceptance/` 放置 `run-stand-probe.sh`、`stand_probe_accept.py`、`pose_window.py`、`sim_support.py` 和 `matrix.json`。矩阵来自本 SKILL 的 `assets/stand-probe-acceptance.json`，工具来自 `scripts/`。开发和独立复测用同一文件。
+Bundle 中的 `sim/go2w/acceptance/` 放置 `run-stand-probe.sh`、`stand_probe_survey.py`、`stand_probe_accept.py`、`pose_window.py`、`sim_support.py` 和 `matrix.json`。矩阵来自本 SKILL 的 `assets/stand-probe-acceptance.json`，工具来自 `scripts/`。开发和独立复测用同一文件。
 
 从容器工作区运行。入口负责加载当前 Profile 的 ROS 与执行器 overlay，启动或接入本 Bundle 的仿真。
 
@@ -12,6 +12,8 @@ bash sim/go2w/acceptance/run-stand-probe.sh summary
 ```
 
 开发用前两条，独立复测在无旧进度的新 Bundle 用第三条。首项通过后主动中断的演练用 `suite --limit 1`，续跑恢复完整 `suite`。若已启动的实例需要加载刚修改的配置，可给 `implementation` 加 `--restart`。恢复时用原命令，输入与进程标识相同会直接复用通过的配置和冒烟报告。配置验证用活动执行器的 `ListCapabilities` 和运行期 XML、manifest、schema 哈希。
+
+调查阶段运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey`。它从当前 Bundle 和目标镜像读取实际路径与用例，返回可直接采用的 `plan`，无需启停 Gazebo。
 
 复测恢复时先运行 `summary`。它核对输入和报告指纹，输出原任务 ID、实测位姿、速度、分段计时和剩余用例。已有完整通过记录时直接交付摘要。只有待跑项才从 `suite` 继续。
 
