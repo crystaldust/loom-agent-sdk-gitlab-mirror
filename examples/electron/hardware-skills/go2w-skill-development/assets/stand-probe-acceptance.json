@@ -1,0 +1,49 @@
+{
+  "capability": "go2w_stand_probe",
+  "agent": "go2w_sim",
+  "world": "go2w_training",
+  "reset": {
+    "x": 0.0, "y": 0.0, "z": 0.40, "yaw": 0.0,
+    "xy_tolerance_m": 0.005,
+    "yaw_tolerance_rad": 0.02,
+    "standing_z_m": [0.39, 0.41],
+    "max_speed_mps": 0.02,
+    "stable_sim_s": 1.0
+  },
+  "probe": {
+    "params": {
+      "probe_targets": [{"x": 0.75, "y": 0.0, "z": 0.0, "yaw": 0.0}],
+      "approach_speed_mps": 0.18,
+      "arrive_radius_m": 0.08,
+      "arrive_yaw_rad": 0.10,
+      "stop_linear_mps": 0.03,
+      "stop_angular_radps": 0.08,
+      "stop_settle_s": 1.5,
+      "stop_timeout_s": 15
+    },
+    "displacement_m": [0.60, 0.90],
+    "max_lateral_m": 0.05,
+    "max_final_yaw_rad": 0.10,
+    "standing_z_m": [0.38, 0.42],
+    "max_roll_pitch_rad": 0.087,
+    "max_post_speed_mps": 0.04,
+    "post_sim_s": 1.0
+  },
+  "repeat": {
+    "max_start_axis_delta_m": 0.005,
+    "max_start_yaw_delta_rad": 0.02,
+    "max_displacement_delta_m": 0.05,
+    "max_final_yaw_delta_rad": 0.05
+  },
+  "reject": {
+    "required_parameter": "probe_targets",
+    "pre_post_sim_s": 2.0,
+    "max_displacement_m": 0.005,
+    "max_speed_mps": 0.01
+  },
+  "cases": [
+    {"id": "go2w_stand_probe_forward", "expect": "success"},
+    {"id": "go2w_stand_probe_forward_repeat", "expect": "success", "reference": "go2w_stand_probe_forward"},
+    {"id": "go2w_stand_probe_missing_target", "expect": "rejected"}
+  ]
+}

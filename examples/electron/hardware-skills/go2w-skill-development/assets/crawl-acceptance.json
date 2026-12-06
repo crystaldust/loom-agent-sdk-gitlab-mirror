@@ -1,0 +1,31 @@
+{
+  "capability": "go2w_crawl",
+  "roof": "crawl_tunnel/roof/roof_collision",
+  "timeout_s": 220,
+  "limits": {
+    "min_entry_gap": 0.55,
+    "min_exit_gap": 0.44,
+    "min_vertical_gap": 0.035,
+    "max_stand_joint_error": 0.08,
+    "max_stand_height_error": 0.025,
+    "max_stand_attitude_error": 0.05
+  },
+  "cases": [
+    {"name": "normal_1", "place": [1.64, 0, 0.41, 0], "expect": "success"},
+    {"name": "normal_2", "place": [1.64, 0, 0.41, 0], "expect": "success"},
+    {"name": "too_near", "place": [1.9, 0, 0.41, 0], "expect": "rejection", "posture": "standing",
+     "reason": "CrawlPreparePosture: refusing to lower", "max_forward_m": 0.03},
+    {"name": "short_near_exit", "place": [1.64, 0, 0.41, 0], "expect": "success",
+     "params": {"min_advance_m": 0.05, "target_advance_m": 0.1, "exit_x": 3.5}},
+    {"name": "vertical_infeasible", "place": [1.64, 0, 0.41, 0], "expect": "rejection", "posture": "low",
+     "params": {"min_vertical_clearance_m": 0.2, "min_advance_m": 0.05, "target_advance_m": 0.1},
+     "reason": "CrawlPreparePosture: refusing to advance", "max_forward_m": 0.03},
+    {"name": "frozen_odometry", "place": [1.64, 0, 0.41, 0], "expect": "freeze", "restart_before": true,
+     "params": {"stop_linear_mps": 0.001, "stop_angular_radps": 0.001, "stop_settle_s": 30, "stop_timeout_s": 60},
+     "freeze_after": "CrawlAdvance: .*complete x=", "reason": "WaitForOdomStop: .*frozen.*(?:wheels zeroed|zeroing wheel speed)"},
+    {"name": "frozen_odometry_repeat", "place": [1.64, 0, 0.41, 0], "expect": "freeze", "restart_before": true,
+     "params": {"stop_linear_mps": 0.001, "stop_angular_radps": 0.001, "stop_settle_s": 30, "stop_timeout_s": 60},
+     "freeze_after": "CrawlAdvance: .*complete x=", "reason": "WaitForOdomStop: .*frozen.*(?:wheels zeroed|zeroing wheel speed)"},
+    {"name": "recovery", "place": [1.64, 0, 0.41, 0], "expect": "success", "restart_before": true}
+  ]
+}
