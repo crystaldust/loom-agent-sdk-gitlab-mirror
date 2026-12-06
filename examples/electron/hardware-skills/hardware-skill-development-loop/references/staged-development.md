@@ -1,0 +1,28 @@
+# 阶段交接和断点续跑
+
+宿主每轮只安排当前阶段。先看已经落盘的计划、实现或进度，再决定本轮的最小工作范围。用户需求持续适用。仿真、构建和产物写入由一个工作区拥有者顺序完成。普通交互可以按相同顺序自然分轮。
+
+| 阶段 ID | 本轮交付 |
+| --- | --- |
+| `survey` | 在 `delivery/module-development/plan.json` 写能力入口、构建、仿真和安全退出依据。顶层 `cases` 是有序、非空、唯一的验收用例 ID 字符串数组。另记每项通过判据和采样方法。断点演练使用多个可分别执行的用例。 |
+| `implementation` | 编写实现，在目标环境构建或运行项目的配置构建与验证，核对执行器实际加载的产物，跑最小仿真探针。用 `delivery/module-development/implementation.md` 索引变更、构建、载入和真实探针证据。 |
+| `acceptance` | 用同一版本按计划逐个验收。每条通过后立即调用下面的进度工具落盘。失败留原始记录，继续排查或把下一动作交给续轮。 |
+| `consolidation` | 在工作区对应模组的开发资料目录写完整候选版、NOTES 和已实测的脚本。另写 `delivery/module-development/retest.txt`，只描述独立复测的行为、范围和判据。阶段成果指向候选的 `SKILL.md`。 |
+
+阶段结束调用 `submit_result`，将 `data` 设为 `{"stage":"当前阶段 ID","outcome":"complete","path":"阶段成果的工作区相对路径"}`，将阶段成果和关键证据列入 `files`。当本轮预算不足时先落盘并交接，令 `outcome` 为 `continue`，保留证据路径和下一条动作。通过状态需要实际证据。宿主按成功终态和验证结果推进阶段。
+
+## 验收进度
+
+下面的命令从工作区执行。将 `SKILL_DIR` 设为本次加载的元 SKILL 目录。构建产物、实际启用的能力配置、场景及验收脚本变化会影响证据有效性。初始化时用 `--input` 反复提供相关工作区文件，计划会自动纳入指纹。实时配置在工作区外时，保留对应的生效副本并验证两者一致。
+
+```bash
+python3 "$SKILL_DIR/scripts/checkpoint.py" init --input path/to/build-or-config --input path/to/scenario
+python3 "$SKILL_DIR/scripts/checkpoint.py" show
+python3 "$SKILL_DIR/scripts/checkpoint.py" record CASE --mission TASK_ID --terminal TERMINAL --report delivery/path/to/case.json
+```
+
+`record` 只接收已经达到本用例判据的 JSON，报告顶层必须有 `"passed": true`，并保存实际终态、任务或请求标识及可复核的采样。预期拒绝用例也需要对应的拒绝证据。通过记录落盘后才开始下一用例。恢复时先 `show` 核对输入和报告指纹，再跳过已通过 ID，并保留其任务 ID。核对在途任务、世界时钟和可写目标后再继续。输入改变时启用新记录并重跑受影响的用例，旧记录留作证据。
+
+## 宿主调度入口
+
+`scripts/run-stages.cjs` 的 `runStages()` 接收已建立的 SDK 会话、稳定的宿主状态文件路径、工作区宿主路径、原始需求和每轮预算。上层宿主为该工作区持有独占会话，负责启停资源并处理取消。传给模型的每轮输入只包含用户需求、阶段和交付约束，允许 Runtime 自动发现适用 Skill。模型运行取消后，新宿主会话调用同一入口继续。阶段状态留在宿主，业务用例证据留在 Bundle。最终由新会话在独立 Bundle 验证候选自动发现和仿真效果。

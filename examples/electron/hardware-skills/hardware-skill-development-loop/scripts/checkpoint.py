@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Record evidence-backed acceptance progress in the active workspace."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+PLAN = "delivery/module-development/plan.json"
+PROGRESS = "delivery/module-development/progress.json"
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def workspace_file(root, value):
+    path = (root / value).resolve()
+    path.relative_to(root)
+    if not path.is_file():
+        raise ValueError(f"Expected a workspace file: {value}")
+    return path
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fingerprint(root, files):
+    return {str(path.relative_to(root)): digest(path)
+            for path in sorted({workspace_file(root, value) for value in files})}
+
+
+def check(root, path):
+    document = read_json(path)
+    if document["version"] != 1 or fingerprint(root, document["inputs"]) != document["inputs"]:
+        raise ValueError("Acceptance inputs changed. Keep the evidence and start a new record.")
+    for entry in document["passed"].values():
+        if digest(workspace_file(root, entry["report"])) != entry["sha256"]:
+            raise ValueError(f"Acceptance report changed: {entry['report']}")
+    return document
+
+
+def save(path, document):
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(document, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
+    parser.add_argument("--file", default=PROGRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")
+    init.add_argument("--input", action="append", required=True)
+    commands.add_parser("show")
+    record = commands.add_parser("record")
+    record.add_argument("case")
+    record.add_argument("--mission", required=True)
+    record.add_argument("--terminal", required=True)
+    record.add_argument("--report", required=True)
+    args = parser.parse_args()
+    root = args.workspace.resolve()
+    path = (root / args.file).resolve()
+    try:
+        path.relative_to(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_name(f".{path.name}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.command == "init":
+                inputs = fingerprint(root, [PLAN, *args.input])
+                if path.exists():
+                    document = check(root, path)
+                    if inputs != document["inputs"]:
+                        raise ValueError("Input list changed. Use a new progress file.")
+                else:
+                    document = {"version": 1, "inputs": inputs, "passed": {}}
+                    save(path, document)
+            else:
+                document = check(root, path)
+            if args.command == "record":
+                if args.case not in read_json(root / PLAN)["cases"]:
+                    raise ValueError(f"Unplanned acceptance case: {args.case}")
+                report = workspace_file(root, args.report)
+                if read_json(report).get("passed") is not True or report == path:
+                    raise ValueError(f"Report must record a passing result: {report}")
+                entry = {"mission": args.mission, "terminal": args.terminal,
+                         "report": str(report.relative_to(root)), "sha256": digest(report)}
+                if args.case in document["passed"] and document["passed"][args.case] != entry:
+                    raise ValueError(f"Existing passing record is immutable: {args.case}")
+                document["passed"][args.case] = entry
+                save(path, document)
+        print(json.dumps(document, ensure_ascii=False, indent=2))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
+        print(error, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
