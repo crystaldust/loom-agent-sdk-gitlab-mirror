@@ -8,7 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const scripts = path.resolve(__dirname, '../hardware-skills/hardware-skill-development-loop/scripts')
-const { acceptance, runStages } = require(path.join(scripts, 'run-stages.cjs'))
+const { acceptance, runIndependentVerification, runStages } = require(path.join(scripts, 'run-stages.cjs'))
 
 test('restarts from passing case evidence after an in-flight cancellation', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-skill-stage-'))
@@ -81,8 +81,13 @@ test('restarts from passing case evidence after an in-flight cancellation', asyn
   assert.deepEqual(started, ['survey', 'implementation', 'acceptance', 'acceptance', 'consolidation'])
   assert.deepEqual(resumed.state.preservedCases, ['normal'])
   assert.deepEqual(acceptance(workspace).pending, [])
+  const summary = JSON.parse(record('report'))
+  assert.equal(summary.complete, true)
+  assert.equal(summary.passed.normal.mission, 'first-mission')
+  assert.deepEqual(summary.pending, [])
   file('simulation-config.xml', '<different/>')
   assert.throws(() => acceptance(workspace), /Acceptance inputs changed/)
+  assert.throws(() => record('report'), /Acceptance inputs changed/)
 })
 
 test('retries only a bounded 502 and restores verified implementation reports', async t => {
@@ -138,4 +143,43 @@ test('retries only a bounded 502 and restores verified implementation reports', 
   assert.equal(outcome.state.attempts[1].model502.count, 1)
   assert.equal(outcome.state.attempts[2].model502.count, 1)
   assert.equal(listener, undefined)
+})
+
+test('reuses a completed independent run after an exhausted model 502', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-verify-502-'))
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const directory = 'delivery/module-development/'
+  fs.mkdirSync(path.join(workspace, directory), { recursive: true })
+  fs.writeFileSync(path.join(workspace, directory, 'plan.json'), '{"cases":["normal"]}')
+  fs.writeFileSync(path.join(workspace, 'matrix.json'), '{"revision":1}')
+  const report = directory + 'normal.json'
+  let listener
+  const record = (...args) => execFileSync('python3', [
+    path.join(scripts, 'checkpoint.py'), '--workspace', workspace, ...args,
+  ])
+  const result = await runIndependentVerification({
+    workspace, request: '独立复测站立前探', modelBackoffMs: 1,
+    session: {
+      subscribe(callback) {
+        listener = callback
+        return () => { listener = undefined }
+      },
+      async run({ text }) {
+        if (fs.existsSync(path.join(workspace, report))) {
+          assert.match(text, /当前待跑：无/)
+          assert.match(text, /verified-mission/)
+          return { status: 'completed', runId: 'resumed' }
+        }
+        assert.doesNotMatch(text, /当前待跑/)
+        fs.writeFileSync(path.join(workspace, report), '{"passed":true}')
+        record('init', '--input', 'matrix.json')
+        record('record', 'normal', '--mission', 'verified-mission', '--terminal', 'Succeeded', '--report', report)
+        listener({ type: 'model.retry', errorStatus: 502, runId: 'failed' })
+        return { status: 'failed', runId: 'failed', error: { code: 'model_request_error' } }
+      },
+    },
+  })
+  assert.deepEqual(result.attempts.map(attempt => attempt.status), ['failed', 'completed'])
+  assert.equal(result.result.status, 'completed')
+  assert.equal(acceptance(workspace).passed.normal.mission, 'verified-mission')
 })

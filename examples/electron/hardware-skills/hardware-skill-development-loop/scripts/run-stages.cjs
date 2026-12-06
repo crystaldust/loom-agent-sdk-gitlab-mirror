@@ -164,13 +164,59 @@ function trackModelRetry(session) {
   }
 }
 
+function validateRunOptions(request, budgetMs, maxModelResubmits, modelBackoffMs) {
+  if (!request?.trim() || !Number.isSafeInteger(budgetMs) || budgetMs < 1) throw new Error('Invalid run options.')
+  if (!Number.isSafeInteger(maxModelResubmits) || maxModelResubmits < 0 ||
+      !Number.isSafeInteger(modelBackoffMs) || modelBackoffMs < 0) throw new Error('Invalid model retry options.')
+}
+
+async function runIndependentVerification({ session, workspace, request, budgetMs = 20 * 60_000,
+  signal, onStage = () => {}, maxModelResubmits = 2, modelBackoffMs = 2_000 }) {
+  workspace = fs.realpathSync(workspace)
+  validateRunOptions(request, budgetMs, maxModelResubmits, modelBackoffMs)
+  const attempts = []
+  let retryAt
+  while (true) {
+    const existing = fs.existsSync(path.join(workspace, progressPath))
+    const proof = existing ? acceptance(workspace) : undefined
+    const handoff = proof ? '\n\n宿主已核对本 Bundle 的输入及报告哈希。当前待跑：' +
+      (proof.pending.join('，') || '无') + '。通过记录：' +
+      (Object.entries(proof.passed).map(([id, entry]) => id + ' ' + entry.mission + ' ' + entry.report).join('，') || '无') +
+      '。先用项目的只读报告入口读取实测摘要。待跑为空时直接交付，保留原报告和任务记录。' : ''
+    const input = { text: request + handoff }
+    const resubmitWaitMs = retryAt === undefined ? 0 : Date.now() - retryAt
+    const signals = [AbortSignal.timeout(budgetMs), ...(signal ? [signal] : [])]
+    const finish = trackModelRetry(session)
+    let result, model
+    try {
+      onStage({ event: 'started', stage: 'independent', input })
+      result = await session.run(input, { signal: AbortSignal.any(signals) })
+    } finally {
+      model = finish(result)
+    }
+    attempts.push({ runId: result.runId, status: result.status, model502: { ...model, resubmitWaitMs } })
+    onStage({ event: 'finished', stage: 'independent', result })
+    if (!model.retryable || attempts.length > maxModelResubmits || signal?.aborted) {
+      if (result.status === 'completed' && acceptance(workspace).pending.length) {
+        throw new Error('Independent verification still has pending acceptance cases.')
+      }
+      return { result, attempts }
+    }
+    retryAt = Date.now()
+    try {
+      await wait(modelBackoffMs * attempts.length, undefined, { signal })
+    } catch (error) {
+      if (error.name !== 'AbortError') throw error
+      return { result, attempts }
+    }
+  }
+}
+
 async function runStages({ session, workspace, stateFile, request, budgetMs = 20 * 60_000,
   stopAfterFirstPassed = false, signal, onStage = () => {}, maxModelResubmits = 2,
   modelBackoffMs = 2_000 }) {
   workspace = fs.realpathSync(workspace)
-  if (!request?.trim() || !Number.isSafeInteger(budgetMs) || budgetMs < 1) throw new Error('Invalid run options.')
-  if (!Number.isSafeInteger(maxModelResubmits) || maxModelResubmits < 0 ||
-      !Number.isSafeInteger(modelBackoffMs) || modelBackoffMs < 0) throw new Error('Invalid model retry options.')
+  validateRunOptions(request, budgetMs, maxModelResubmits, modelBackoffMs)
   const identity = sha(workspace + '\0' + request)
   const state = fs.existsSync(stateFile) ? read(stateFile) : { version: 1, identity, completed: [], attempts: [] }
   if (state.version !== 1 || state.identity !== identity ||
@@ -262,4 +308,4 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
   return { status: 'completed', state }
 }
 
-module.exports = { acceptance, runStages, validateHandoff }
+module.exports = { acceptance, runIndependentVerification, runStages, validateHandoff }
