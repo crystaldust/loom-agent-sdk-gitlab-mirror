@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -82,4 +83,59 @@ test('restarts from passing case evidence after an in-flight cancellation', asyn
   assert.deepEqual(acceptance(workspace).pending, [])
   file('simulation-config.xml', '<different/>')
   assert.throws(() => acceptance(workspace), /Acceptance inputs changed/)
+})
+
+test('retries only a bounded 502 and restores verified implementation reports', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-stage-502-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const base = 'delivery/module-development/'
+  fs.mkdirSync(path.join(root, base), { recursive: true })
+  function write(file, value) {
+    const text = JSON.stringify(value)
+    fs.writeFileSync(path.join(root, file), text)
+    return createHash('sha256').update(text).digest('hex')
+  }
+  const report = base + 'smoke.json'
+  const stale = base + 'prepare.json'
+  const config = write('config.json', { version: 1 })
+  const checks = {
+    smoke: { report, sha256: write(report, { case_id: 'smoke', mission_id: 'original-smoke', passed: true }) },
+    prepare: { report: stale, sha256: 'unmatched' },
+  }
+  write(stale, { case_id: 'prepare', mission_id: 'stale-mission', passed: true })
+  write(base + 'implementation-checks.json', { version: 1, checks, inputs: { 'config.json': config } })
+  write(base + 'plan.json', { cases: ['normal'] })
+  let listener
+  let calls = 0
+  const outcome = await runStages({
+    workspace: root, stateFile: path.join(root, 'stage-state.json'), request: '开发能力',
+    maxModelResubmits: 1, modelBackoffMs: 1, budgetMs: 500,
+    session: {
+      subscribe(callback) {
+        assert.equal(listener, undefined)
+        listener = callback
+        return () => { listener = undefined }
+      },
+      async run(input) {
+        if (++calls === 1) {
+          return { runId: 'survey', status: 'completed',
+            data: { stage: 'survey', path: base + 'plan.json', outcome: 'complete' } }
+        }
+        if (calls === 3) {
+          assert.match(input.text, /original-smoke/)
+          assert.match(input.text, /模型连接错误后的同阶段重投/)
+          assert.doesNotMatch(input.text, /stale-mission/)
+        }
+        const runId = 'implementation-' + calls
+        listener({ type: 'model.retry', runId, errorStatus: 502 })
+        return { status: 'failed', runId, error: { code: 'model_request_error' } }
+      },
+    },
+  })
+  assert.equal(calls, 3)
+  assert.equal(outcome.status, 'failed')
+  assert.equal(outcome.stage, 'implementation')
+  assert.equal(outcome.state.attempts[1].model502.count, 1)
+  assert.equal(outcome.state.attempts[2].model502.count, 1)
+  assert.equal(listener, undefined)
 })
