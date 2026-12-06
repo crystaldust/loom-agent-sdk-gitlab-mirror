@@ -6,7 +6,7 @@
 
 在变更前读取进度或创建一份。通过当前 Profile 的仿真托管入口启停，编译使用执行器相同的 ROS 和 overlay。能力已有插件时，只在 C++ 或构建输入变化后重编译；XML、参数默认值或 schema 更新后仍要重启加载并核对实际生效的配置和插件哈希。
 
-独立 Bundle 若带有 `sim/go2w/acceptance/matrix.json`，先读矩阵及同目录 README。这个入口可供只有元 SKILL 的冷启动开发使用。调查阶段以矩阵用例 ID 顺序写计划，定位 XML、manifest、schema 和运行入口后提交阶段成果。基线运动、复位及采样交给已有工具，避免重复编译现有插件。实现阶段先配置验证和冒烟，验收阶段逐个提交矩阵用例，独立复测沿用同一份矩阵。
+独立 Bundle 若带有 `sim/go2w/acceptance/matrix.json`，先读矩阵及同目录 README。这个入口可供只有元 SKILL 的冷启动开发使用。调查阶段以矩阵用例 ID 顺序写计划，按 README 定位 XML、manifest、schema 和运行入口后提交。实现阶段调用项目目录的 `run-stand-probe.sh implementation`，恢复时复用有效的配置验证和冒烟。验收正常走 `suite`，演练首项通过后取消时用 `suite --limit 1`。独立复测沿用矩阵，用 `suite --fresh` 重新生成证据。候选指南引用同一入口。
 
 ## 匍匐通行
 

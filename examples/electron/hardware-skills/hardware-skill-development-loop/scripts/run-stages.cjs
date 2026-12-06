@@ -3,14 +3,16 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { createHash, randomUUID } = require('node:crypto')
+const { setTimeout: wait } = require('node:timers/promises')
 
 const directory = 'delivery/module-development/'
 const planPath = directory + 'plan.json'
 const progressPath = directory + 'progress.json'
+const checksPath = directory + 'implementation-checks.json'
 const stages = [
   { id: 'survey', path: planPath, work: '定位项目契约与执行入口。已有项目验收矩阵时沿用它的用例和判据。调查阶段完成最小必要检查，再交付计划。' },
   { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建、核对加载并在真实仿真跑最小探针。' },
-  { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有通过记录时核对指纹，只运行还没有有效通过证据的用例。' },
+  { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有项目批量验收入口时直接使用，逐项保存证据。先完成本阶段交接，候选指南留给沉淀阶段。' },
   { id: 'consolidation', work: '从实测沉淀模组开发指南候选、记录问题和脚本，另交付独立复测的自然语言需求。' },
 ]
 
@@ -90,7 +92,28 @@ function validateHandoff(workspace, stagesId, data) {
   }
 }
 
-function stageInput(request, stage, budgetMs, completed, pending) {
+function implementationEvidence(workspace) {
+  try {
+    const { version, inputs, checks } = read(workspaceFile(workspace, checksPath))
+    if (version !== 1 || !inputs || !Object.keys(inputs).length) return {}
+    for (const [file, hash] of Object.entries(inputs)) {
+      if (sha(fs.readFileSync(workspaceFile(workspace, file))) !== hash) return {}
+    }
+    return Object.fromEntries(['prepare', 'smoke'].flatMap(check => {
+      const entry = checks?.[check]
+      if (!entry) return []
+      const content = fs.readFileSync(workspaceFile(workspace, entry.report))
+      const report = JSON.parse(content)
+      return sha(content) === entry.sha256 && report.passed === true && report.case_id === check
+        ? [[check, { report: entry.report, mission: report.mission_id }]] : []
+    }))
+  } catch (error) {
+    if (error instanceof SyntaxError || error.code === 'ENOENT') return {}
+    throw error
+  }
+}
+
+function stageInput(request, stage, budgetMs, completed, pending, checks, interrupt, retry) {
   const lines = [
     request,
     '先查阅项目可用的开发资料，核对流程和交接约定。宿主当前只调度阶段 ' + stage.id + '。' + stage.work,
@@ -104,13 +127,50 @@ function stageInput(request, stage, budgetMs, completed, pending) {
       '。已通过并必须保留原任务记录：' +
       (Object.keys(pending.passed).join('，') || '尚无') + '。')
   }
+  if (Object.keys(checks).length) {
+    lines.push('宿主已核对下列已通过报告的输入和文件哈希。先用项目入口核对当前仿真实例，匹配时沿用报告并完成缺失工作，无需重新调查：' +
+      Object.entries(checks).map(([id, proof]) => id + ' ' + proof.report + ' ' + proof.mission).join('，') + '。')
+  }
+  if (interrupt) lines.push('本轮验收只执行并落盘第一个待跑用例，宿主会在首项通过后主动取消以验证恢复。')
+  if (retry) lines.push('这是模型连接错误后的同阶段重投。沿用当前工作区和已完成报告，先补缺失交付。')
   return { text: lines.join('\n\n') }
 }
 
+function trackModelRetry(session) {
+  let runId, since, count = 0, elapsedMs = 0
+  const close = at => {
+    if (since === undefined) return
+    elapsedMs += Math.max(0, at - since)
+    since = undefined
+  }
+  const unsubscribe = session.subscribe?.(event => {
+    const at = Date.now()
+    if (event.type === 'model.retry') {
+      if (event.errorStatus === 502) {
+        runId = event.runId
+        since ??= at
+        count++
+      } else close(at)
+    } else if (event.runId === runId && ['tool.started', 'message.delta', 'message.completed'].includes(event.type)) {
+      close(at)
+    }
+  })
+  return result => {
+    unsubscribe?.()
+    const unresolved = since !== undefined && result?.runId === runId
+    close(Date.now())
+    return { count, elapsedMs, retryable: unresolved && result?.status === 'failed' &&
+      result.error?.code === 'model_request_error' }
+  }
+}
+
 async function runStages({ session, workspace, stateFile, request, budgetMs = 20 * 60_000,
-  stopAfterFirstPassed = false, signal, onStage = () => {} }) {
+  stopAfterFirstPassed = false, signal, onStage = () => {}, maxModelResubmits = 2,
+  modelBackoffMs = 2_000 }) {
   workspace = fs.realpathSync(workspace)
   if (!request?.trim() || !Number.isSafeInteger(budgetMs) || budgetMs < 1) throw new Error('Invalid run options.')
+  if (!Number.isSafeInteger(maxModelResubmits) || maxModelResubmits < 0 ||
+      !Number.isSafeInteger(modelBackoffMs) || modelBackoffMs < 0) throw new Error('Invalid model retry options.')
   const identity = sha(workspace + '\0' + request)
   const state = fs.existsSync(stateFile) ? read(stateFile) : { version: 1, identity, completed: [], attempts: [] }
   if (state.version !== 1 || state.identity !== identity ||
@@ -118,6 +178,7 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
     throw new Error('Stage state belongs to a different request or workspace.')
   }
   let continued = 0
+  let backoff
 
   while (state.completed.length < stages.length) {
     const stage = stages[state.completed.length]
@@ -125,9 +186,13 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
     const previous = hasProgress ? acceptance(workspace) : undefined
     const controller = new AbortController()
     const signals = [controller.signal, AbortSignal.timeout(budgetMs), ...(signal ? [signal] : [])]
-    const input = stageInput(request, stage, budgetMs, state.completed, previous)
+    const lastAttempt = state.attempts.at(-1)
+    const resuming = lastAttempt?.stage === stage.id && lastAttempt.status !== 'completed'
+    const checks = (resuming || stage.id === 'acceptance') ? implementationEvidence(workspace) : {}
+    const interrupt = stage.id === 'acceptance' && stopAfterFirstPassed && !state.interruption
+    const input = stageInput(request, stage, budgetMs, state.completed, previous, checks, interrupt, Boolean(backoff))
     let stopError
-    const monitor = stage.id === 'acceptance' && stopAfterFirstPassed && !state.interruption
+    const monitor = interrupt
       ? setInterval(() => {
         if (!fs.existsSync(path.join(workspace, progressPath))) return
         try {
@@ -143,19 +208,38 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
           if (controller.signal.aborted) clearInterval(monitor)
         }
       }, 160) : undefined
-    onStage({ event: 'started', stage: stage.id, input })
     let result
+    let model
+    const finishRetry = trackModelRetry(session)
+    const resubmitWaitMs = backoff ? Date.now() - backoff : 0
+    backoff = undefined
     try {
+      onStage({ event: 'started', stage: stage.id, input })
       result = await session.run(input, { signal: AbortSignal.any(signals) })
     } finally {
       clearInterval(monitor)
+      model = finishRetry(result)
     }
     if (stopError) throw stopError
     const { runId, status, data } = result
-    state.attempts.push({ stage: stage.id, runId, status, at: new Date().toISOString() })
+    state.attempts.push({ stage: stage.id, runId, status, at: new Date().toISOString(),
+      model502: { ...model, resubmitWaitMs } })
     atomicSave(stateFile, state)
     onStage({ event: 'finished', stage: stage.id, result })
-    if (status !== 'completed') return { status, stage: stage.id, state, error: result.error }
+    if (status !== 'completed') {
+      const failures = state.attempts.filter(attempt => attempt.stage === stage.id && attempt.model502?.retryable).length
+      if (!model.retryable || signal?.aborted || failures > maxModelResubmits) {
+        return { status, stage: stage.id, state, error: result.error }
+      }
+      backoff = Date.now()
+      try {
+        await wait(modelBackoffMs * failures, undefined, { signal })
+      } catch (error) {
+        if (error.name !== 'AbortError') throw error
+        return { status: 'cancelled', stage: stage.id, state }
+      }
+      continue
+    }
 
     validateHandoff(workspace, stage.id, data)
     if (data.outcome === 'continue') {

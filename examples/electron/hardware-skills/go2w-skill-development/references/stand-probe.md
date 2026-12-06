@@ -1,23 +1,19 @@
 # 站立前探共用验收
 
-把本目录所属技能的 `scripts/stand_probe_accept.py`、`scripts/pose_window.py` 和 `scripts/sim_support.py` 放到独立 Bundle 的 `sim/go2w/acceptance/`，把 `assets/stand-probe-acceptance.json` 以 `matrix.json` 放在同目录。现有矩阵随开发交付给独立复测。工具不包含能力实现。
+Bundle 中的 `sim/go2w/acceptance/` 放置 `run-stand-probe.sh`、`stand_probe_accept.py`、`pose_window.py`、`sim_support.py` 和 `matrix.json`。矩阵来自本 SKILL 的 `assets/stand-probe-acceptance.json`，工具来自 `scripts/`。开发和独立复测用同一文件。
 
-容器中加载 Profile 对应的 ROS 与执行器 overlay，从工作区运行：
+从容器工作区运行。入口负责加载当前 Profile 的 ROS 与执行器 overlay，启动或接入本 Bundle 的仿真。
 
 ```bash
-source /opt/ros/humble/setup.bash
-source /opt/go2w-install/local_setup.bash
-source /opt/go2w-release/local_setup.bash
-export ROS_LOCALHOST_ONLY=1 GZ_PARTITION=go2w-simulator
-python3 sim/go2w/acceptance/stand_probe_accept.py prepare --restart
-python3 sim/go2w/acceptance/stand_probe_accept.py smoke
-python3 sim/go2w/acceptance/stand_probe_accept.py go2w_stand_probe_forward
-python3 sim/go2w/acceptance/stand_probe_accept.py go2w_stand_probe_forward_repeat
-python3 sim/go2w/acceptance/stand_probe_accept.py go2w_stand_probe_missing_target
+bash sim/go2w/acceptance/run-stand-probe.sh implementation
+bash sim/go2w/acceptance/run-stand-probe.sh suite
+bash sim/go2w/acceptance/run-stand-probe.sh suite --fresh
 ```
 
-配置验证通过需要活动执行器的 `ListCapabilities` 和运行期 XML、manifest、schema 哈希各自吻合。只改配置时，检查已有插件入口并重启加载能力。冒烟使用短距离探针，正式验收用矩阵声明的距离和容差。
+开发用前两条，独立复测在无旧进度的新 Bundle 用第三条。首项通过后主动中断的演练用 `suite --limit 1`，续跑恢复完整 `suite`。若已启动的实例需要加载刚修改的配置，可给 `implementation` 加 `--restart`。恢复时用原命令，输入与进程标识相同会直接复用通过的配置和冒烟报告。配置验证用活动执行器的 `ListCapabilities` 和运行期 XML、manifest、schema 哈希。
 
-每次复位先确认执行器空闲，复位应答后才建立位姿订阅。达到矩阵的站姿、起点和静止条件后才提交任务。1 秒速度需要覆盖实际 1 秒的有效仿真样本。样本不足时返回失败并保留证据。矩阵中的复位高度只适用于这个 GO2-W 模型和测试场景。
+配置型新增能力可查看 `src/agent_bt_manager/capabilities/` 的行为树、`capabilities_manifest.json` 和 `params_schema.json`。参数投影源在镜像的 `/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py`。查阅现有能力与注册节点只取和需求有关的条目，原生变更再按当前 Profile 构建。
 
-每个用例的尝试写独立报告。正式通过的报告交给元 SKILL 的进度工具，矩阵、测试工具、能力配置和仿真输入纳入指纹。续跑跳过已通过用例并保留原任务记录。配置或矩阵变化时重新建立相关证据。
+复位先确认执行器空闲，复位应答后再建立位姿订阅。达到矩阵的站姿、起点和静止条件后才提交任务。1 秒速度需要实际覆盖 1 秒的仿真样本。每项即时登记通过报告，再开始下一项。续跑校验矩阵、仿真输入、测试工具及报告指纹，保留原任务记录。配置或矩阵变化时重新建立受影响的证据。
+
+`delivery/module-development/evidence/run-*.json` 保存 ROS 环境和验收入口用时。配置报告分开记录 Gazebo 启动请求、执行器枚举和冷启动站姿就绪。初始站姿就绪后才开始从矩阵原点复位。用例报告记录复位、站稳、任务提交、执行及终态采样。计时字段单位为毫秒，动作通过条件沿用矩阵的仿真时间窗。

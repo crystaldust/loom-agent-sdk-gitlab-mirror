@@ -13,7 +13,7 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 4. 同时检查执行器终态和真实动作。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
 5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。
 
-站立前探已有共用矩阵。Bundle 中有 `sim/go2w/acceptance/matrix.json` 时，按同目录 README 执行配置检查、短程冒烟和三项验收。开发和独立复测复用该文件，保留绝对起点、重复起点和结果容差的区别。
+站立前探 Bundle 带有 `sim/go2w/acceptance/matrix.json` 时，从同目录 README 进入。开发先运行 `bash sim/go2w/acceptance/run-stand-probe.sh implementation`，再用同入口的 `suite` 逐项验收并存进度。独立复测直接用 `suite --fresh`，执行相同矩阵并生成新证据。命令输出含 ROS 环境、就绪、复位、动作及采样计时。
 
 ## 在仿真容器里调用脚本
 
