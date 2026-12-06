@@ -2,6 +2,9 @@
 set -eo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ ${1:-} == survey ]]; then
+    exec python3 "$script_dir/stand_probe_survey.py"
+fi
 if [[ ${1:-} == summary ]]; then
     shift
     exec python3 "$PWD/.qywx/development/go2w/hardware-skill-development-loop/scripts/checkpoint.py" "$@" report
