@@ -1,0 +1,36 @@
+---
+name: go2w-skill-development
+description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗模组技能（capability）。用于编写行为树、扩展仿真动作，以及在 Gazebo 和 Nav2 中验收起卧、低姿态通行、导航和巡逻。
+---
+
+# 开发 GO2-W 模组技能
+
+## 工作流程
+
+1. 从当前 QYWX Profile 和仿真入口确认工作副本、目标实例与执行器。续跑先读取进度记录，再检查记录中的插件、用例和证据。排查异常时先保留任务 ID、日志和遥测。
+2. 从同类能力和已注册节点确定行为树及输入契约。同步 XML、能力清单及项目使用的参数 schema。新增节点时用目标容器里的头文件和 overlay 编译，并核对执行器实际加载的共享库。
+3. 启动目标仿真后先跑预检。ROS 话题有发布者还需确认收到新鲜样本。动作控制先做开阔地短程探针，通过后再组合障碍和路径。
+4. 同时检查执行器终态和真实动作。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
+5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。
+
+站立前探已有共用矩阵。Bundle 中有 `sim/go2w/acceptance/matrix.json` 时，按同目录 README 执行配置检查、短程冒烟和三项验收。开发和独立复测复用该文件，保留绝对起点、重复起点和结果容差的区别。
+
+## 在仿真容器里调用脚本
+
+用当前 Profile 的 ROS 与执行器 overlay。这些命令以 `${LOOM_SKILL_DIR}` 指向的只读 Skill 目录运行，输出写入当前 Bundle。
+
+- **启动后预检**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/preflight.py"`。低姿态控制加 `--require-3d --require-joints`。新增能力后加 `--capability <id>`。导航任务加 `--nav2`。按 JSON 中的失败项定位世界、话题或服务。
+- **构建并核实插件**。运行 `bash "${LOOM_SKILL_DIR}/scripts/build-plugin.sh" build <源码目录> <构建目录> <插件目录> <库名.so>`，目录均在当前工作区。将仿真执行器的 `bt_plugin_dir` 指向该插件目录，经托管入口重启后运行同一脚本的 `verify <插件目录> <库名.so> <执行器日志>`。套接字客户端临时导出的变量不会传给已经运行的托管进程。
+- **提交并验证新动作**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/verify-motion.py" --capability <id> --params '<JSON>' --output <报告.json>`。开阔地选短行程，带洞口时附加 `--world-sdf <实际加载的SDF> --roof <model/link/collision>`。可显式用 `--place X Y Z YAW` 摆位。读 `checks` 定位首个失败阶段，用同一配置复测。
+- **批量仿真验收**。在当前 Bundle 启动仿真并加载新插件后，运行 `python3 "${LOOM_SKILL_DIR}/scripts/verify-suite.py" --workspace "$PWD" --matrix "${LOOM_SKILL_DIR}/assets/crawl-acceptance.json"`。同场景回归沿用已有矩阵及节点判据。其他场景使用匹配的矩阵和 Profile 路径。脚本记录期望、真实终态、执行器日志、双时钟和实测关节轨迹。
+- **保存和续跑**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/resume_record.py" show` 读取 `delivery/acceptance/progress.json`。构建和其他关键证据可用 `record --stage <阶段> --next <下一步> --evidence <文件>` 补记。工作区、矩阵、世界、有效能力配置和插件哈希均相同可用 `verify-suite.py --resume`；变更后使用新的输出目录。
+
+## 按需查阅
+
+以 `${LOOM_SKILL_DIR}` 为基准解析参考文档路径。
+
+- 设计行为树、清单、参数或新增节点时读[能力契约](references/capabilities.md)。
+- 核对仿真命名、载入环境、矩阵和证据格式时读[仿真验收](references/simulation.md)。
+- 诊断已有异常时读[故障排查](references/troubleshooting.md)。
+- 维护本技能时，将复现条件、证据和回归结果记到[验证记录](references/NOTES.md)。把新的可复用判据写入本技能，在独立 Bundle 用原场景复测，直到满足验收条件。
+- 站立前探工具的装载方法、复位和采样门禁见[站立前探共用矩阵](references/stand-probe.md)。

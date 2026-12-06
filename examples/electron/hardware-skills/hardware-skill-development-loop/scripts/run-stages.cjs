@@ -8,7 +8,7 @@ const directory = 'delivery/module-development/'
 const planPath = directory + 'plan.json'
 const progressPath = directory + 'progress.json'
 const stages = [
-  { id: 'survey', path: planPath, work: '调查运行现状和项目契约，制定可独立复测的验收用例。' },
+  { id: 'survey', path: planPath, work: '定位项目契约与执行入口。已有项目验收矩阵时沿用它的用例和判据。调查阶段完成最小必要检查，再交付计划。' },
   { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建、核对加载并在真实仿真跑最小探针。' },
   { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有通过记录时核对指纹，只运行还没有有效通过证据的用例。' },
   { id: 'consolidation', work: '从实测沉淀模组开发指南候选、记录问题和脚本，另交付独立复测的自然语言需求。' },
