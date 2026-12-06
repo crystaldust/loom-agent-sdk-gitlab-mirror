@@ -8,11 +8,16 @@ Bundle 中的 `sim/go2w/acceptance/` 放置 `run-stand-probe.sh`、`stand_probe_
 bash sim/go2w/acceptance/run-stand-probe.sh implementation
 bash sim/go2w/acceptance/run-stand-probe.sh suite
 bash sim/go2w/acceptance/run-stand-probe.sh suite --fresh
+bash sim/go2w/acceptance/run-stand-probe.sh summary
 ```
 
 开发用前两条，独立复测在无旧进度的新 Bundle 用第三条。首项通过后主动中断的演练用 `suite --limit 1`，续跑恢复完整 `suite`。若已启动的实例需要加载刚修改的配置，可给 `implementation` 加 `--restart`。恢复时用原命令，输入与进程标识相同会直接复用通过的配置和冒烟报告。配置验证用活动执行器的 `ListCapabilities` 和运行期 XML、manifest、schema 哈希。
 
+复测恢复时先运行 `summary`。它核对输入和报告指纹，输出原任务 ID、实测位姿、速度、分段计时和剩余用例。已有完整通过记录时直接交付摘要。只有待跑项才从 `suite` 继续。
+
 配置型新增能力可查看 `src/agent_bt_manager/capabilities/` 的行为树、`capabilities_manifest.json` 和 `params_schema.json`。参数投影源在镜像的 `/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py`。查阅现有能力与注册节点只取和需求有关的条目，原生变更再按当前 Profile 构建。
+
+对于已对齐、保持原朝向的站立前探，已有插件中的 `ApproachGoals` 可以用 `align_first` 处理起步对齐，位置到点使用 `align_goal_yaw=false`。任务退出前用现有的 `WaitForOdomStop` 观察连续低速并维持零速，保留矩阵给出的停稳参数。上一轮启用到点航向对齐时，虽然任务返回成功，重复偏航仍多次超过 0.05 rad。保留第一次失败及其报告。验收复测先解释现场和输入变化。
 
 复位先确认执行器空闲，复位应答后再建立位姿订阅。达到矩阵的站姿、起点和静止条件后才提交任务。1 秒速度需要实际覆盖 1 秒的仿真样本。每项即时登记通过报告，再开始下一项。续跑校验矩阵、仿真输入、测试工具及报告指纹，保留原任务记录。配置或矩阵变化时重新建立受影响的证据。
 

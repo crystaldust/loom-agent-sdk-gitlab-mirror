@@ -15,6 +15,8 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 
 站立前探 Bundle 带有 `sim/go2w/acceptance/matrix.json` 时，从同目录 README 进入。开发先运行 `bash sim/go2w/acceptance/run-stand-probe.sh implementation`，再用同入口的 `suite` 逐项验收并存进度。独立复测直接用 `suite --fresh`，执行相同矩阵并生成新证据。命令输出含 ROS 环境、就绪、复位、动作及采样计时。
 
+站立前探先确认是否需要到点转向和主动停稳。保持原朝向的场景沿用[共用验收约定](references/stand-probe.md)里的已验证节点行为。复测恢复时先用 `summary` 读取已验证报告，按待跑项继续。
+
 ## 在仿真容器里调用脚本
 
 用当前 Profile 的 ROS 与执行器 overlay。这些命令以 `${LOOM_SKILL_DIR}` 指向的只读 Skill 目录运行，输出写入当前 Bundle。

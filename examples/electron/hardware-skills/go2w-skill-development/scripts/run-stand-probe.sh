@@ -2,6 +2,10 @@
 set -eo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ ${1:-} == summary ]]; then
+    shift
+    exec python3 "$PWD/.qywx/development/go2w/hardware-skill-development-loop/scripts/checkpoint.py" "$@" report
+fi
 before=$(date +%s%N)
 source /opt/ros/humble/setup.bash
 source /opt/go2w-install/local_setup.bash

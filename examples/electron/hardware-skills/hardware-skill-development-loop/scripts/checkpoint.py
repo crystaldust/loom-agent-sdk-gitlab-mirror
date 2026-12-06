@@ -46,6 +46,26 @@ def check(root, path):
     return document
 
 
+def acceptance_summary(root, document):
+    cases = read_json(workspace_file(root, PLAN))["cases"]
+    passed = document["passed"]
+    results = {}
+    for case in cases:
+        if case not in passed:
+            continue
+        entry = passed[case]
+        data = read_json(workspace_file(root, entry["report"]))
+        results[case] = {**entry, **{key: data[key] for key in
+                         ("displacement_m", "pose_delta_m", "timings_ms", "checks") if key in data}}
+        for window in ("pre", "post"):
+            if isinstance(data.get(window), dict):
+                results[case][window] = {key: data[window][key] for key in
+                                         ("pose_mean", "max_speed_mps", "sim_window_s", "standing")
+                                         if key in data[window]}
+    pending = [case for case in cases if case not in passed]
+    return {"complete": not pending, "pending": pending, "passed": results}
+
+
 def save(path, document):
     with tempfile.NamedTemporaryFile(
         dir=path.parent, mode="w", encoding="utf-8", delete=False
@@ -69,6 +89,7 @@ def main():
     init = commands.add_parser("init")
     init.add_argument("--input", action="append", required=True)
     commands.add_parser("show")
+    commands.add_parser("report")
     record = commands.add_parser("record")
     record.add_argument("case")
     record.add_argument("--mission", required=True)
@@ -105,7 +126,8 @@ def main():
                     raise ValueError(f"Existing passing record is immutable: {args.case}")
                 document["passed"][args.case] = entry
                 save(path, document)
-        print(json.dumps(document, ensure_ascii=False, indent=2))
+        output = acceptance_summary(root, document) if args.command == "report" else document
+        print(json.dumps(output, ensure_ascii=False, indent=2))
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
         print(error, file=sys.stderr)
         return 2
