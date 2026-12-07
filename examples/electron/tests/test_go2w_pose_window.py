@@ -3,6 +3,8 @@
 import math
 from pathlib import Path
 import sys
+import subprocess
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
@@ -74,6 +76,27 @@ class StrictStandProbeTest(unittest.TestCase):
         checks = verify_rejection(trace)["checks"]
         self.assertFalse(checks["stationary"])
         self.assertFalse(checks["no_wheel_motion_request"])
+
+
+class PluginReceiptTest(unittest.TestCase):
+    def test_rejects_duplicate_registration_in_current_startup(self):
+        script = Path(sys.path[0]) / "build-plugin.sh"
+        with tempfile.TemporaryDirectory() as test_dir:
+            directory = Path(test_dir).resolve()
+            plugin = directory / "libprobe.so"
+            plugin.write_bytes(b"sample")
+            executor = directory / "executor.log"
+            loaded = f"[agent_core][INFO] bt plugin loaded: {plugin}\n"
+            duplicate = "[agent_core][WARN] bt plugin register failed: ID [WaitForOdomStop] already registered\n"
+            ready = "Agent executor ready\n"
+            command = ["bash", str(script), "verify", test_dir, plugin.name, str(executor)]
+            executor.write_text(loaded + duplicate + ready)
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("already registered", result.stderr)
+            executor.write_text(loaded + duplicate + ready + loaded + ready)
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
