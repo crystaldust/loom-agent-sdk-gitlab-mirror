@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -28,7 +29,7 @@ import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFi
 import { checkSkillsDemo } from './skills-smoke'
 import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
-import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
+import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory, projectDesignStorageRoot } from './project-design'
 import { DrawingSessionWorkspace, type DrawingRun } from './drawing-run'
 import { AssistantDrawingDraft, completeDrawingResult, initializeAccountDesign, readWorkspaceDesign, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
 import { accountDirectoryName, ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
@@ -41,8 +42,8 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
-import { readDockerProfile, type DockerProfile } from './docker-profile'
-import { hardwareWorkspaceBinding, importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
+import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
+import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
 
 export type DemoAgentEvent = AgentEvent & {
@@ -136,7 +137,7 @@ const diagramSmokeMode = process.argv.includes('--smoke-diagram')
 const smokeMode = diagramSmokeMode || process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
 const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = '## Reload check\n\nThe assistant is **stream'
-const smokeFullText = smokePartialText + 'ing before reload.**\n\n| Status |\n| --- |\n| Ready |'
+const smokeFullText = smokePartialText + 'ing before reload.**\n\n| Status |\n| --- |\n| Ready |\n\nSee the note.[^reply]\n\n[^reply]: The original text is copyable.'
 const smokeThinkingPrompt = '读取工作区文件并验证模型思考。'
 const smokeThinkingPartial = '我先读取工作区文件。'
 const smokeThinkingFull = smokeThinkingPartial + '然后核对返回内容。'
@@ -554,7 +555,7 @@ function stopRunBudget(chat: NonNullable<typeof liveChat>): void {
 }
 
 function projectDesignRoot(): string {
-  return join(realpathSync(app.getPath('userData')), 'project-designs')
+  return projectDesignStorageRoot(homedir(), app.getPath('userData'))
 }
 
 function accountDrawingDirectory(userId?: string): string {
@@ -941,8 +942,10 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const designPath = storageDirectory && join(storageDirectory, 'app-design.json')
   let migrationWarning: string | undefined
   if (accountWorkspace && designPath) {
-    assertProjectDesignIsolation(projectDesignRoot(), [scene === 'drawing' ? accountWorkspace : regularWorkspace, ...(skillsDirs ?? []),
-      ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
+    if (scene === 'drawing' || assistantDrawing) {
+      assertProjectDesignIsolation(projectDesignRoot(), [scene === 'drawing' ? accountWorkspace : regularWorkspace,
+        ...(skillsDirs ?? []), ...(domainKnowledgeDir ? [domainKnowledgeDir] : [])])
+    }
     migrationWarning = initializeAccountDesign(designPath, join(accountWorkspace, 'app-design.json'))
   }
   const projectDesign = scene === 'drawing' && storageDirectory && designPath ? new ProjectDesignStore(storageDirectory, designPath) : undefined
@@ -1561,6 +1564,19 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
         && /[0-9]/.test(node.querySelector('.tool-duration')?.textContent)).length === 2`
     await waitForSmokeUi(window, [singleUser, fullAssistant, messageTimesVisible, twoCompletedTools, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history and tool timings visible after reload')
 
+    const footnoteNavigation = await window.webContents.executeJavaScript(`
+      (async () => {
+        const footnote = document.querySelector('.msg.assistant [data-footnote-ref]');
+        if (!footnote) throw new Error('Markdown footnote was not rendered');
+        footnote.click();
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return { hasFragment: Boolean(location.hash), ipcAvailable: Boolean(await window.agentChat.getState()) };
+      })()
+    `)
+    if (footnoteNavigation.hasFragment || !footnoteNavigation.ipcAvailable) {
+      throw new Error('Markdown navigation changed the chat page identity')
+    }
+
     const writeClipboard = clipboard.writeText
     let copiedReply: string | undefined
     clipboard.writeText = (text) => { copiedReply = text }
@@ -2089,6 +2105,10 @@ async function runAutomatedSmokeCheck(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  if (!dockerMode && !app.requestSingleInstanceLock()) {
+    app.exit(0)
+    return
+  }
   if (hardwareImportMode) await restoreHardwareSelection()
   registerIpc()
   mainWindow = new BrowserWindow({
@@ -2123,9 +2143,14 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' || smokeMode) {
+  if (!dockerMode || process.platform !== 'darwin' || smokeMode) {
     app.quit()
   }
+})
+
+app.on('second-instance', () => {
+  if (mainWindow?.isMinimized()) mainWindow.restore()
+  mainWindow?.focus()
 })
 
 app.on('before-quit', async (event) => {

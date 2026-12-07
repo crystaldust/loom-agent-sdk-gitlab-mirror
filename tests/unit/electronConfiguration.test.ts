@@ -7,8 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
-import { readDockerProfile } from '../../examples/electron/docker-profile.js'
-import { hardwareWorkspaceBinding } from '../../examples/electron/hardware-project.js'
+import { hardwareWorkspaceBinding, readDockerProfile } from '../../examples/electron/docker-profile.js'
 import * as appDesign from '../../examples/electron/app-design.js'
 import * as projectDesign from '../../examples/electron/project-design.js'
 import * as drawingRun from '../../examples/electron/drawing-run.js'
@@ -107,6 +106,7 @@ async function fixture(
   const electron = {
     app: {
       whenReady: () => Promise.resolve(), getPath: () => dir, setPath: () => {},
+      requestSingleInstanceLock: () => true,
       on: (event: string, callback: (...args: any[]) => Promise<any>) => appEvents.set(event, callback),
       quit: () => {}, exit: (code: number) => { exitCodes.push(code) },
     },
@@ -147,6 +147,7 @@ async function fixture(
   }
   const context = {
     require: (name: string) => name === 'electron' ? electron
+      : name === 'node:os' ? { homedir: () => dir }
       : name === '@loom/agent-sdk' ? {
           createSessionManager,
           listSkills,
@@ -192,8 +193,8 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
-      : name === './docker-profile' ? { readDockerProfile }
-      : name === './hardware-project' ? { hardwareWorkspaceBinding, importHardwareProject, restoreHardwareProject }
+      : name === './docker-profile' ? { hardwareWorkspaceBinding, readDockerProfile }
+      : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
           prepareHardwareDocker,
@@ -410,6 +411,20 @@ it('passes the profile workspace to all Docker history operations', async () => 
 })
 
 describe('Electron configuration persistence', () => {
+  it('starts a plain assistant when the working directory contains host drawing storage', async () => {
+    const f = await fixture(async () => ({
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+      dispose: async () => {},
+    }))
+    try {
+      await expect(f.configure('fixture', { workspaceRoot: f.dir, permissionMode: 'bypassPermissions' }))
+        .resolves.toMatchObject({ scene: 'assistant' })
+      expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'bypassPermissions' }))
+    } finally {
+      f.cleanup()
+    }
+  })
+
   it('uses the bundled reference directory for the former generated default', async () => {
     const f = await fixture(async () => ({
       getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
@@ -703,7 +718,7 @@ it('keeps ordinary chat available when a damaged legacy drawing cannot be migrat
   try {
     const userData = realpathSync(f.dir)
     const accountWorkspace = join(userData, 'drawing-workspaces', accountDirectoryName())
-    const storageRoot = join(userData, 'project-designs')
+    const storageRoot = projectDesign.projectDesignStorageRoot(f.dir, userData)
     const storage = projectDesign.projectDesignDirectory(storageRoot, accountWorkspace)
     mkdirSync(accountWorkspace, { recursive: true })
     const legacyPath = join(accountWorkspace, 'app-design.json')
@@ -784,7 +799,7 @@ it('accepts Write or Edit on the drawing file, and rejects failed or unrelated s
   try {
     const userData = realpathSync(f.dir)
     const accountWorkspace = join(userData, 'drawing-workspaces', accountDirectoryName())
-    const directory = projectDesign.projectDesignDirectory(join(userData, 'project-designs'), accountWorkspace)
+    const directory = projectDesign.projectDesignDirectory(projectDesign.projectDesignStorageRoot(f.dir, userData), accountWorkspace)
     accountPath = join(directory, 'app-design.json')
     mkdirSync(accountWorkspace, { recursive: true })
     writeFileSync(join(accountWorkspace, 'app-design.json'), JSON.stringify(diagramMock.mockAppDesign))
@@ -989,7 +1004,7 @@ it('saves final project designs and binds changes to the proposal shown in the q
       expect.objectContaining({ diagram: expect.any(Object) }),
     ])
     const accountWorkspace = join(realpathSync(f.dir), 'drawing-workspaces', accountDirectoryName())
-    const directory = projectDesign.projectDesignDirectory(join(realpathSync(f.dir), 'project-designs'), accountWorkspace)
+    const directory = projectDesign.projectDesignDirectory(projectDesign.projectDesignStorageRoot(f.dir, f.dir), accountWorkspace)
     const store = new projectDesign.ProjectDesignStore(directory, join(directory, 'app-design.json'))
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
     expect(existsSync(contextPath!)).toBe(false)

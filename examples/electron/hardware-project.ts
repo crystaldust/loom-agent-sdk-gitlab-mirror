@@ -4,7 +4,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } fr
 import { parse } from 'yaml'
 import { z } from 'zod'
 import { archivePath, copyProjectDirectory, unpackProjectArtifact, unpackProjectZip } from './project-archive'
-import { isWithin, normalizeContainerPath, operationSchema, parseQywx, qywxId, qywxTemplateSnapshot, qywxTemplates, startupSchema, text, type QywxOperation } from './qywx-config'
+import { isWithin, normalizeContainerPath, operationSchema, parseQywx, qywxId, qywxTemplateSnapshot, qywxTemplateSnapshotSchema, qywxTemplates, startupSchema, text, type QywxOperation } from './qywx-config'
 
 const ARCHIVE_LIMIT = 128 * 1024 * 1024
 const METADATA_LIMIT = 128 * 1024
@@ -64,6 +64,7 @@ const profileSchema = z.strictObject({
     id: qywxId, target: containerPath, delivery: z.enum(['mount', 'copy']), read_only: z.literal(true).default(true),
   })).default([]),
 })
+const savedPlacementSchema = z.strictObject({ workingDirectory: containerPath, template: qywxTemplateSnapshotSchema })
 const composeSchema = z.object({ services: z.record(text, z.object({ image: imageName })) })
 const developmentCatalogSchema = z.strictObject({
   catalogs: z.array(z.strictObject({ path: text.regex(/^[a-z][a-z0-9_-]*\/catalog\.yaml$/) })).min(1),
@@ -107,18 +108,11 @@ export interface HardwareProject {
   root: string
   bundle: string
   setupScript?: string
+  installDirectory: string
   artifacts: HardwareArtifact[]
   operations: { initialize?: QywxOperation; build?: QywxOperation; startup: QywxOperation[] }
   artifactInputs: Array<Awaited<ReturnType<typeof readArtifact>>>
   runOptions?: z.infer<typeof resolvedContainerOptions>
-}
-
-export function hardwareWorkspaceBinding(root: string, workspaceId: string, workspaceRoot: string) {
-  return {
-    workspaceId,
-    hostStateDir: join(root, 'state'),
-    mounts: [{ hostPath: join(root, 'workspace'), containerPath: workspaceRoot, readOnly: false }],
-  }
 }
 
 export type HardwareProjectSource = 'zip' | 'directory'
@@ -353,7 +347,8 @@ async function readProjectSource(source: string) {
 }
 
 async function resolveHardwareProject(
-  root: string, id: string, selected: string, source: Awaited<ReturnType<typeof readProjectSource>>, stage?: string,
+  root: string, id: string, selected: string, source: Awaited<ReturnType<typeof readProjectSource>>,
+  { stage, savedPlacement }: { stage?: string; savedPlacement?: z.infer<typeof savedPlacementSchema> } = {},
 ) {
   const { bundle, release, qywxRelativePath, qywxDir, sdk, profiles, docsSource } = source
   const profileLocation = profiles.find(profile => profile.name === selected)
@@ -362,10 +357,11 @@ async function resolveHardwareProject(
   const { runtime, build, startup, artifacts: declaredArtifacts } = await readConfig(profilePath, profileSchema)
   const workspaceRoot = runtime.workspace ?? (runtime.kind === 'compose' ? '/ros2_ws' : '/workspace')
   const domainKnowledgeDir = posix.join(HARDWARE_BUNDLE_MOUNT, qywxRelativePath)
-  const snapshot = qywxTemplateSnapshot()
+  const snapshot = savedPlacement?.template ?? qywxTemplateSnapshot()
   const beforePlacement = qywxTemplates(snapshot, workspaceRoot, posix.dirname(domainKnowledgeDir),
     posix.join(domainKnowledgeDir, 'qywx.yaml'), sdk.variables)
-  const placement = beforePlacement.expand(sdk.workspace.placement.target, posix.join(domainKnowledgeDir, 'qywx.yaml'))
+  const placement = savedPlacement?.workingDirectory
+    ?? beforePlacement.expand(sdk.workspace.placement.target, posix.join(domainKnowledgeDir, 'qywx.yaml'))
   const workingDirectory = resolvePath(workspaceRoot, placement)
   if (!isWithin(workspaceRoot, workingDirectory)) throw new Error(`workspace.placement.target 超出工作区：${placement}`)
   const sourcePlacement = posix.relative(workspaceRoot, workingDirectory)
@@ -419,6 +415,7 @@ async function resolveHardwareProject(
 
   const artifacts: HardwareProject['artifacts'] = []
   const artifactInputs: HardwareProject['artifactInputs'] = []
+  const buildOutputs = colconBuildOutputs(operations.build)
   for (const { id: artifactId, target, delivery } of declaredArtifacts) {
     const record = release.artifacts.find(artifact => artifact.id === artifactId)
     if (!record || artifactInputs.some(input => input.artifact.id === artifactId)) {
@@ -452,16 +449,17 @@ async function resolveHardwareProject(
       workspaceRoot, workingDirectory, domainKnowledgeDir, skillsDirs, exampleTask,
     },
     id, root, bundle: join(root, relative(stage ?? root, bundle)),
+    installDirectory: buildOutputs?.install ?? posix.join(workspaceRoot, 'install'),
     setupScript, artifacts, artifactInputs, operations,
     runOptions,
   }
-  return { project, sourcePlacement }
+  return { project, sourcePlacement, placement: { workingDirectory, template: snapshot } }
 
   function addArtifactMount(source: string, target: string, input: HardwareProject['artifactInputs'][number]) {
     const reserved = [
       '/opt/loom', '/opt/ros', '/var/loom-home/.loom', HARDWARE_BUNDLE_MOUNT,
       posix.join(workingDirectory, '.qywx'), posix.join(workspaceRoot, 'delivery'),
-      posix.join(workspaceRoot, 'log', 'ros'), ...artifacts.map(artifact => artifact.target),
+      posix.join(workspaceRoot, 'log', 'ros'), ...Object.values(buildOutputs ?? {}), ...artifacts.map(artifact => artifact.target),
     ]
     const overlap = reserved.find(path => isWithin(path, target) || isWithin(target, path))
     if (overlap || isWithin(target, workspaceRoot) || isWithin(target, workingDirectory)) {
@@ -495,6 +493,25 @@ async function resolveHardwareProject(
   }
 }
 
+function colconBuildOutputs(build: QywxOperation | undefined) {
+  if (!build || posix.basename(build.command[0]) !== 'colcon' || !build.command.includes('build')) return
+  const outputNames = { '--build-base': 'build', '--install-base': 'install', '--log-base': 'log' } as const
+  const outputs = { build: 'build', install: 'install', log: 'log' }
+  for (const [index, arg] of build.command.entries()) {
+    if (arg === '--') break
+    const separator = arg.indexOf('=')
+    const option = separator < 0 ? arg : arg.slice(0, separator)
+    if (!Object.hasOwn(outputNames, option)) continue
+    const value = separator < 0 ? build.command[index + 1] : arg.slice(separator + 1)
+    if (value && !value.startsWith('--')) outputs[outputNames[option as keyof typeof outputNames]] = value
+  }
+  return {
+    build: normalizeContainerPath(posix.resolve(build.workdir, outputs.build)),
+    install: normalizeContainerPath(posix.resolve(build.workdir, outputs.install)),
+    log: normalizeContainerPath(posix.resolve(build.workdir, outputs.log)),
+  }
+}
+
 function expandEnvironment(environment: Record<string, string>, expand: (value: string) => string) {
   return Object.fromEntries(Object.entries(environment).map(([key, value]) => [key, expand(value)]))
 }
@@ -520,14 +537,18 @@ export async function restoreHardwareProject(
   const canonical = source.profiles.find(entry => entry.name === profile)
   const legacy = source.profiles.find(entry => entry.legacyName === profile)
   const selected = preferLegacyName ? legacy ?? canonical : canonical ?? legacy
-  return (await resolveHardwareProject(root, id, selected?.name ?? profile, source)).project
+  const placementPath = join(root, 'placement.json')
+  const placement = await checkedRead(placementPath, METADATA_LIMIT, true)
+  const savedPlacement = placement && parseQywx(placement, placementPath, savedPlacementSchema, true)
+  return (await resolveHardwareProject(root, id, selected?.name ?? profile, source, { savedPlacement })).project
 }
 
 export async function importHardwareProject(
   path: string, home: string, kind: HardwareProjectSource = 'zip', chooseProfile?: ChooseHardwareProfile,
 ): Promise<HardwareProject | undefined> {
   await mkdir(home, { recursive: true, mode: 0o700 })
-  const stage = await mkdtemp(join(home, '.import-'))
+  const projectHome = await realpath(home)
+  const stage = await mkdtemp(join(projectHome, '.import-'))
   try {
     const source = join(stage, 'source')
     const sourceId = kind === 'directory' ? await stageDirectory(path, source) : await stageZip(path, source)
@@ -540,8 +561,14 @@ export async function importHardwareProject(
     if (!location) throw new Error(`QYWX Docker Profile 不存在：${selected}`)
     // The disk key continues to identify the same imported directory even when its canonical Product ID differs.
     const id = names.length === 1 ? sourceId : createHash('sha256').update(JSON.stringify([sourceId, location.legacyName])).digest('hex')
-    const root = join(home, id)
-    const { project, sourcePlacement } = await resolveHardwareProject(root, id, selected, projectSource, stage)
+    const root = join(projectHome, id)
+    const reuse = async () => {
+      const existing = await restoreHardwareProject(projectHome, id, selected)
+      await ensureHardwareArtifacts(existing)
+      return existing
+    }
+    if ((await statIfPresent(root))?.isDirectory()) return await reuse()
+    const { project, sourcePlacement, placement } = await resolveHardwareProject(root, id, selected, projectSource, { stage })
     const workspace = join(stage, 'workspace')
     await cp(dirname(projectSource.qywxDir), join(workspace, sourcePlacement), { recursive: true, errorOnExist: true, force: false })
     const docs = join(workspace, '.qywx-import')
@@ -553,13 +580,14 @@ export async function importHardwareProject(
     await mkdir(join(workspace, 'delivery'), { recursive: true })
     await mkdir(join(workspace, 'log', 'ros'), { recursive: true })
     await mkdir(join(stage, 'state'), { mode: 0o700 })
+    await writeFile(join(stage, 'placement.json'), JSON.stringify(placement), { flag: 'wx', mode: 0o600 })
 
     try {
       await rename(stage, root)
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException
       if (!['EEXIST', 'ENOTEMPTY'].includes(code ?? '') || !(await statIfPresent(root))?.isDirectory()) throw error
-      await ensureHardwareArtifacts(project)
+      return await reuse()
     }
     return project
   } finally {

@@ -74,6 +74,10 @@ function hash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
 }
 
+export function projectDesignStorageRoot(homeDir: string, userData: string): string {
+  return join(realpathSync(homeDir), '.loom', 'agent-sdk', 'electron-demo', hash(realpathSync(userData)))
+}
+
 export function projectDesignDirectory(root: string, workspace: string, userId?: string): string {
   return join(root, hash(JSON.stringify([userId ?? null, workspace])))
 }

@@ -75,10 +75,9 @@ export const startupSchema = z.union([
   }),
 ])
 
-function formatDate(date: Date, format: string, utc: boolean) {
-  const value = utc ? new Date(date.getTime()) : new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+function formatDate(time: number, format: string, offset: number) {
+  const value = new Date(time + offset * 60_000)
   const pad = (number: number, width = 2) => String(number).padStart(width, '0')
-  const offset = utc ? 0 : -date.getTimezoneOffset()
   const parts: Record<string, string> = {
     Y: pad(value.getUTCFullYear(), 4), m: pad(value.getUTCMonth() + 1), d: pad(value.getUTCDate()),
     H: pad(value.getUTCHours()), M: pad(value.getUTCMinutes()), S: pad(value.getUTCSeconds()),
@@ -91,14 +90,27 @@ function formatDate(date: Date, format: string, utc: boolean) {
   })
 }
 
-export function qywxTemplateSnapshot() {
+const templateEnvironmentKeys = ['DISPLAY', 'WAYLAND_DISPLAY', 'LANG', 'LC_ALL', 'TZ'] as const
+export const qywxTemplateSnapshotSchema = z.strictObject({
+  time: z.number().int(),
+  timezoneOffset: z.number().int().min(-1440).max(1440),
+  environment: z.partialRecord(z.enum(templateEnvironmentKeys), z.string()),
+})
+type QywxTemplateSnapshot = z.infer<typeof qywxTemplateSnapshotSchema>
+
+export function qywxTemplateSnapshot(): QywxTemplateSnapshot {
   // The platform explicitly supplies presentation/locale settings. Credentials and arbitrary host env stay on the host.
-  const environment = new Map(['DISPLAY', 'WAYLAND_DISPLAY', 'LANG', 'LC_ALL', 'TZ'].map(name => [name, process.env[name]]))
-  return { date: new Date(), environment }
+  const now = new Date()
+  const environment: QywxTemplateSnapshot['environment'] = {}
+  for (const name of templateEnvironmentKeys) {
+    const value = process.env[name]
+    if (value !== undefined) environment[name] = value
+  }
+  return { time: now.getTime(), timezoneOffset: -now.getTimezoneOffset(), environment }
 }
 
 export function qywxTemplates(
-  { date, environment }: ReturnType<typeof qywxTemplateSnapshot>,
+  { time, timezoneOffset, environment }: QywxTemplateSnapshot,
   workspaceRoot: string, sdkRoot: string, file: string, declarations: Record<string, string>,
 ) {
   const variables = new Map<string, string>()
@@ -112,12 +124,10 @@ export function qywxTemplates(
       if (escaped) return '${' + key + '}'
       if (variables.has(key)) return variables.get(key)!
       if (Object.hasOwn(paths, key)) return paths[key]
-      if (key.startsWith('env:') && environment.has(key.slice(4))) {
-        const entry = environment.get(key.slice(4))
-        if (entry !== undefined) return entry
-      }
-      if (key.startsWith('date:')) return formatDate(date, key.slice(5), false)
-      if (key.startsWith('utcdate:')) return formatDate(date, key.slice(8), true)
+      const envKey = key.slice(4) as keyof typeof environment
+      if (key.startsWith('env:') && Object.hasOwn(environment, envKey)) return environment[envKey]!
+      if (key.startsWith('date:')) return formatDate(time, key.slice(5), timezoneOffset)
+      if (key.startsWith('utcdate:')) return formatDate(time, key.slice(8), 0)
       throw new Error(`模板参数不可用：${key}`)
     })
   }

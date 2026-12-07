@@ -304,9 +304,31 @@ test('mounts Artifacts only at explicit Profile targets, leaving the colcon outp
     name: 'build', workdir: '/ros2_ws', setup: [], command: ['colcon', 'build', '--merge-install'],
   })
 
-  profile[1] = profile[1].replace('/ros2_ws/prebuilt-nav', '/ros2_ws/delivery')
+  profile[1] = profile[1].replace('/ros2_ws/prebuilt-nav', '/ros2_ws/install')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/install/)
+
+  profile[1] = profile[1].replace('/ros2_ws/install', '/ros2_ws/delivery')
   await writeFile(zip, zipFile(files))
   await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/delivery/)
+
+  const defaultBuild = profile[1]
+  for (const [target, command] of [
+    ['output', 'colcon, build, --install-base=output'],
+    ['build', 'colcon, build'],
+    ['custom-logs', 'colcon, --log-base, custom-logs, build'],
+  ]) {
+    profile[1] = defaultBuild.replace('/ros2_ws/delivery', '/ros2_ws/' + target)
+      .replace('colcon, build, --merge-install', command)
+    await writeFile(zip, zipFile(files))
+    await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突/)
+  }
+  profile[1] = defaultBuild.replace('/ros2_ws/delivery', '/ros2_ws/prebuilt-nav')
+    .replace('colcon, build, --merge-install', 'colcon, build, --install-base, output')
+  await writeFile(zip, zipFile(files))
+  const customOutput = await importHardwareProject(zip, home)
+  assert.equal(customOutput.installDirectory, '/ros2_ws/output')
+  profile[1] = defaultBuild
 
   profile[1] = profile[1].replace('/ros2_ws/delivery', '/opt/nav')
   profile[1] = profile[1].replace('build:', '  - id: other\n    target: /opt/other\n    delivery: mount\nbuild:')
@@ -323,6 +345,39 @@ test('mounts Artifacts only at explicit Profile targets, leaving the colcon outp
   profile[1] = profile[1].replace('/opt/other', '/opt/nav/overlap')
   await writeFile(zip, zipFile(files))
   await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/opt\/nav/)
+})
+
+test('reuses the first placement when a directory template expands differently after restart', async t => {
+  const RealDate = Date
+  let now = RealDate.parse('2026-12-02T23:59:59Z')
+  global.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])) }
+    static now() { return now }
+  }
+  t.after(() => { global.Date = RealDate })
+  const directory = await temp(t)
+  const home = join(directory, 'projects')
+  const zip = join(directory, 'dated-workspace.zip')
+  const payload = await artifactArchive({ name: 'install/plugin', type: 'file' })
+  const files = projectFiles(payload)
+  const sdk = files.find(([name]) => name.endsWith('/qywx.yaml'))
+  sdk[1] = sdk[1]
+    .replace('variables:\n', 'variables:\n  PROJECT_DIR: ${QYWX_WORKSPACE}/src/code-${utcdate:%Y%m%d}\n')
+    .replace('target: ${QYWX_WORKSPACE}/src/code', 'target: ${PROJECT_DIR}')
+  files.find(([name]) => name.endsWith('/profile.yaml'))[1] +=
+    'build:\n  workdir: ${PROJECT_DIR}\n  command: [colcon, build]\n'
+  await writeFile(zip, zipFile(files))
+  const first = await importHardwareProject(zip, home)
+  assert.equal(first.info.workingDirectory, '/ros2_ws/src/code-20261202')
+  now = RealDate.parse('2026-12-03T00:00:01Z')
+
+  const restored = await restoreHardwareProject(home, first.id, first.info.profile)
+  const reimported = await importHardwareProject(zip, home)
+  assert.equal(restored.info.workingDirectory, first.info.workingDirectory)
+  assert.equal(reimported.info.workingDirectory, first.info.workingDirectory)
+  assert.equal(restored.operations.build.workdir, first.info.workingDirectory)
+  assert.equal(reimported.operations.build.workdir, first.info.workingDirectory)
+  assert.equal(await readFile(join(first.root, 'workspace/src/code-20261202/project.txt'), 'utf8'), 'original source')
 })
 
 test('accepts QYWX v1.2.0 Compose instance scheduling and validates its fields', async t => {

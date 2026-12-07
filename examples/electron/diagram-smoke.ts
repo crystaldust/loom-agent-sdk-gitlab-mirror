@@ -1,10 +1,11 @@
 import { app, clipboard, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { createAgentSession } from '@loom/agent-sdk'
 import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
-import { projectDesignDirectory } from './project-design'
+import { projectDesignDirectory, projectDesignStorageRoot } from './project-design'
 import { accountDirectoryName, ResultHistory } from './result-history'
 import {
   mockAppDesign, mockAppDesignRevisionPrompt, mockAssistantDrawingPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
@@ -32,7 +33,7 @@ const legacyAppDesign = {
 function accountBaselinePath(userId?: string): string {
   const userData = realpathSync(app.getPath('userData'))
   const scratchParent = join(userData, 'drawing-workspaces', accountDirectoryName(userId))
-  return join(projectDesignDirectory(join(userData, 'project-designs'), scratchParent, userId), 'app-design.json')
+  return join(projectDesignDirectory(projectDesignStorageRoot(homedir(), userData), scratchParent, userId), 'app-design.json')
 }
 
 export async function checkDiagramDemo(window: BrowserWindow, closeSession: () => Promise<void>): Promise<void> {
@@ -738,7 +739,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   const otherUserId = 'drawing-account-b'
   const workspace = join(app.getPath('userData'), 'old-shared-drawing-workspace')
   mkdirSync(workspace, { recursive: true })
-  const store = join(app.getPath('userData'), 'project-designs')
+  const store = projectDesignStorageRoot(homedir(), app.getPath('userData'))
   mkdirSync(store, { recursive: true })
   const editProbe = join(store, 'edit-probe.json')
   writeFileSync(editProbe, 'original', { flag: 'wx' })

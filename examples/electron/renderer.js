@@ -731,7 +731,19 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt)
         for (const link of template.content.querySelectorAll('a[href]')) {
           const url = link.getAttribute('href')
-          if (!/^https?:\/\//i.test(url) && !url.startsWith('#' + footnotePrefix)) link.removeAttribute('href')
+          if (url.startsWith('#' + footnotePrefix)) {
+            const target = template.content.getElementById(url.slice(1))
+            if (target) {
+              link.addEventListener('click', event => {
+                event.preventDefault()
+                if (target.tabIndex < 0) target.setAttribute('tabindex', '-1')
+                target.focus({ preventScroll: true })
+                target.scrollIntoView({ block: 'nearest' })
+              })
+              continue
+            }
+          }
+          if (!/^https?:\/\//i.test(url)) link.removeAttribute('href')
         }
         body.replaceChildren(template.content)
         body.classList.add('markdown')
