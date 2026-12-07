@@ -39,6 +39,7 @@ import {
   type ThreadStartParams,
   type ThreadStartResult,
   type TurnSendParams,
+  type WebToolRespondParams,
 } from './protocol/v1.js'
 import type { WorkspaceHistoryBinding } from './protocol/workspaceScope.js'
 import type { RuntimeTimeoutPhase, SessionStartupProgress } from './types.js'
@@ -456,6 +457,14 @@ export class AppServerClient {
     })
     const parsed = OkResultSchema.safeParse(raw)
     return parsed.success && parsed.data.ok
+  }
+
+  async respondWebTool(params: WebToolRespondParams): Promise<void> {
+    if (!this.proc || hasExited(this.proc) || this.disposed) return
+    await this.callRpc(APP_SERVER_METHODS.webToolRespond, params, {
+      phase: 'web_tool',
+      budgetMs: DEFAULT_CONTROL_RPC_TIMEOUT_MS,
+    })
   }
 
   private async waitForStderrDrain(timeoutMs: number): Promise<void> {

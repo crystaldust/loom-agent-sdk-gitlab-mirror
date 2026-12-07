@@ -28,7 +28,7 @@ sequenceDiagram
   SDK->>RT: spawn 独占子进程 (POSIX detached + stdio[0..3] / Windows stdio[0..2])
   SDK->>RT: RPC initialize (protocolVersion='v1', capabilities=['thread-api'], timeout=30s)
   RT-->>SDK: 返回 protocolVersion='v1' 及 capabilities ('thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1', 'sdk-thinking-v1')
-  SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、skillsDirs、持久化、permissionMode 与 8 基础工具[配 skillsDirs 时含 Skill 共 9 工具]白名单, timeout=10s)
+  SDK->>RT: RPC thread/start (内存管道传入 apiKey、dirs、skillsDirs、持久化、permissionMode 与 8 基础工具与按会话启用的可选工具白名单, timeout=10s)
   RT-->>SDK: 返回匹配 threadId、logId、生效 permissionMode 与恢复摘要 (restored / restoredMessageCount)
   SDK-->>Host: resolve(AgentSession) (lifecycle='ready')
   Note over SDK,Host: 下一事件循环 tick (setTimeout 0) 投递 session.state('ready')；若发生权限降级紧随发出 diagnostic(warn)
@@ -39,7 +39,7 @@ sequenceDiagram
 
 - **消除启动竞态**：`session.state`（`state: 'ready'`）在 `createAgentSession` resolve 之后的下一 tick（`setTimeout(..., 0)`）投递，确保在 `const session = await createAgentSession(...)` 后 `onEvent` 访问 `session` 不会读到 `undefined`。
 - **启动失败**：SDK 尝试回收已启动的 Runtime 并返回 `AgentSdkError`，只在确认回收后释放租约。续聊首页读取失败采用同一清理路径。
-- **配置不可变**：模型、工作区、输出目录、行业资料目录、技能目录（`skillsDirs`）、`userId`、`permissionMode` 与 `instructions` 在会话创建时固定，运行期间不能热更新；需要变更时应先 `await session.dispose()` 再重建。
+- **配置不可变**：模型、工作区、输出目录、行业资料目录、技能目录（`skillsDirs`）、网页工具（`webTools`）、`userId`、`permissionMode` 与 `instructions` 在会话创建时固定，运行期间不能热更新；需要变更时应先 `await session.dispose()` 再重建。
 
 `resumeAgentSession(options)` 在同一启动路径上增加持锁读取历史首页，适合历史侧栏的继续对话操作。单会话宿主可通过 `createSessionManager()` 创建、换会话和回收。见 [生命周期 § 3.6](03-lifecycle-and-state-machine.md#36-单会话托管器)。
 
@@ -66,6 +66,7 @@ export interface SessionOptions {
   domainKnowledgeDir?: string
   domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
+  webTools?: WebToolsOptions
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode
@@ -95,6 +96,7 @@ export interface SessionOptions {
 | domainKnowledgeDir | string | 否 | 须为现有可读目录。空字符串、纯空白或非字符串报 invalid_config，目录不可用时报 domain_knowledge_unavailable。文件工具在合法目录内读写免审批 |
 | domainKnowledgeMode | DomainKnowledgeMode | 否 | 可选 hybrid（默认，知识库未命中时声明缺失后再用通用知识补充）或 strict（领域问题未命中时明确说明缺失并拒绝凭通用知识推测）；未配置 domainKnowledgeDir 时传入抛出 invalid_config，详见第 08 章 |
 | skillsDirs | string[] | 否 | 1 至 16 个显式技能目录，按声明顺序优先并按 realpath 去重。格式错报 invalid_config，目录异常或指向受保护 ~/.loom 时报 skills_unavailable。文件工具在合法目录内读写免审批，技能调用见第 08 章 |
+| webTools | WebToolsOptions | 否 | 由宿主提供的网页搜索和抓取回调，未配置时关闭。接口见 [06 宿主网页搜索与抓取](06-tools-and-permissions.md#宿主网页搜索与抓取) |
 | instructions | string | 否 | 传入时须为 string；追加注入业务角色与输出规范提示词；不携带默认品牌词，也不提升工具权限 |
 
 ### 2.1 持久化模式与恢复摘要

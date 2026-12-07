@@ -109,6 +109,7 @@ import {
 } from './domainKnowledge.js'
 import { scanSdkResource } from './sdkResourceScan.js'
 import { registerFileReadListener } from '../tools/FileReadTool/FileReadTool.js'
+import { SDK_WEB_TOOLS } from './sdkWebTools.js'
 import { SdkSkillTool } from '../tools/SdkSkillTool/SdkSkillTool.js'
 import { combineAppServerAppendSystemPrompt } from '../services/api/directProviderRequest.js'
 
@@ -988,10 +989,14 @@ export function createProductionTurnRunner(
     const filteredTools = dpState?.allowedTools
       ? rawTools.filter((tool) => dpState.allowedTools!.has(tool.name))
       : rawTools
-    const tools =
+    const toolsWithSkills =
       dpState?.skillsDirs && dpState.skillsDirs.length > 0 && dpState.allowedTools?.has(SdkSkillTool.name)
         ? [...filteredTools.filter((tool) => tool.name !== SdkSkillTool.name), SdkSkillTool]
         : filteredTools
+    const sdkWebTools = SDK_WEB_TOOLS.filter(tool => dpState?.allowedTools?.has(tool.name))
+    const tools = sdkWebTools.length
+      ? [...toolsWithSkills.filter(tool => !sdkWebTools.some(web => web.name === tool.name)), ...sdkWebTools]
+      : toolsWithSkills
     const commandsWithMcp = runtime.mcp.commands.length > 0 ? [...commands, ...runtime.mcp.commands] : commands
     // 兜底 resize（LOOM PATCH）：客户端（webview/loomx）已压缩到 1MB base64 目标，这里只兜
     // 「宿主漏接压缩」的图——超预算才触发 sharp，常见路径零开销；fail-open 见 inboundImageResize.ts。

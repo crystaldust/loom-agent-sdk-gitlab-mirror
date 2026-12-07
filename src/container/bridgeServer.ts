@@ -9,6 +9,7 @@ import { AgentSdkError, errorMessage, scrubApiKey } from '../errors.js'
 import { realpathCanonical } from '../internalDeps.js'
 import {
   BRIDGE_METHODS,
+  BRIDGE_CAPABILITY_WEB_TOOLS,
   BRIDGE_PROTOCOL_VERSION,
   BridgeHostToContainerFrameSchema,
   BridgeInitializeParamsSchema,
@@ -30,6 +31,7 @@ import {
   type BridgeRequestFrame,
 } from '../protocol/bridgeV1.js'
 import type { ArtifactVerifyCandidateFile } from '../protocol/v1.js'
+import type { WebToolName, WebToolReply, WebToolRequest, WebToolsOptions } from '../webTools.js'
 import { validateExecutableFile } from '../runtimeResolver.js'
 import { deletePersistedSessionState, SessionOwner } from '../sessionOwner.js'
 import { hasPersistedSessionState, listPersistedSessions, readSessionMessages } from '../sessionStore.js'
@@ -236,6 +238,7 @@ export class ContainerBridgeServer {
   private proxyPort: number | null = null
   private readonly proxyToken = randomBytes(32).toString('hex')
   private readonly activeLlmStreams = new Map<string, ActiveProxyStream>()
+  private readonly pendingWebTools = new Map<string, (result: WebToolReply) => void>()
   private readonly pendingArtifactVerifies = new Map<
     string,
     { resolve: (res: { ok: true } | { ok: false; error: string }) => void; timer: ReturnType<typeof setTimeout> }
@@ -266,6 +269,7 @@ export class ContainerBridgeServer {
     if (this.shutdownPromise) return this.shutdownPromise
     this.shuttingDown = true
     this.shutdownPromise = (async () => {
+      for (const settle of this.pendingWebTools.values()) settle({ status: 'cancelled' })
       for (const [reqId, pending] of this.pendingArtifactVerifies) {
         clearTimeout(pending.timer)
         this.pendingArtifactVerifies.delete(reqId)
@@ -470,6 +474,37 @@ export class ContainerBridgeServer {
     })
   }
 
+  private hostWebTools(names: WebToolName[]): WebToolsOptions {
+    const call = (request: WebToolRequest, signal: AbortSignal): Promise<WebToolReply> => {
+      const session = this.session
+      const runId = session?.getState().activeRun?.runId
+      if (!session || !runId) return Promise.resolve({ status: 'not_allowed' })
+      if (signal.aborted) return Promise.resolve({ status: 'cancelled' })
+      const reqId = randomUUID()
+      return new Promise(resolve => {
+        const settle = (result: WebToolReply) => {
+          signal.removeEventListener('abort', onAbort)
+          this.pendingWebTools.delete(reqId)
+          resolve(result)
+        }
+        const onAbort = () => settle({ status: 'cancelled' })
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.pendingWebTools.set(reqId, settle)
+        this.writer.writeControl({ kind: 'webTool.req', reqId, sessionId: session.sessionId, runId, request })
+      })
+    }
+    return {
+      ...(names.includes('WebSearch') && { search: async (input, signal) => {
+        const result = await call({ tool: 'WebSearch', input }, signal)
+        return result.status !== 'ok' ? result : 'results' in result ? result.results : { status: 'unavailable' }
+      } }),
+      ...(names.includes('WebFetch') && { fetch: async (input, signal) => {
+        const result = await call({ tool: 'WebFetch', input }, signal)
+        return result.status !== 'ok' ? result : 'page' in result ? result.page : { status: 'unavailable' }
+      } }),
+    }
+  }
+
   private async handleLine(line: string): Promise<void> {
     if (this.shuttingDown) return
     let parsedJson: unknown
@@ -489,6 +524,9 @@ export class ContainerBridgeServer {
     switch (frame.kind) {
       case 'req':
         await this.handleRequest(frame)
+        return
+      case 'webTool.res':
+        this.pendingWebTools.get(frame.reqId)?.(frame.result)
         return
       case 'artifact.verify.res':
         this.handleArtifactVerifyRes(frame)
@@ -579,7 +617,7 @@ export class ContainerBridgeServer {
         this.replyOk(req.id, {
           protocolVersion: BRIDGE_PROTOCOL_VERSION,
           sdkVersion: SDK_VERSION,
-          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1'],
+          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1', BRIDGE_CAPABILITY_WEB_TOOLS],
           platform: process.platform,
           arch: process.arch,
           ...(typeof process.getuid === 'function' ? { uid: process.getuid() } : {}),
@@ -629,6 +667,7 @@ export class ContainerBridgeServer {
               ...(p.domainKnowledgeDir ? { domainKnowledgeDir: p.domainKnowledgeDir } : {}),
               ...(p.domainKnowledgeMode ? { domainKnowledgeMode: p.domainKnowledgeMode } : {}),
               ...(p.skillsDirs ? { skillsDirs: p.skillsDirs } : {}),
+              ...(p.webTools?.length ? { webTools: this.hostWebTools(p.webTools) } : {}),
               ...(p.sessionId ? { sessionId: p.sessionId } : {}),
               ...(p.userId !== undefined ? { userId: p.userId } : {}),
               ...(p.persistence ? { persistence: p.persistence } : {}),
@@ -688,6 +727,7 @@ export class ContainerBridgeServer {
               ...(p.domainKnowledgeDir ? { domainKnowledgeDir: p.domainKnowledgeDir } : {}),
               ...(p.domainKnowledgeMode ? { domainKnowledgeMode: p.domainKnowledgeMode } : {}),
               ...(p.skillsDirs ? { skillsDirs: p.skillsDirs } : {}),
+              ...(p.webTools?.length ? { webTools: this.hostWebTools(p.webTools) } : {}),
               sessionId: p.sessionId,
               ...(p.userId !== undefined ? { userId: p.userId } : {}),
               ...(p.permissionMode ? { permissionMode: p.permissionMode } : {}),

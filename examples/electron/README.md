@@ -47,6 +47,8 @@ npm start
 
 支持通过环境变量预设以下默认值：`DEEPSEEK_API_KEY`、`DEEPSEEK_ANTHROPIC_BASE_URL`、`DEEPSEEK_MODEL`、`LOOM_WORKSPACE_ROOT`、`LOOM_DOMAIN_KNOWLEDGE_DIR`。
 
+设置宿主环境变量 `TAVILY_API_KEY` 后，新建或恢复会话会启用网页搜索和抓取。主进程通过 [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search) 与 [Tavily Extract](https://docs.tavily.com/documentation/api-reference/endpoint/extract) 执行请求。容器可以保持断网。
+
 默认模型为 `deepseek-flash`，已保存的模型或 `DEEPSEEK_MODEL` 可覆盖。旧配置使用官方 DeepSeek 端点且仍填有 `deepseek-chat` 时，请将模型改为 `deepseek-flash`。[DeepSeek API 文档](https://api-docs.deepseek.com/en/)
 
 **上下文长度**默认是 1,024,000 tokens，单次输出上限默认是 384,000 tokens。可在右上角「配置」中填写「上下文长度（tokens）」，或在启动前用环境变量预设默认值：

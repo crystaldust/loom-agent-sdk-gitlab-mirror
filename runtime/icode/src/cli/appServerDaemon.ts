@@ -41,6 +41,7 @@ import {
   type DirectProviderPersistenceMode,
 } from './directProviderState.js'
 import { validateDirectProviderRpc } from './directProviderRpc.js'
+import { respondToSdkWebTool } from './sdkWebTools.js'
 import {
   deletePersistedSessionUnderLock,
   SessionBusyError,
@@ -56,6 +57,8 @@ import {
   SDK_SERVER_CAPABILITY_SKILLS,
   SDK_SERVER_CAPABILITY_THINKING,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
+  SDK_SERVER_CAPABILITY_WEB_TOOLS,
+  WebToolRespondParamsSchema,
 } from '../../../../src/protocol/v1.js'
 
 /**
@@ -333,6 +336,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_OBSERVABILITY,
                   SDK_SERVER_CAPABILITY_THINKING,
                   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
+                  SDK_SERVER_CAPABILITY_WEB_TOOLS,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
@@ -1224,6 +1228,16 @@ export async function runAppServerDispatch(
           const accepted = options.onPermissionRespond?.(threadId, requestId, decision, updatedInput, updatedPermissions)
           const result: AppServerV1.OkResult = { ok: accepted !== false }
           if (id !== undefined) io.write({ id, result })
+          break
+        }
+
+        case SDK_APP_SERVER_METHODS.webToolRespond: {
+          const parsed = WebToolRespondParamsSchema.safeParse(req.params)
+          if (!parsed.success) {
+            fail(id, 'invalid_params', 'Invalid host web tool result')
+            break
+          }
+          if (id !== undefined) io.write({ id, result: { ok: respondToSdkWebTool(parsed.data) } })
           break
         }
 

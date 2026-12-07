@@ -1,6 +1,6 @@
 # 06. 内置工具参考与权限安全模型
 
-本章详解 `@loom/agent-sdk` 的工具白名单、默认权限策略、路径越界与平台安全防御规则，以及 8 个基础内置工具与按需受控 `Skill` 工具的精确输入输出结构。
+本章详解 `@loom/agent-sdk` 的工具白名单、默认权限策略、路径越界与平台安全防御规则，以及 8 个基础内置工具与按需受控 `Skill` 和宿主网页工具的输入输出结构。
 
 ## 1. 工具白名单与能力收口原则
 
@@ -9,9 +9,10 @@
 - **固定启用的 8 个基础内置工具**：`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`AskUserQuestion`、`submit_result`。
 - **按配置启用的受控 `Skill` 工具**：配置非空 `SessionOptions.skillsDirs` 后，Runtime 开放 `Skill` 工具，只读加载授权目录内的 `SKILL.md` 正文，跳过 `disable-model-invocation: true`，过滤越权 frontmatter 和内联 shell 宏。详见 § 4.9 与 [08 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)。
 - **平台临时限制**：在 **Windows (`win32-x64`)** 上，`Bash` 工具当前会被 Runtime 自动从工具池移除，直到能完全验证命令后代进程在壳退出后的可靠回收。其余工具正常可用。
+- **按会话启用的宿主网页工具**：宿主显式传入 `SessionOptions.webTools`，SDK 才声明相应的 `WebSearch` 和 `WebFetch`。
 - **彻底禁用的能力（fail-closed）**：
   - 子代理与团队编排工具（`Agent`、`SendMessage`、`TaskOutput`、`TaskStop`、`TodoWrite`）
-  - 联网与外延工具（`WebFetch`、`WebSearch`、`NotebookEdit`、计划模式切换工具，以及未配置 `skillsDirs` 时的 `Skill`）
+  - Runtime 原有的独立联网实现、`NotebookEdit`、计划模式切换工具，以及未配置 `skillsDirs` 时的 `Skill`
   - 后台命令能力：`LOOM_DISABLE_BACKGROUND_TASKS=1` 会从 `Bash` schema 中剔除 `run_in_background` 参数，并禁用超时自动转后台
   - 用户环境配置注入：彻底忽略工作区与用户目录中的 `.loom/settings.json`、hooks、MCP 服务器、自定义插件与个人斜杠命令，**任何外部配置文件都无法给该 SDK 增加权限**；SDK 也不提供永久放行规则编辑接口，仅支持在创建会话时通过 `SessionOptions.permissionMode` 显式配置 `'default'` 或 `'bypassPermissions'`。
 
@@ -202,3 +203,12 @@ SDK 会将其归一化为公开类型 `PendingInteraction` (`kind: 'question'`) 
 ---
 
 上一章：[05. 事件流、消息格式与流式协议](05-events-and-message-formats.md) | 下一章：[07. 人机交互：提问与审批回填](07-interactions-and-human-in-the-loop.md)
+
+
+### 宿主网页搜索与抓取
+
+`SessionOptions.webTools.search` 接收 `{ query, limit? }` 和取消信号，返回 `{ title, url, snippet }` 数组。查询最多 400 字符，结果默认 5 条，最多 8 条。空数组表示没有匹配项。每条 URL 须为公开 HTTPS 链接。
+
+`SessionOptions.webTools.fetch` 与 `search` 一起配置。抓取接收 `{ url }` 和取消信号，返回 `{ url, content }`，正文最多 20,000 字符。允许抓取的 URL 来自本轮已经返回的搜索结果，跨轮和未授权链接会被拒绝。宿主回调负责向所选的公开网页服务发送请求，服务凭证留在宿主。
+
+两项工具共享每轮 8 次调用预算，单个宿主回调最多等待 12 秒。回调可返回 `WebToolFailure`，以 `status` 区分限流、无结果或不可用。SDK 将取消传递给回调，忽略迟到返回，并使用标准工具事件记录调用。配置回调意味着该会话获准使用相应服务，默认不声明网页工具。

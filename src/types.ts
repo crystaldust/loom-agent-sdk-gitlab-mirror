@@ -1,3 +1,5 @@
+import type { WebToolsOptions } from './webTools.js'
+
 export type AgentErrorCode =
   | 'invalid_config'
   | 'runtime_unavailable'
@@ -74,7 +76,7 @@ export interface SessionStartupProgress {
 }
 
 export type RuntimeTimeoutPhase = Exclude<SessionStartupProgress['phase'], 'ready'>
-  | 'turn_admission' | 'turn_ack' | 'permission_respond' | 'artifact_verify' | 'session_delete'
+  | 'turn_admission' | 'turn_ack' | 'permission_respond' | 'artifact_verify' | 'web_tool' | 'session_delete'
   | 'thread_stop' | 'turn_interrupt'
 
 export type ContainerNetworkMode = 'host-proxy' | 'direct'
@@ -165,6 +167,7 @@ export interface SessionOptions {
   domainKnowledgeDir?: string
   domainKnowledgeMode?: DomainKnowledgeMode
   skillsDirs?: string[]
+  webTools?: WebToolsOptions
   sessionId?: string
   userId?: string
   persistence?: SessionPersistenceMode

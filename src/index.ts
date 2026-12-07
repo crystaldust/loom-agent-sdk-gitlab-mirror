@@ -1,5 +1,6 @@
 export { AgentSdkError, isRetryableErrorCode } from './errors.js'
 export { APP_SERVER_PROTOCOL_VERSION } from './protocol/v1.js'
+export type { WebToolsOptions, WebToolFailure, WebSearchInput, WebSearchHit, WebFetchInput, WebFetchPage } from './webTools.js'
 export type {
   AgentErrorCode,
   AgentEvent,

@@ -26,6 +26,7 @@ import {
 } from '@loom/agent-sdk'
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
 import { checkSkillsDemo } from './skills-smoke'
+import { createTavilyWebTools } from './web-tools'
 import { APP_DESIGN_SKILL } from './app-design'
 import { assertProjectDesignIsolation, ProjectDesignStore, projectDesignDirectory } from './project-design'
 import { DrawingRun } from './drawing-run'
@@ -925,7 +926,9 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   if (initializeMs !== undefined && (!Number.isInteger(initializeMs) || initializeMs < 1 || initializeMs > 2_147_483_647)) {
     throw new Error('LOOM_DEMO_INITIALIZE_TIMEOUT_MS 必须是有效的正整数毫秒数')
   }
+  const webTools = createTavilyWebTools(process.env.TAVILY_API_KEY)
   const options: SessionOptions = {
+    ...(webTools && { webTools }),
     workspaceRoot,
     outputDir: assistantDrawing ? designDirectory : dockerProfile?.outputDir,
     ...targetOptions(),

@@ -20,6 +20,7 @@ import * as platformKnowledge from '../../examples/electron/platform-knowledge.j
 import * as projectNavigationMock from '../../examples/electron/project-navigation-mock.js'
 import { accountDirectoryName } from '../../examples/electron/result-history.js'
 import * as settings from '../../examples/electron/settings.js'
+import * as webTools from '../../examples/electron/web-tools.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
 import { ContainerSessionProxy } from '../../src/container/containerSessionProxy.js'
@@ -167,6 +168,7 @@ async function fixture(
           },
         }
       : name === './settings' ? settings
+      : name === './web-tools' ? webTools
       : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
       : name === './app-design' ? appDesign
       : name === './project-design' ? projectDesign

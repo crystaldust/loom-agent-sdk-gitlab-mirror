@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { WEB_TOOL_NAMES, WebToolNamesSchema, WebToolReplySchema, WebToolRequestSchema, type WebToolName } from '../webTools.js'
 import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './workspaceScope.js'
 import { normalizeBaseUrl } from '../env.js'
 import { MAX_SKILL_ARGS_BYTES, MAX_SKILLS_DIRS, SKILL_NAME_PATTERN } from '../skillsStore.js'
@@ -13,6 +14,7 @@ export const APP_SERVER_METHODS = {
   turnInterrupt: 'turn/interrupt',
   permissionRespond: 'permission/respond',
   artifactVerifyRespond: 'artifact/verifyRespond',
+  webToolRespond: 'webTool/respond',
   sessionDelete: 'session/delete',
 } as const
 
@@ -20,6 +22,7 @@ export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
 export const SDK_SERVER_CAPABILITY_THINKING = 'sdk-thinking-v1' as const
+export const SDK_SERVER_CAPABILITY_WEB_TOOLS = 'sdk-web-tools-v1' as const
 export const SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION = 'sdk-submission-validation-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
@@ -44,6 +47,10 @@ export const SDK_ALLOWED_TOOLS = [
 export const SDK_SKILL_TOOL = 'Skill' as const
 
 export const SDK_ALL_ALLOWED_TOOLS = [...SDK_ALLOWED_TOOLS, SDK_SKILL_TOOL] as const
+
+export function getSdkAllowedTools(skillsEnabled: boolean, webTools: readonly WebToolName[] = []) {
+  return [...(skillsEnabled ? SDK_ALL_ALLOWED_TOOLS : SDK_ALLOWED_TOOLS), ...webTools]
+}
 
 const AbsolutePathSchema = z.string().min(1).refine(
   value => !/^[\\/]{2}/.test(value) && (value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)),
@@ -131,9 +138,13 @@ export const ThreadStartParamsSchema = z.object({
   accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   workspaceBinding: WorkspaceBindingInputSchema.optional(),
   disablePersistence: z.boolean().default(true),
-  allowedTools: z.array(z.enum(SDK_ALL_ALLOWED_TOOLS)).optional(),
+  webTools: WebToolNamesSchema.optional(),
+  allowedTools: z.array(z.enum([...SDK_ALL_ALLOWED_TOOLS, ...WEB_TOOL_NAMES])).optional(),
 }).strict().superRefine((params, ctx) => {
-  const expectedTools = params.skillsDirs ? SDK_ALL_ALLOWED_TOOLS : SDK_ALLOWED_TOOLS
+  const expectedTools = getSdkAllowedTools(Boolean(params.skillsDirs), params.webTools)
+  if (params.webTools && new Set(params.webTools).size !== params.webTools.length) {
+    ctx.addIssue({ code: 'custom', path: ['webTools'], message: 'Duplicate web tool' })
+  }
   const actualTools = params.allowedTools ?? [...expectedTools]
   if (
     actualTools.length !== expectedTools.length ||
@@ -143,9 +154,7 @@ export const ThreadStartParamsSchema = z.object({
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['allowedTools'],
-      message: params.skillsDirs
-        ? 'allowedTools must include the 8 base SDK tools plus Skill when skillsDirs is configured'
-        : 'allowedTools must contain exactly the 8 base SDK tools when skillsDirs is omitted',
+      message: 'allowedTools must contain the base SDK tools and exactly the configured optional tools',
     })
   }
   if (params.domainKnowledgeMode !== undefined && params.domainKnowledgeDir === undefined) {
@@ -194,7 +203,7 @@ export const ThreadStartParamsSchema = z.object({
 }).transform(params => ({
   ...params,
   model: params.modelConfig.model,
-  allowedTools: params.allowedTools ?? (params.skillsDirs ? [...SDK_ALL_ALLOWED_TOOLS] : [...SDK_ALLOWED_TOOLS]),
+  allowedTools: params.allowedTools ?? getSdkAllowedTools(Boolean(params.skillsDirs), params.webTools),
 }))
 export type ThreadStartParams = z.input<typeof ThreadStartParamsSchema>
 
@@ -262,6 +271,13 @@ export const ArtifactVerifyRespondParamsSchema = z.object({
   error: z.string().optional(),
 }).strict()
 export type ArtifactVerifyRespondParams = z.infer<typeof ArtifactVerifyRespondParamsSchema>
+
+export const WebToolRespondParamsSchema = z.object({
+  threadId: z.string().min(1),
+  requestId: z.string().uuid(),
+  result: WebToolReplySchema,
+}).strict()
+export type WebToolRespondParams = z.infer<typeof WebToolRespondParamsSchema>
 
 export const OkResultSchema = z.object({
   ok: z.boolean(),
@@ -492,6 +508,12 @@ export const ArtifactVerifyRequestEventSchema = z.object({
   files: z.array(ArtifactVerifyCandidateFileSchema).min(1),
 })
 
+export const WebToolRequestEventSchema = z.strictObject({
+  type: z.literal('web_tool_request'),
+  requestId: z.string().uuid(),
+  request: WebToolRequestSchema,
+})
+
 export const SubmissionValidateRequestEventSchema = z.strictObject({
   type: z.literal('submission_validate_request'),
   requestId: z.string().min(1),
@@ -587,6 +609,7 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   SubmitResultFailedEventSchema,
   ArtifactVerifyRequestEventSchema,
   SubmissionValidateRequestEventSchema,
+  WebToolRequestEventSchema,
   TurnAcceptedEventSchema,
   TurnFinishedEventSchema,
   CompactionStatusEventSchema,
