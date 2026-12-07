@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { DiagramSkillRestrictions } from './diagram-availability'
 
 export const APP_DESIGN_SKILL = 'app-diagram-authoring'
 export const skillLevels = ['business', 'composite', 'basic'] as const
@@ -74,7 +75,9 @@ export function firstCapabilityGap(gaps: ReadonlyMap<string, string>, skillIds: 
   }
 }
 
-export function resolveCapabilityGaps({ nodes, edges }: SystemDesign): Map<string, string> {
+export function resolveCapabilityGaps(
+  { nodes, edges }: SystemDesign, restrictions: DiagramSkillRestrictions = {},
+): Map<string, string> {
   const components = new Map<string, string[]>()
   for (const { source, target } of edges) {
     const items = components.get(source)
@@ -85,7 +88,9 @@ export function resolveCapabilityGaps({ nodes, edges }: SystemDesign): Map<strin
   for (const level of ['basic', 'composite', 'business'] as const) {
     for (const { id, data } of nodes) {
       if (data.level !== level) continue
-      const reason = data.capabilityGap ?? firstCapabilityGap(gaps, components.get(id))
+      const restriction = Object.hasOwn(restrictions, id) ? restrictions[id] : undefined
+      const reason = data.capabilityGap ?? (restriction === 'unavailable' ? '清单标注该技能不可用' : undefined)
+        ?? firstCapabilityGap(gaps, components.get(id)) ?? (restriction === 'blocked' ? '清单中的必需依赖技能缺失' : undefined)
       if (reason) gaps.set(id, reason)
     }
   }
@@ -106,8 +111,8 @@ function validateSystemDesign({ nodes, edges }: SystemDesign): Set<string> {
     const parent = skills.get(source)
     const child = skills.get(target)
     if (!parent || !child) throw new Error(`概要图连线 ${id} 引用了不存在的技能`)
-    if (child.data.level !== skillLevels[skillLevels.indexOf(parent.data.level) + 1]) {
-      throw new Error(`概要图连线 ${id} 只能指向直接下一层技能`)
+    if (skillLevels.indexOf(child.data.level) <= skillLevels.indexOf(parent.data.level)) {
+      throw new Error(`概要图连线 ${id} 须从上层技能指向下层依赖技能`)
     }
     if (parent.type === 'output' || child.type === 'input') {
       throw new Error(`概要图连线 ${id} 的端点缺少对应的连接口`)

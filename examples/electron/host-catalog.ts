@@ -77,7 +77,7 @@ export function previewDemoAction(action: DialogAction, userId?: string): HostAc
       return previewTarget(resolveDemoProject(action.payload, userId),
         ({ id, name }) => ({ ...action, payload: { projectId: id, projectName: name } }),
         ({ id, name }) => ({ status: 'ready', destructive: true, details: [
-          ['项目', name], ['项目编号', id], ['正式操作影响', '删除本地项目目录和分析缓存。'],
+          ['平台项目', name], ['项目编号', id], ['正式操作影响', '删除本地项目目录和分析缓存。'],
         ] }))
     case 'host-action.import-module': {
       const { preferredProductId, hint } = action.payload

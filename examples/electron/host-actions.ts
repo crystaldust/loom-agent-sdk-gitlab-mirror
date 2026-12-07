@@ -30,6 +30,16 @@ const enterProject = z.strictObject({
   payload: projectLocatorSchema,
 })
 
+const deleteProject = z.strictObject({
+  ...envelope,
+  kind: z.literal('host-action.delete-project'),
+  payload: projectLocatorSchema,
+})
+
+export const platformProjectActionKinds: ReadonlySet<string> = new Set([
+  createProject.shape.kind.value, enterProject.shape.kind.value, deleteProject.shape.kind.value,
+])
+
 const moduleFields = { moduleId: identifier.optional(), moduleName: identifier.optional() }
 const skillFields = { skillId: identifier.optional(), skillTitle: identifier.optional() }
 const hasModule = (value: { moduleId?: string; moduleName?: string }) => Boolean(value.moduleId || value.moduleName)
@@ -41,7 +51,7 @@ const editSkillLocator = z.strictObject({ ...skillFields, moduleName: identifier
   .transform(({ moduleName: _moduleName, ...locator }) => locator)
 
 const dialogActions = [
-  z.strictObject({ ...envelope, kind: z.literal('host-action.delete-project'), payload: projectLocatorSchema }),
+  deleteProject,
   z.strictObject({ ...envelope, kind: z.literal('host-action.import-module'), payload: z.strictObject({
     hint: z.string().optional(), preferredProductId: identifier.optional(),
   }) }),

@@ -25,7 +25,7 @@ const editSkill = {
 } as const
 
 export const dialogActionCases = [
-  { prompt: '帮我删除湖区巡检项目。', button: '删除项目', detail: '删除本地项目目录和分析缓存', action: {
+  { prompt: '帮我删除湖区巡检项目。', button: '删除平台项目', detail: '删除本地项目目录和分析缓存', action: {
     kind: 'host-action.delete-project', schemaVersion: 1, payload: { projectName: '湖区巡检' },
   } },
   { prompt: '帮我导入巡检模组。', button: '导入模组', detail: 'INSPECTION', action: importModule },
@@ -57,13 +57,13 @@ const blankProject = { kind: 'host-action.create-project', schemaVersion: 1, pay
 const enterProject = (payload: ProjectLocator) => ({ kind: 'host-action.enter-project', schemaVersion: 1, payload } as const)
 
 const suggestions = new Map<string, { text: string; data: HostActionInput }>([
-  [projectNavigationPrompt, { text: '可以，请在新建项目表单填写名称。', data: blankProject }],
-  ['帮我创建一个项目', { text: '可以，请在新建项目表单填写名称。', data: blankProject }],
+  [projectNavigationPrompt, { text: '可以，请在新建平台项目表单填写名称。', data: blankProject }],
+  ['帮我创建一个项目', { text: '可以，请在新建平台项目表单填写名称。', data: blankProject }],
   ['我想做一个项目，用你们的平台应该怎么做？请告诉我步骤。', {
-    text: '先明确项目目标，然后在新建项目表单填写名称和描述，再核对信息。', data: blankProject,
+    text: '先明确项目目标，然后在新建平台项目表单填写名称和描述，再核对信息。', data: blankProject,
   }],
   [batchProjectPrompt, {
-    text: '可以分别新建项目和进入已有的湖区巡检项目。',
+    text: '可以分别新建平台项目和进入平台上已有的湖区巡检项目。',
     data: { kind: 'host-action.batch', schemaVersion: 1, actions: [blankProject, enterProject({ projectName: '湖区巡检' })] },
   }],
   [dialogBatchPrompt, {
@@ -109,7 +109,7 @@ export function mockProjectNavigation(
   if (suggestion) return suggestion
 
   const locator = existingProjects.get(text)
-  if (locator) return { text: '点击进入项目，客户端会查找对应记录。', data: enterProject(locator) }
+  if (locator) return { text: '点击进入平台项目，客户端会查找对应记录。', data: enterProject(locator) }
   const dialog = dialogActionCases.find(candidate => candidate.prompt === text)
   if (dialog) return { text: `可以点击「${dialog.button}」查看操作。`, data: dialog.action }
   if (text === projectPrefillPrompt && hasProjectDescription(messages)) {

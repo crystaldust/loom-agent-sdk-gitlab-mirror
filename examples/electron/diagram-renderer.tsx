@@ -12,15 +12,14 @@ import {
   capabilityLabel, firstCapabilityGap, parseAppDesign, resolveCapabilityGaps, skillLevels,
   type AppDesign, type DiagramView, type SkillLevel, type WorkflowNodeKind,
 } from './app-design'
-import type { DiagramSkillRestrictions, SkillRestriction } from './diagram-availability'
+import type { DiagramSkillRestrictions } from './diagram-availability'
 import { DiagramDataView } from './diagram-data-view'
 import type { StoredDiagram } from './result-history'
 
 type Direction = 'DOWN' | 'RIGHT'
 type DiagramKind = WorkflowNodeKind | SkillLevel
-type DiagramRestriction = SkillRestriction | 'missing'
 type SemanticNodeData = {
-  label: string; kind: DiagramKind; restriction?: DiagramRestriction; capabilityGap?: string; module?: string
+  label: string; kind: DiagramKind; restriction?: 'missing'; capabilityGap?: string; module?: string
 }
 type SemanticGraph = {
   nodes: (SemanticNodeData & { id: string })[]
@@ -39,11 +38,6 @@ const kindLabels: Record<DiagramKind, string> = {
   business: '业务能力', composite: '组合能力', basic: '基础能力',
 }
 const elk = new ELK()
-const restrictionLabels: Record<DiagramRestriction, string> = {
-  unavailable: '技能直接不可用',
-  blocked: '因依赖技能不可用而受阻',
-  missing: '能力缺失',
-}
 const moduleFrameStyle: CSSProperties = {
   boxSizing: 'border-box', border: '1px solid #a9bdd2', borderRadius: 12, background: '#edf4fb',
   color: '#243d57', font: '650 14px/20px system-ui, sans-serif', padding: '9px 14px',
@@ -58,7 +52,7 @@ function DiagramNodeView({ data }: NodeProps<DiagramNode>) {
   const vertical = data.direction === 'DOWN'
   return (
     <div className="diagram-node" data-kind={data.kind} data-status={data.restriction}
-      title={data.capabilityGap ?? (data.restriction && restrictionLabels[data.restriction])}>
+      title={data.capabilityGap}>
       <Handle id="in" type="target" position={vertical ? Position.Top : Position.Left} />
       <div className="diagram-node-kind">{kindCaption(data)}</div>
       <div>{data.label}</div>
@@ -85,31 +79,24 @@ const nodeTypes = { diagram: DiagramNodeView, module: ModuleFrameView }
 const edgeTypes = { routed: RoutedEdgeView }
 
 function workflowGraph(
-  workflow: AppDesign['workflow'], skillRestrictions: DiagramSkillRestrictions, gaps: ReadonlyMap<string, string>,
+  workflow: AppDesign['workflow'], gaps: ReadonlyMap<string, string>,
 ): SemanticGraph {
   return {
     nodes: workflow.nodes.map(({ id, data: { label, kind, skillIds } }) => {
       const capabilityGap = firstCapabilityGap(gaps, skillIds)
-      if (capabilityGap) return { id, label: capabilityLabel(label), kind, restriction: 'missing', capabilityGap }
-      let restriction: SkillRestriction | undefined
-      for (const skillId of skillIds ?? []) {
-        if (!Object.hasOwn(skillRestrictions, skillId)) continue
-        restriction = skillRestrictions[skillId]
-        if (restriction === 'unavailable') break
-      }
-      return { id, label, kind, restriction }
+      return { id, label: capabilityLabel(label), kind, restriction: capabilityGap ? 'missing' : undefined, capabilityGap }
     }),
     edges: workflow.edges,
   }
 }
 
 function systemDesignGraph(
-  design: AppDesign['systemDesign'], skillRestrictions: DiagramSkillRestrictions, gaps: ReadonlyMap<string, string>,
+  design: AppDesign['systemDesign'], gaps: ReadonlyMap<string, string>,
 ): SemanticGraph {
   return {
     nodes: design.nodes.map(({ id, data: { label, level, module } }) => {
       const capabilityGap = gaps.get(id)
-      const restriction = capabilityGap ? 'missing' : Object.hasOwn(skillRestrictions, id) ? skillRestrictions[id] : undefined
+      const restriction = capabilityGap ? 'missing' : undefined
       return { id, label: capabilityLabel(label), kind: level, restriction, capabilityGap, module }
     }),
     edges: design.edges,
@@ -347,10 +334,6 @@ function mermaidSource(graph: SemanticGraph, direction: Direction, view: Diagram
     const arrow = label ? `-->|${quoteMermaidLabel(label)}|` : '-->'
     lines.push(`  ${nodeIds.get(source)} ${arrow} ${nodeIds.get(target)}`)
   }
-  if (graph.nodes.some(node => node.restriction)) {
-    lines.push('  classDef unavailable stroke:#dc2626,stroke-width:2px;')
-    lines.push('  classDef blocked stroke:#dc2626,stroke-width:2px,stroke-dasharray:5 3;')
-  }
   if (graph.nodes.some(node => node.restriction === 'missing')) {
     lines.push('  classDef missing fill:#fef2f2,stroke:#dc2626,stroke-width:2px;')
   }
@@ -363,10 +346,10 @@ function DiagramCanvas({ spec, skillRestrictions, view, direction, showData }: D
   const [graph, setGraph] = useState<LaidOutGraph>()
   const [error, setError] = useState('')
   const semanticGraph = useMemo(() => {
-    const gaps = resolveCapabilityGaps(spec.systemDesign)
+    const gaps = resolveCapabilityGaps(spec.systemDesign, skillRestrictions)
     return view === 'workflow'
-      ? workflowGraph(spec.workflow, skillRestrictions, gaps)
-      : systemDesignGraph(spec.systemDesign, skillRestrictions, gaps)
+      ? workflowGraph(spec.workflow, gaps)
+      : systemDesignGraph(spec.systemDesign, gaps)
   }, [spec, skillRestrictions, view])
   useEffect(() => {
     let active = true
@@ -535,7 +518,7 @@ function resultCard(
   try {
     const spec = parseAppDesign(data)
     const title = document.createElement('strong')
-    title.textContent = loadCurrent ? '项目当前设计' : spec.title
+    title.textContent = loadCurrent ? '当前账户设计' : spec.title
     const actions = document.createElement('div')
     actions.className = 'actions'
     const feedback = document.createElement('div')
@@ -558,7 +541,7 @@ function resultCard(
           openDiagram(current.data, view, current.skillRestrictions ?? {})
         } catch (error) {
           if (request !== openRequest || !card.isConnected) return
-          feedback.textContent = `无法打开项目当前图：${error instanceof Error ? error.message : String(error)}`
+          feedback.textContent = `无法打开当前账户双图：${error instanceof Error ? error.message : String(error)}`
           feedback.hidden = false
         }
       }

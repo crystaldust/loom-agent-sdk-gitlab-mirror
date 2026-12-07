@@ -144,9 +144,6 @@
   background: #fef2f2;
   font: 500 11px/16px system-ui, sans-serif;
 }
-/* Unavailable: solid red frame. Blocked by an unavailable component: dashed red frame. */
-.diagram-node[data-status="unavailable"], .diagram-node[data-status="blocked"] { border: 1.5px solid #dc2626; }
-.diagram-node[data-status="blocked"] { border-style: dashed; }
 .diagram-node[data-status="missing"] { border: 1.5px solid #dc2626; background: #fef2f2; }
 .diagram-node[data-status="missing"] .diagram-node-kind { color: #b91c1c; }
 
@@ -198,8 +195,7 @@
   overflow-wrap: anywhere;
 }
 .diagram-card .skill-node[data-level="basic"] { border-color: #cbd5e1; background: #fff; }
-.diagram-card .skill-node[data-status="unavailable"], .diagram-card .skill-node[data-status="blocked"] { border: 1.5px solid #dc2626; }
-.diagram-card .skill-node[data-status="blocked"] { border-style: dashed; }
+.diagram-card .skill-node[data-status="missing"] { border: 1.5px solid #dc2626; background: #fef2f2; }
 .diagram-stage .diagram-links { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .diagram-stage .diagram-links path { fill: none; stroke: #8aa4bf; stroke-width: 1.2; }
 
@@ -208,8 +204,7 @@
 .diagram-legend-item::before { content: ""; width: 16px; height: 10px; box-sizing: border-box; border: 1px solid #93b9f6; border-radius: 3px; background: #eff6ff; }
 .diagram-legend-item[data-kind="basic"]::before { border-color: #cbd5e1; background: #fff; }
 .diagram-legend-item[data-kind="available"]::before { border-color: #93b9f6; background: #eff6ff; }
-.diagram-legend-item[data-kind="blocked"]::before { border-color: #dc2626; background: #fef2f2; border-style: dashed; }
-.diagram-legend-item[data-kind="unavailable"]::before { border-color: #dc2626; background: #fef2f2; }
+.diagram-legend-item[data-kind="missing"]::before { border-color: #dc2626; background: #fef2f2; }
 .diagram-edge-label { display: inline-block; font: 13px/18px system-ui, sans-serif; white-space: nowrap; }
 .diagram-canvas .react-flow__edge-path { stroke: #607a99; stroke-width: 1.5; }
 .diagram-canvas .react-flow__controls-button { padding: 4px; border-radius: 0; }

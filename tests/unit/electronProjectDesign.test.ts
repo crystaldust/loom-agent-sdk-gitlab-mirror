@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { PendingInteraction, RunResult } from '../../src/types.js'
-import { APP_DESIGN_SKILL } from '../../examples/electron/app-design.js'
+import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
-import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
+import { AssistantDrawingDraft, completeDrawingResult, initializeAccountDesign, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
+import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
 import { DrawingRun } from '../../examples/electron/drawing-run.js'
-import { assertProjectDesignIsolation, ProjectDesignStore } from '../../examples/electron/project-design.js'
+import { assertProjectDesignIsolation, maxDesignJsonBytes, ProjectDesignStore } from '../../examples/electron/project-design.js'
 
 async function withStore(test: (store: ProjectDesignStore, root: string) => void | Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'loom-project-design-')))
@@ -18,7 +19,64 @@ async function withStore(test: (store: ProjectDesignStore, root: string) => void
   }
 }
 
+it('applies the catalog to directly submitted diagrams', () => withStore((_store, root) => {
+  writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
+    modules: [{ id: 'uav', name: 'UAV', skills: [] }],
+  }))
+  const data = structuredClone(mockAppDesign)
+  data.systemDesign.nodes[0].data.module = 'unlisted-module'
+  const result: RunResult = {
+    runId: 'direct-catalog', status: 'completed', text: '', data, files: [], referenceFiles: [], invokedSkills: [],
+  }
+  const complete = () => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
+    { docker: false, knowledgeDir: root })
+  expect(complete).toThrow('清单没有模组 unlisted-module')
+  delete data.systemDesign.nodes[0].data.module
+  expect(complete()).toMatchObject({ diagram: { data }, savedProject: false })
+  expect(() => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
+    { docker: false })).toThrow('无法读取模组技能清单')
+}))
+
 describe('Electron 项目设计保存', () => {
+  it('保持宿主基线可读，并按实际持久化字节数拒绝过大的常驻助手草稿', () => withStore((_store, root) => {
+    const legacy = join(root, 'app-design.json')
+    const canonical = join(root, 'private', 'app-design.json')
+    writeFileSync(legacy, JSON.stringify(mockAppDesign))
+    initializeAccountDesign(canonical, legacy)
+    writeFileSync(legacy, JSON.stringify({ ...mockAppDesign, title: '旧目录中后来写入的图' }))
+    initializeAccountDesign(canonical, legacy)
+    const draft = new AssistantDrawingDraft(canonical, root)
+    const baseline = readFileSync(canonical, 'utf8')
+    expect(JSON.parse(baseline).title).toBe(mockAppDesign.title)
+    const data = structuredClone(mockAppDesign)
+    for (let i = 0; i < 12000; i++) {
+      data.systemDesign.nodes.push({ id: `check-${i}`, position: { x: 0, y: i }, data: { level: 'basic', label: '检查设备状态' } })
+    }
+    const compact = JSON.stringify(data)
+    const pretty = JSON.stringify(parseAppDesign(data), null, 2) + '\n'
+    expect(Buffer.byteLength(compact)).toBeLessThan(maxDesignJsonBytes)
+    expect(Buffer.byteLength(pretty)).toBeGreaterThan(maxDesignJsonBytes)
+    draft.reset()
+    writeFileSync(draft.path, compact)
+    const result: RunResult = {
+      runId: 'oversize', status: 'completed', text: '', invokedSkills: [], referenceFiles: [],
+      files: [{ path: draft.path, name: 'app-design.json', mimeType: 'application/json' }],
+    }
+    writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({ modules: [{ id: 'uav', name: 'UAV', skills: [] }] }))
+    expect(() => completeDrawingResult({ runId: result.runId, result }, { assistantDraft: draft, allowedHostActions: new Set() },
+      { docker: false, knowledgeDir: root, legacySave: { succeeded: true } })).toThrow('账户设计保存后的大小超过 2 MiB')
+    expect(readFileSync(canonical, 'utf8')).toBe(baseline)
+    draft.reset()
+    expect(readFileSync(draft.path, 'utf8')).toBe(baseline)
+    draft.dispose()
+
+    writeFileSync(legacy, pretty)
+    const recovered = join(root, 'recovered', 'app-design.json')
+    initializeAccountDesign(recovered, legacy)
+    expect(new ProjectDesignStore(join(root, 'versions'), recovered).read().design?.systemDesign.nodes)
+      .toHaveLength(data.systemDesign.nodes.length)
+  }))
+
   it('拒绝漏走必经任务，修正后允许提交，校验本身不保存', () => withStore(store => {
     const base = store.read()
     const result = mockDrawingResult(base, false)
@@ -51,6 +109,50 @@ describe('Electron 项目设计保存', () => {
     result.review[0].note = '目录中的派工能力依赖受阻'
     expect(() => store.verify(base, result, [])).not.toThrow()
     expect(store.read()).toEqual(base)
+  }))
+
+  it('按本轮清单拒绝待定和错误达成结论，缺失目标可按未达成提交', () => withStore((store, root) => {
+    writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
+      modules: [{ id: 'uav', name: 'UAV', skills: [] }],
+    }))
+    const run = new DrawingRun(store, root, readDiagramCatalog(root))
+    try {
+      run.runId = 'run-catalog'
+      const result = mockDrawingResult(run.base, false)
+      const task = result.design.workflow.nodes.find(node => node.id === 'dispatch')!
+      task.data.skillIds = ['gap.uav.inspection']
+      task.data.module = 'other-module'
+      result.design.systemDesign.nodes.push({
+        id: 'gap.uav.inspection', position: { x: 0, y: 0 },
+        data: { label: '采集巡检数据', level: 'basic', module: 'uav', capabilityGap: '清单缺少巡检采集技能' },
+      })
+      const validate = () => validateDrawingSubmission(store, {
+        projectDesign: store, drawingRun: run, allowedHostActions: new Set(),
+      }, { runId: 'run-catalog', data: result, filesCount: 0, signal: new AbortController().signal })
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('清单没有模组 other-module') })
+      task.data.module = 'uav'
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('应标为 unmet') })
+      const { goalId, note } = result.review[0]
+      const edgeOnly = { ...result, review: [{ goalId, note, status: 'met', workflowEdgeIds: ['yes'] }] }
+      const verifyEdgeOnly = () => validateDrawingSubmission(store, {
+        projectDesign: store, drawingRun: run, allowedHostActions: new Set(),
+      }, { runId: 'run-catalog', data: edgeOnly, filesCount: 0, signal: new AbortController().signal })
+      expect(verifyEdgeOnly()).toMatchObject({ ok: false, error: expect.stringContaining('应标为 unmet') })
+      expect(() => run.commit(edgeOnly)).toThrow('应标为 unmet')
+      edgeOnly.review[0].workflowEdgeIds = ['receive']
+      expect(verifyEdgeOnly()).toEqual({ ok: true })
+      edgeOnly.review[0].workflowEdgeIds = ['yes']
+      edgeOnly.review[0].status = 'unmet'
+      expect(verifyEdgeOnly()).toEqual({ ok: true })
+      result.review[0].status = 'pending'
+      expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('met 或 unmet') })
+      result.review[0].status = 'unmet'
+      result.review[0].note = '清单缺少巡检采集技能'
+      expect(validate()).toEqual({ ok: true })
+      expect(run.commit(result)).toMatchObject({ revision: '1', review: [{ status: 'unmet' }] })
+    } finally {
+      run.dispose()
+    }
   }))
 
   it('允许一次交付双图并清理本轮文件', () => withStore((store, root) => {

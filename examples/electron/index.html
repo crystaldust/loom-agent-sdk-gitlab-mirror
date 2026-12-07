@@ -502,6 +502,8 @@
       color: var(--text-secondary);
     }
 
+    .field[hidden] { display: none; }
+
     .field input,
     .field select,
     .field textarea,
@@ -672,6 +674,38 @@
       border: 1px solid var(--border);
       border-bottom-left-radius: 4px;
     }
+
+    .msg-text.markdown { white-space: normal; }
+    .msg-text.markdown > :first-child { margin-top: 0; }
+    .msg-text.markdown > :last-child { margin-bottom: 0; }
+    .msg-text.markdown :is(p, ul, ol, blockquote, pre, table) { margin-block: 0.6em; }
+    .msg-text.markdown :is(h1, h2, h3, h4, h5, h6) { margin-block: 0.8em 0.4em; line-height: 1.35; }
+    .msg-text.markdown h1 { font-size: 1.5em; }
+    .msg-text.markdown h2 { font-size: 1.25em; }
+    .msg-text.markdown :is(h3, h4, h5, h6) { font-size: 1.1em; }
+    .msg-text.markdown :is(ul, ol) { padding-inline-start: 1.6em; }
+    .msg-text.markdown blockquote {
+      margin-inline: 0;
+      padding-inline-start: 0.85em;
+      border-inline-start: 3px solid var(--border-strong);
+      color: var(--text-secondary);
+    }
+    .msg-text.markdown pre {
+      overflow-x: auto;
+      padding: 8px 10px;
+      background: var(--surface-muted);
+      border-radius: 6px;
+      white-space: pre;
+      word-break: normal;
+    }
+    .msg-text.markdown :not(pre) > code {
+      background: var(--surface-muted);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .msg-text.markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
+    .msg-text.markdown :is(th, td) { padding: 4px 8px; border: 1px solid var(--border-strong); }
+    .msg-text.markdown th { background: var(--surface-muted); }
 
     .chat-actions {
       align-self: flex-start;
@@ -1083,7 +1117,7 @@
         </div>
         <div class="topbar-right">
           <span id="usageText">Tokens: 0 in / 0 out</span>
-          <span id="drawingModeBadge" class="badge" hidden>项目绘图</span>
+          <span id="drawingModeBadge" class="badge" hidden>应用绘图</span>
           <span id="permissionModeBadge" class="badge" title="当前会话实际生效的权限模式" hidden></span>
           <button id="toggleCfgBtn" class="btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="settingsDrawer" aria-expanded="false">配置</button>
           <button id="connectBtn" class="btn-primary btn-sm">启动会话</button>
@@ -1103,17 +1137,17 @@
             <span id="maxContextTokensHint">留空使用默认值。启动或继续会话时生效。</span>
           </label>
           <label class="field">API Key<input id="apiKeyInput" type="password" placeholder="填写 API Key" /></label>
-          <label class="field">工作区目录
+          <label id="workspaceField" class="field">工作区目录
             <input id="workspaceInput" type="text" />
             <span id="workspaceTarget" hidden></span>
           </label>
           <label class="field">新会话场景
             <select id="sessionSceneInput" aria-describedby="sessionSceneHint">
               <option value="assistant">常驻助手</option>
-              <option value="drawing">项目绘图</option>
+              <option value="drawing">应用绘图</option>
               <option value="hardware-skill-development" hidden disabled>开发模组技能</option>
             </select>
-            <span id="sessionSceneHint">项目绘图使用内置绘图 Skill 和项目知识。下方的自定义目录供常驻助手使用。</span>
+            <span id="sessionSceneHint">应用绘图使用内置绘图 Skill，并保存到当前账户的专用目录。下方的自定义目录供常驻助手使用。</span>
           </label>
           <section id="hardwareSetup" class="skill-settings" aria-label="硬件项目" hidden>
             <label class="field">Docker context
@@ -1122,6 +1156,7 @@
             </label>
             <div class="skill-settings-actions">
               <button id="importHardwareZipBtn" class="btn-secondary btn-sm">导入硬件项目 ZIP</button>
+              <button id="importHardwareDirectoryBtn" class="btn-secondary btn-sm">导入项目目录</button>
               <button id="prepareHardwareDockerBtn" class="btn-secondary btn-sm" disabled>准备 Docker</button>
               <button id="refreshHardwareDockerContextsBtn" class="btn-ghost btn-sm">刷新 Docker context</button>
             </div>
@@ -1197,10 +1232,10 @@
   <main id="projectCreateView" class="project-create-view" aria-labelledby="projectCreateTitle" hidden>
     <div class="project-create-panel">
       <button id="backToChatBtn" type="button" class="btn-secondary btn-sm" data-back-to-chat>← 返回对话</button>
-      <h1 id="projectCreateTitle">新建项目</h1>
-      <p>此表单用于演示从对话进入项目创建页。</p>
+      <h1 id="projectCreateTitle">新建平台项目</h1>
+      <p>此表单用于演示群衍万象平台的项目创建流程。</p>
       <form id="projectCreateForm" class="project-create-form">
-        <label class="field" for="projectNameInput">项目名称
+        <label class="field" for="projectNameInput">平台项目名称
           <input id="projectNameInput" name="name" type="text" required />
         </label>
         <label class="field" for="projectDescriptionInput">项目描述（可选）
@@ -1220,7 +1255,7 @@
   <main id="projectEnterView" class="project-create-view" aria-labelledby="projectEnterTitle" hidden>
     <div class="project-create-panel">
       <button id="backFromProjectBtn" type="button" class="btn-secondary btn-sm" data-back-to-chat>← 返回对话</button>
-      <h1 id="projectEnterTitle" tabindex="-1">进入项目</h1>
+      <h1 id="projectEnterTitle" tabindex="-1">进入平台项目</h1>
       <p id="projectEnterStatus" role="status"></p>
       <div id="projectChoices" class="chat-actions"></div>
     </div>

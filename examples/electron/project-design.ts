@@ -1,5 +1,5 @@
 /**
- * 保存由 Electron 主进程提交的项目版本。工作区内的 v1/v2 旧稿只用作首个基线，
+ * 保存由 Electron 主进程提交的项目版本。账户图稿只用作首个基线，
  * 正式版本把双图、有效需求、复核和用户确认作为一份记录发布。
  */
 import { createHash, randomUUID } from 'node:crypto'
@@ -7,7 +7,8 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSy
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { parseAppDesign, type AppDesign } from './app-design'
+import { firstCapabilityGap, parseAppDesign, resolveCapabilityGaps, type AppDesign } from './app-design'
+import { diagramSkillRestrictions, validateCatalogDesign, type DiagramCatalog } from './diagram-availability'
 import { writePrivateJsonFile } from './settings'
 
 const text = z.string().trim().min(1)
@@ -50,7 +51,8 @@ export type ProjectDesignVersion = {
 }
 
 const versionName = /^(\d+)\.json$/
-const maxJsonBytes = 2 * 1024 * 1024
+export const maxDesignJsonBytes = 2 * 1024 * 1024
+export const emptyAccountDesign = 'null\n'
 
 function requirementOnly({ id, source, condition, acceptance }: Goal): Goal {
   return { id, source, condition, acceptance }
@@ -70,6 +72,10 @@ function normalizeGoalReview({ goals, review }: Pick<z.infer<typeof resultSchema
 
 function hash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+export function projectDesignStorageRoot(homeDir: string, userData: string): string {
+  return join(realpathSync(homeDir), '.loom', 'agent-sdk', 'electron-demo', hash(realpathSync(userData)))
 }
 
 export function projectDesignDirectory(root: string, workspace: string, userId?: string): string {
@@ -96,16 +102,16 @@ export function assertProjectDesignIsolation(storeRoot: string, toolRoots: strin
 }
 
 /** 读取交互提议和项目版本时拒绝链接、特殊文件及超大输入。 */
-export function readDesignJson(path: string): string | undefined {
+export function readDesignJson(path: string, maxBytes = maxDesignJsonBytes): string | undefined {
   const info = lstatSync(path, { throwIfNoEntry: false })
   if (!info) return
-  if (!info.isFile() || info.size > maxJsonBytes || realpathSync(path) !== path) {
-    throw new Error('设计数据必须是指定位置的普通文件，且不得超过 2 MiB')
+  if (!info.isFile() || info.size > maxBytes || realpathSync(path) !== path) {
+    throw new Error(`设计数据必须是指定位置的普通文件，且不得超过 ${maxBytes / 1024 / 1024} MiB`)
   }
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
   try {
     const opened = fstatSync(fd)
-    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > maxJsonBytes) {
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > maxBytes) {
       throw new Error('设计文件在读取前已变化')
     }
     const buffer = Buffer.alloc(opened.size + 1)
@@ -120,6 +126,11 @@ export function readDesignJson(path: string): string | undefined {
   } finally {
     closeSync(fd)
   }
+}
+
+export function readAccountDesignJson(path: string): string | undefined {
+  const raw = readDesignJson(path)
+  return raw === emptyAccountDesign ? undefined : raw
 }
 
 /** 保存时只对照用户选中的目标改动，业务复核结果由 Agent 随图提交。 */
@@ -142,7 +153,8 @@ function checkGoalConfirmations(base: Goal[], goals: Goal[], confirmations: Goal
 }
 
 /** 校验复核所声称的证据。分支范围取显式出口，避免共享判断节点引入其他分支。 */
-function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignVersion & { design: AppDesign }): void {
+function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignVersion & { design: AppDesign },
+  catalog?: DiagramCatalog): void {
   const { nodes, edges } = version.design.workflow
   const byNode = new Map(nodes.map(node => [node.id, node]))
   const byEdge = new Map(edges.map(edge => [edge.id, edge]))
@@ -158,6 +170,7 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
   const priorReview = new Map(base.review.map(item => [item.goalId, item]))
   const priorEdges = new Map(base.design?.workflow.edges.map(edge => [edge.id, edge]))
   const reviews = new Map(version.review.map(item => [item.goalId, item]))
+  const gaps = catalog && resolveCapabilityGaps(version.design.systemDesign, diagramSkillRestrictions(version.design.systemDesign, catalog))
   for (const goal of version.goals) {
     const item = reviews.get(goal.id)!
     const nodeIds = item.workflowNodeIds ?? []
@@ -210,6 +223,19 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
         for (const target of outgoing.get(node) ?? []) from.push(target)
       }
     }
+    if (gaps) {
+      if (item.status === 'pending') throw new Error(`${label} 请根据技能清单复核为 met 或 unmet`)
+      const evidenceNodes = new Set(nodeIds)
+      if (rule) evidenceNodes.add(rule.nodeId)
+      for (const id of edgeIds) {
+        const { source, target } = byEdge.get(id)!
+        evidenceNodes.add(source)
+        evidenceNodes.add(target)
+      }
+      const evidence = [...skillIds, ...Array.from(evidenceNodes).flatMap(id => byNode.get(id)?.data.skillIds ?? [])]
+      const reason = firstCapabilityGap(gaps, evidence)
+      if (item.status === 'met' && reason) throw new Error(`${label} 依赖缺失能力，应标为 unmet：${reason}`)
+    }
     if (item.status === 'met' && !nodeIds.length && !edgeIds.length && !skillIds.length && !rule) {
       throw new Error(`${label} 缺少图上复核证据`)
     }
@@ -217,7 +243,7 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
 }
 
 export class ProjectDesignStore {
-  constructor(private readonly directory: string, private readonly legacyPath: string) {}
+  constructor(private readonly directory: string, private readonly accountPath: string) {}
 
   private latestVersion(): number {
     const info = lstatSync(this.directory, { throwIfNoEntry: false })
@@ -233,7 +259,7 @@ export class ProjectDesignStore {
   private currentRevision(): string | null {
     const latest = this.latestVersion()
     if (latest) return String(latest)
-    const legacy = readDesignJson(this.legacyPath)
+    const legacy = readAccountDesignJson(this.accountPath)
     return legacy === undefined ? null : `legacy:${hash(legacy)}`
   }
 
@@ -245,17 +271,17 @@ export class ProjectDesignStore {
       if (version.revision !== String(latest)) throw new Error('正式图的版本号与存储位置不一致')
       return { revision: version.revision, design: parseAppDesign(version.design), ...normalizeGoalReview(version) }
     }
-    const legacy = readDesignJson(this.legacyPath)
+    const legacy = readAccountDesignJson(this.accountPath)
     return legacy === undefined ? { revision: null, design: null, goals: [], review: [] }
       : { revision: `legacy:${hash(legacy)}`, design: parseAppDesign(JSON.parse(legacy)), goals: [], review: [] }
   }
 
   /** 工具执行期间核对正式成果及图上证据，校验不写入正式版本。 */
-  verify(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[]): void {
-    this.prepareVersion(base, input, confirmations)
+  verify(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[], catalog?: DiagramCatalog): void {
+    this.prepareVersion(base, input, confirmations, catalog)
   }
 
-  private prepareVersion(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[]) {
+  private prepareVersion(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[], catalog?: DiagramCatalog) {
     const parsed = resultSchema.safeParse(input)
     if (!parsed.success) {
       const issue = parsed.error.issues[0]
@@ -267,6 +293,7 @@ export class ProjectDesignStore {
     if (!inputDesign || typeof inputDesign !== 'object' || !('schemaVersion' in inputDesign)
       || inputDesign.schemaVersion !== 2) throw new Error('正式双图必须使用 app-design v2')
     const design = parseAppDesign(inputDesign)
+    validateCatalogDesign(design, catalog)
     const { goals, review } = normalizeGoalReview(parsed.data)
     const goalIds = new Set(goals.map(goal => goal.id))
     const reviewIds = new Set(review.map(item => item.goalId))
@@ -277,22 +304,22 @@ export class ProjectDesignStore {
     checkGoalConfirmations(base.goals, goals, confirmations)
     const revision = String((baseRevision && /^\d+$/.test(baseRevision) ? Number(baseRevision) : 0) + 1)
     const version = { revision, design, goals, review, confirmations }
-    if (Buffer.byteLength(JSON.stringify(version, null, 2) + '\n') > maxJsonBytes) {
+    if (Buffer.byteLength(JSON.stringify(version, null, 2) + '\n') > maxDesignJsonBytes) {
       throw new Error('绘图成果超过 2 MiB')
     }
-    checkReviewEvidence(base, version)
+    checkReviewEvidence(base, version, catalog)
     return version
   }
 
   /** 保存时重新核对项目版本和用户授权，使用排他链接原子保存。 */
-  commit(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[]): ProjectDesignVersion & { design: AppDesign } {
-    const version = this.prepareVersion(base, input, confirmations)
+  commit(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[], catalog?: DiagramCatalog): ProjectDesignVersion & { design: AppDesign } {
+    const version = this.prepareVersion(base, input, confirmations, catalog)
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     if (realpathSync(this.directory) !== this.directory) throw new Error('正式设计目录已变化')
     const staged = join(this.directory, `.version-${randomUUID()}`)
     try {
       writePrivateJsonFile(staged, version)
-      // 首次提交还要防止旧版工作区文件在准备落盘期间发生变化。
+      // 首次提交还要防止账户基线在准备落盘期间发生变化。
       if (this.currentRevision() !== base.revision) throw new Error('项目设计已更新，请基于最新版本重新复核')
       linkSync(staged, join(this.directory, `${version.revision}.json`))
     } catch (error) {

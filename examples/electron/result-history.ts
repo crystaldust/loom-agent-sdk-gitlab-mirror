@@ -35,11 +35,15 @@ function hash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
 }
 
+export function accountDirectoryName(userId?: string): string {
+  return userId === undefined ? 'default' : hash(userId)
+}
+
 export class ResultHistory {
   constructor(private readonly root: string) {}
 
   private sessionDirectory(sessionId: string, userId?: string): string {
-    return join(this.root, userId === undefined ? 'default' : hash(userId), hash(sessionId))
+    return join(this.root, accountDirectoryName(userId), hash(sessionId))
   }
 
   save(sessionId: string, userId: string | undefined, runId: string, result: StoredResult): void {

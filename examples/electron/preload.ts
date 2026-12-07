@@ -18,6 +18,7 @@ import type {
 contextBridge.exposeInMainWorld('agentChat', {
   bootstrap: () => ipcRenderer.invoke('agent:bootstrap'),
   importHardwareZip: (): Promise<HardwareProjectInfo | undefined> => ipcRenderer.invoke('hardware:importZip'),
+  importHardwareDirectory: (): Promise<HardwareProjectInfo | undefined> => ipcRenderer.invoke('hardware:importDirectory'),
   listHardwareDockerContexts: (): Promise<{ names: string[]; current?: string }> =>
     ipcRenderer.invoke('hardware:listDockerContexts'),
   prepareHardwareDocker: (context: string): Promise<{ containerId: string; context: string }> =>
@@ -40,8 +41,8 @@ contextBridge.exposeInMainWorld('agentChat', {
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),
   getState: (): Promise<SessionState | null> => ipcRenderer.invoke('agent:getState'),
-  readProjectDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
-    ipcRenderer.invoke('agent:readProjectDesign', options),
+  readAccountDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
+    ipcRenderer.invoke('agent:readAccountDesign', options),
   listSessions: (options?: {
     limit?: number
     cursor?: string

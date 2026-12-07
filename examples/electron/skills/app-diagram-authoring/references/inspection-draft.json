@@ -1,11 +1,11 @@
 {
   "kind": "app-design",
   "schemaVersion": 2,
-  "title": "设备巡检草案",
+  "title": "无人机热成像巡检草案",
   "workflow": {
     "nodes": [
       { "id": "start", "position": { "x": 0, "y": 0 }, "data": { "kind": "start", "label": "开始巡检" } },
-      { "id": "inspect", "position": { "x": 0, "y": 120 }, "data": { "kind": "task", "label": "采集巡检数据（待核实设备与技能）", "skillIds": ["pending.inspection"] } },
+      { "id": "inspect", "position": { "x": 0, "y": 120 }, "data": { "kind": "task", "label": "采集热成像巡检数据", "module": "uav", "skillIds": ["gap.uav.thermal-inspection"] } },
       { "id": "result", "position": { "x": 0, "y": 240 }, "data": { "kind": "decision", "label": "本次采集得到什么结果？" } },
       { "id": "review", "position": { "x": 260, "y": 360 }, "data": { "kind": "task", "label": "值班员复核疑似缺陷" } },
       { "id": "review-result", "position": { "x": 260, "y": 480 }, "data": { "kind": "decision", "label": "值班员能否给出明确结论？" } },
@@ -29,7 +29,7 @@
   },
   "systemDesign": {
     "nodes": [
-      { "id": "pending.inspection", "position": { "x": 0, "y": 0 }, "data": { "level": "basic", "label": "待核实 · 巡检采集（缺少项目技能目录）" } }
+      { "id": "gap.uav.thermal-inspection", "position": { "x": 0, "y": 0 }, "data": { "level": "basic", "label": "热成像数据采集", "module": "uav", "capabilityGap": "UAV 模组的清单缺少所需的热成像数据采集技能" } }
     ],
     "edges": [],
     "viewport": { "x": 0, "y": 0, "zoom": 1 }

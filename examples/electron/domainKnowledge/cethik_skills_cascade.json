@@ -1,414 +1,452 @@
 {
   "schemaVersion": "2.0.0",
-  "source": {
-    "fileName": "cethik-skills-cascade.png",
-    "title": "无人设备能力分层",
-    "subtitle": "原图按业务能力、组合能力和基础能力分层展示。"
-  },
-  "levels": [
-    { "id": "business", "label": "业务能力", "abstractionRank": 3, "componentLevel": "composite" },
-    { "id": "composite", "label": "组合能力", "abstractionRank": 2, "componentLevel": "basic" },
-    { "id": "basic", "label": "基础能力", "abstractionRank": 1, "componentLevel": null }
-  ],
-  "compositionSemantics": {
-    "componentSkillIds": "引用同一设备型号中紧邻下一层的技能 ID，表示组成关系。数组顺序用于展示。",
-    "statuses": {
-      "inferred_from_grouping": "原图每张卡片只有一个业务技能。将该卡片的组合技能归到这个业务技能下，关系依据为分组布局。",
-      "unspecified": "原图显示该设备的基础技能清单，但未标出该组合技能具体使用哪些基础技能。componentSkillIds 为 null 表示映射未知。",
-      "simulated_for_catalog": "为模拟型号编制的示例组成关系，实际型号的组成以项目资料为准。"
-    }
-  },
-  "availabilitySemantics": {
-    "scope": "design_catalog",
-    "declaredStatusField": "availability",
-    "values": {
-      "available": {
-        "label": "可用",
-        "meaning": "技能自身可作为设计候选，仍须检查其已知依赖的有效状态。"
-      },
-      "unavailable": {
-        "label": "不可用",
-        "meaning": "技能自身不可选，可在工程规划中作为待核实或待补齐的能力。"
-      }
-    },
-    "propagation": {
-      "dependencyField": "composition.componentSkillIds",
-      "strategy": "any_required_component_unavailable",
-      "evaluationOrder": ["basic", "composite", "business"],
-      "unknownComposition": "use_declared_status",
-      "effectiveStatusRule": "按基础、组合、业务三层自下而上计算。技能自身声明为 unavailable，或任一明确列出的组成技能的有效状态为 unavailable，则该技能的有效状态为 unavailable，否则为 available。不可用只沿依赖关系向上影响直接或间接依赖它的技能，同层其他技能及下层组成项各自计算。",
-      "unknownCompositionRule": "componentSkillIds 为 null 时沿用该技能自身的声明状态，并注明组成关系待核实。仅沿明确列出的技能 ID 传递。",
-      "selectionRule": "每次选型时从声明状态重新计算有效状态，仅选用有效状态为 available 的技能。计算结果不回写到 availability。"
-    },
-    "initialAssignment": {
-      "deviceModels": "设备型号的声明状态用于演示，适用于该型号的技能目录。具体设备的实时状态、权限和故障信息需查业务系统。"
-    },
-    "runtimeStatus": "现场可执行性需核对实际设备状态、能力契约、已部署实现、现场条件和操作权限。"
-  },
-  "layout": {
-    "modelCardOrder": "按 deviceModels 的数组顺序展示型号卡片。",
-    "levelOrder": "每张卡片按 levels 的数组顺序从上到下排布。",
-    "skillOrder": "每层按 skillsByLevel 中对应数组的顺序从左到右排布。",
-    "edgeMode": "仅绘制 componentSkillIds 中明确记录的关系。未知映射的技能按层展示。",
-    "nodeIdentity": "技能 ID 按设备型号命名。同型号的设备按 modelId 引用同一份技能目录。"
-  },
-  "deviceModelSemantics": {
-    "deviceTypes": {
-      "uav": "无人机",
-      "ugv": "机器狗",
-      "usv": "无人船"
-    },
-    "catalog": "设备技能定义在 deviceModels[].skillsByLevel 中。型号 ID 是演示标识。",
-    "exampleDevices": "示例设备实例仅记录 id 与 modelId，通过型号获取技能定义。实例的状态、部署和权限由现场业务系统管理。"
-  },
-  "deviceModels": [
+  "modules": [
     {
-      "id": "UAV-PATROL",
-      "deviceType": "uav",
-      "caption": "巡查型无人机",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UAV-PATROL.business.area-patrol",
-            "label": "区域巡查",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "UAV-PATROL.composite.area-search",
-                "UAV-PATROL.composite.assemble"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UAV-PATROL.composite.area-search",
-            "label": "区域搜索",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-PATROL.basic.takeoff",
-                "UAV-PATROL.basic.return-to-base"
-              ]
-            }
+      "id": "ugv",
+      "name": "UGV",
+      "description": "由 core 组件装配的无人地面载具模组，登记目标位姿导航、沿航点导航、对象观测和地面巡逻。",
+      "sdkId": "ugv",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "ugv/default",
+          "runtimeKind": "container"
+        }
+      ],
+      "skills": [
+        {
+          "id": "navigation.follow_waypoints",
+          "name": "沿航点导航",
+          "description": "按给定顺序沿笛卡尔坐标航点导航，支持遍历完整航点列表并报告未完成的航点。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "UAV-PATROL.composite.assemble",
-            "label": "集结",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-PATROL.basic.land"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UAV-PATROL.basic.takeoff",
-            "label": "起飞",
-            "availability": "available"
+          "inputs": {
+            "poses": {"type": "geometry_msgs/msg/PoseStamped[]", "required": true, "description": "Ordered Cartesian waypoints"},
+            "number_of_loops": {"type": "uint32", "required": true, "description": "Number of complete waypoint-list iterations"},
+            "goal_index": {"type": "uint32", "required": false, "default": 0, "description": "Initial waypoint index"}
           },
-          {
-            "id": "UAV-PATROL.basic.return-to-base",
-            "label": "返航",
-            "availability": "unavailable"
+          "outputs": {
+            "missed_waypoints": {"type": "nav2_msgs/msg/WaypointStatus[]", "required": true, "description": "Waypoints that were not completed"}
           },
-          {
-            "id": "UAV-PATROL.basic.land",
-            "label": "降落",
-            "availability": "available"
-          }
-        ]
-      }
-    },
-    {
-      "id": "UAV-OBSERVE",
-      "deviceType": "uav",
-      "caption": "观测型无人机",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UAV-OBSERVE.business.aerial-observation",
-            "label": "空中观测",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.composite.stationary-observation",
-                "UAV-OBSERVE.composite.video-feed"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UAV-OBSERVE.composite.stationary-observation",
-            "label": "定点观测",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.basic.takeoff",
-                "UAV-OBSERVE.basic.hover"
-              ]
-            }
+          "feedback": {
+            "current_waypoint": {"type": "uint32", "required": false, "description": "Current waypoint index"}
           },
-          {
-            "id": "UAV-OBSERVE.composite.video-feed",
-            "label": "画面回传",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UAV-OBSERVE.basic.image-transmission"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UAV-OBSERVE.basic.takeoff",
-            "label": "起飞",
-            "availability": "available"
+          "errorIds": [
+            "no_valid_waypoints",
+            "task_executor_failed",
+            "stop_on_missed_waypoint",
+            "canceled"
+          ]
+        },
+        {
+          "id": "navigation.navigate_to_pose",
+          "name": "导航到目标位姿",
+          "description": "将地面移动机器人导航至导航坐标系中的目标位姿。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "UAV-OBSERVE.basic.hover",
-            "label": "悬停",
-            "availability": "available"
+          "inputs": {
+            "pose": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose in the navigation frame"}
           },
-          {
-            "id": "UAV-OBSERVE.basic.image-transmission",
-            "label": "图像传输",
-            "availability": "unavailable"
-          }
-        ]
-      }
+          "feedback": {
+            "current_pose": {"type": "geometry_msgs/msg/PoseStamped", "required": false, "description": "Current robot pose"},
+            "distance_remaining": {"type": "float32", "required": false, "description": "Remaining path distance in metres"}
+          },
+          "errorIds": [
+            "transform_error",
+            "timeout",
+            "execution_error",
+            "canceled"
+          ]
+        },
+        {
+          "id": "perception.observe_objects",
+          "name": "对象观测",
+          "description": "在一个定位会话中持续观测并定位对象。执行期间反馈最新观测批次，结束时输出会话统计。",
+          "componentId": "core",
+          "category": "perception",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "locator_id": {"type": "string", "required": true, "description": "Locator pipeline identifier"},
+            "query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Class, confidence, and validity filters"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Time allowed for the first fresh input"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Maximum gap between later input samples"}
+          },
+          "outputs": {
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Final session statistics"}
+          },
+          "feedback": {
+            "batch": {"type": "perception_msgs/msg/ObservationBatch", "required": true, "description": "Latest processed observation batch"},
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Running session statistics"}
+          },
+          "errorIds": [
+            "busy",
+            "invalid_locator",
+            "input_unavailable",
+            "transform_unavailable",
+            "processing_failed",
+            "canceled"
+          ]
+        },
+        {
+          "id": "ugv.patrol",
+          "name": "地面机器人巡逻",
+          "description": "地面机器人经过一组离散巡逻位姿，同时持续观测对象。记录完成的遍数和观测对象数。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [
+            "navigation.navigate_to_pose",
+            "navigation.follow_waypoints",
+            "perception.observe_objects"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "poses": {"type": "geometry_msgs/msg/PoseStamped[]", "required": true, "description": "Ordered patrol waypoints"},
+            "object_query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Object observation filters"},
+            "loop_count": {"type": "uint32", "required": false, "default": 1, "description": "Total patrol traversals"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "First perception input timeout"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Later perception input timeout"}
+          },
+          "outputs": {
+            "completed_loops": {"type": "uint32", "required": true, "description": "Confirmed patrol loops"},
+            "objects_observed": {"type": "uint64", "required": true, "description": "Objects reported by perception"}
+          },
+          "feedback": {
+            "current_loop": {"type": "uint32", "required": false, "description": "Current patrol loop"},
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "observation_count": {"type": "uint64", "required": false, "description": "Objects observed so far"}
+          },
+          "errorIds": [
+            "navigation_failed",
+            "perception_failed",
+            "timeout",
+            "canceled"
+          ]
+        }
+      ]
     },
     {
-      "id": "UGV-RESPONSE",
-      "deviceType": "ugv",
-      "caption": "处置型机器狗",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UGV-RESPONSE.business.on-site-response",
-            "label": "现场处置",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "UGV-RESPONSE.composite.waypoint-navigation",
-                "UGV-RESPONSE.composite.payload-toggle"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UGV-RESPONSE.composite.waypoint-navigation",
-            "label": "航点行进",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-RESPONSE.basic.patrol",
-                "UGV-RESPONSE.basic.stand"
-              ]
-            }
+      "id": "uav",
+      "name": "UAV",
+      "description": "由 core 组件装配的无人机模组，登记起降、高度调整、航点飞行、对象观测和无人机巡逻。",
+      "sdkId": "uav",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "uav/default",
+          "runtimeKind": "container"
+        }
+      ],
+      "skills": [
+        {
+          "id": "uav.change_altitude",
+          "name": "调整飞行高度",
+          "description": "在导航地图坐标系中调整飞行高度，以地图原点为基准。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "UGV-RESPONSE.composite.payload-toggle",
-            "label": "负载开关",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-RESPONSE.basic.lie-down"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UGV-RESPONSE.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
+          "inputs": {
+            "target_altitude": {"type": "float64", "required": true, "description": "Target altitude above the map origin in metres"}
           },
-          {
-            "id": "UGV-RESPONSE.basic.stand",
-            "label": "站立",
-            "availability": "unavailable"
+          "outputs": {
+            "final_altitude": {"type": "float64", "required": true, "description": "Final altitude in metres"}
           },
-          {
-            "id": "UGV-RESPONSE.basic.lie-down",
-            "label": "趴下",
-            "availability": "available"
-          }
-        ]
-      }
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current altitude"},
+            "altitude_error": {"type": "float64", "required": false, "description": "Remaining altitude error"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
+        },
+        {
+          "id": "uav.follow_waypoints",
+          "name": "按航点飞行",
+          "description": "按顺序飞越离散 WGS84 航点，支持以给定巡航速度遍历路径。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "waypoints": {"type": "geographic_msgs/msg/GeoPose[]", "required": true, "description": "Ordered WGS84 poses; altitude in metres"},
+            "cruise_speed": {"type": "float64", "required": true, "description": "Cruise speed in metres per second"},
+            "pass_count": {"type": "uint32", "required": false, "default": 1, "description": "Total path traversals"}
+          },
+          "outputs": {
+            "completed_waypoints": {"type": "uint32", "required": true, "description": "Confirmed completed waypoint count"}
+          },
+          "feedback": {
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "current_position": {"type": "geographic_msgs/msg/GeoPose", "required": false, "description": "Current WGS84 pose"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "mission_push_failed",
+            "timeout",
+            "canceled"
+          ]
+        },
+        {
+          "id": "uav.land",
+          "name": "降落",
+          "description": "执行无人机降落，过程中反馈当前高度。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current altitude"}
+          },
+          "errorIds": [
+            "invalid_goal",
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
+        },
+        {
+          "id": "perception.observe_objects",
+          "name": "对象观测",
+          "description": "在一个定位会话中持续观测并定位对象。执行期间反馈最新观测批次，结束时输出会话统计。",
+          "componentId": "core",
+          "category": "perception",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "locator_id": {"type": "string", "required": true, "description": "Locator pipeline identifier"},
+            "query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Class, confidence, and validity filters"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Time allowed for the first fresh input"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Maximum gap between later input samples"}
+          },
+          "outputs": {
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Final session statistics"}
+          },
+          "feedback": {
+            "batch": {"type": "perception_msgs/msg/ObservationBatch", "required": true, "description": "Latest processed observation batch"},
+            "statistics": {"type": "perception_msgs/msg/LocatorStatistics", "required": true, "description": "Running session statistics"}
+          },
+          "errorIds": [
+            "busy",
+            "invalid_locator",
+            "input_unavailable",
+            "transform_unavailable",
+            "processing_failed",
+            "canceled"
+          ]
+        },
+        {
+          "id": "uav.patrol",
+          "name": "无人机巡逻",
+          "description": "沿离散地理航点巡逻，同时持续观测对象。记录完成的遍数和观测对象数。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [
+            "uav.takeoff",
+            "uav.land",
+            "uav.change_altitude",
+            "uav.follow_waypoints",
+            "perception.observe_objects"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "waypoints": {"type": "geographic_msgs/msg/GeoPose[]", "required": true, "description": "Ordered patrol waypoints"},
+            "object_query": {"type": "perception_msgs/msg/ObjectQuery", "required": true, "description": "Object observation filters"},
+            "loop_count": {"type": "uint32", "required": false, "default": 1, "description": "Total patrol traversals"},
+            "startup_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "First perception input timeout"},
+            "input_timeout": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Later perception input timeout"}
+          },
+          "outputs": {
+            "completed_loops": {"type": "uint32", "required": true, "description": "Confirmed patrol loops"},
+            "objects_observed": {"type": "uint64", "required": true, "description": "Objects reported by perception"}
+          },
+          "feedback": {
+            "current_loop": {"type": "uint32", "required": false, "description": "Current patrol loop"},
+            "current_waypoint_index": {"type": "uint32", "required": false, "description": "Current waypoint index"},
+            "observation_count": {"type": "uint64", "required": false, "description": "Objects observed so far"}
+          },
+          "errorIds": [
+            "takeoff_failed",
+            "navigation_failed",
+            "altitude_failed",
+            "perception_failed",
+            "landing_failed",
+            "timeout",
+            "canceled"
+          ]
+        },
+        {
+          "id": "uav.takeoff",
+          "name": "起飞",
+          "description": "从当前起飞点起飞至相对该起飞点的目标高度。",
+          "componentId": "core",
+          "category": "execution",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
+          },
+          "inputs": {
+            "target_altitude": {"type": "float64", "required": true, "description": "Relative takeoff altitude in metres"}
+          },
+          "feedback": {
+            "current_altitude": {"type": "float64", "required": false, "description": "Current relative altitude"}
+          },
+          "errorIds": [
+            "fcu_disconnected",
+            "execution_failed",
+            "timeout",
+            "canceled"
+          ]
+        }
+      ]
     },
     {
-      "id": "UGV-INSPECT",
-      "deviceType": "ugv",
-      "caption": "巡检型机器狗",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "UGV-INSPECT.business.ground-inspection",
-            "label": "地面巡检",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.composite.patrol-navigation",
-                "UGV-INSPECT.composite.image-capture"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "UGV-INSPECT.composite.patrol-navigation",
-            "label": "巡检导航",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.basic.patrol"
-              ]
-            }
+      "id": "tb3",
+      "name": "TurtleBot 3 Waffle",
+      "description": "TurtleBot 3 Waffle 使用的 Nav2 导航模组，登记目标位姿导航、全局路径规划和路径跟踪。",
+      "sdkId": "tb3_nav2",
+      "apiVersion": "qywx/v1.2.1",
+      "runtimeVerified": false,
+      "profiles": [
+        {
+          "id": "tb3/sim",
+          "runtimeKind": "compose"
+        }
+      ],
+      "skills": [
+        {
+          "id": "navigation.compute_path_to_pose",
+          "name": "全局路径规划",
+          "description": "从起点到目标位姿计算考虑碰撞约束的全局路径。",
+          "componentId": "navigation",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "UGV-INSPECT.composite.image-capture",
-            "label": "图像采集",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "UGV-INSPECT.basic.stand",
-                "UGV-INSPECT.basic.take-photo"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "UGV-INSPECT.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
+          "inputs": {
+            "goal": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose"},
+            "start": {"type": "geometry_msgs/msg/PoseStamped", "required": false, "description": "Optional explicit start pose"},
+            "use_start": {"type": "bool", "required": false, "default": false, "description": "Use the explicit start instead of the robot pose"}
           },
-          {
-            "id": "UGV-INSPECT.basic.stand",
-            "label": "站立",
-            "availability": "available"
+          "outputs": {
+            "path": {"type": "nav_msgs/msg/Path", "required": true, "description": "Computed path"},
+            "planning_time": {"type": "builtin_interfaces/msg/Duration", "required": true, "description": "Planner execution time"}
           },
-          {
-            "id": "UGV-INSPECT.basic.take-photo",
-            "label": "拍摄图像",
-            "availability": "available"
-          }
-        ]
-      }
-    },
-    {
-      "id": "USV-RESCUE",
-      "deviceType": "usv",
-      "caption": "救援型无人船",
-      "skillsByLevel": {
-        "business": [
-          {
-            "id": "USV-RESCUE.business.water-rescue",
-            "label": "水上救援",
-            "availability": "available",
-            "composition": {
-              "status": "inferred_from_grouping",
-              "componentSkillIds": [
-                "USV-RESCUE.composite.road-network-navigation",
-                "USV-RESCUE.composite.target-detection",
-                "USV-RESCUE.composite.lifesaving-deployment"
-              ]
-            }
-          }
-        ],
-        "composite": [
-          {
-            "id": "USV-RESCUE.composite.road-network-navigation",
-            "label": "路网导航",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.dock"
-              ]
-            }
+          "errorIds": [
+            "start_outside_map",
+            "goal_outside_map",
+            "start_occupied",
+            "goal_occupied",
+            "no_valid_path",
+            "timeout"
+          ]
+        },
+        {
+          "id": "navigation.follow_path",
+          "name": "路径跟踪",
+          "description": "控制地面移动机器人沿输入路径行驶。",
+          "componentId": "navigation",
+          "requires": [],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "USV-RESCUE.composite.target-detection",
-            "label": "发现目标",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.patrol"
-              ]
-            }
+          "inputs": {
+            "path": {"type": "nav_msgs/msg/Path", "required": true, "description": "Path to follow"}
           },
-          {
-            "id": "USV-RESCUE.composite.lifesaving-deployment",
-            "label": "救生投放",
-            "availability": "available",
-            "composition": {
-              "status": "simulated_for_catalog",
-              "componentSkillIds": [
-                "USV-RESCUE.basic.payload-toggle"
-              ]
-            }
-          }
-        ],
-        "basic": [
-          {
-            "id": "USV-RESCUE.basic.dock",
-            "label": "进坞",
-            "availability": "available"
+          "feedback": {
+            "distance_to_goal": {"type": "float32", "required": false, "description": "Remaining path distance"},
+            "speed": {"type": "float32", "required": false, "description": "Current commanded speed"}
           },
-          {
-            "id": "USV-RESCUE.basic.patrol",
-            "label": "巡逻",
-            "availability": "available"
+          "errorIds": [
+            "invalid_path",
+            "failed_to_make_progress",
+            "no_valid_control",
+            "timeout"
+          ]
+        },
+        {
+          "id": "navigation.navigate_to_pose",
+          "name": "导航到目标位姿",
+          "description": "将移动机器人导航到全局坐标系中的目标位姿，依赖全局路径规划和路径跟踪。",
+          "componentId": "navigation",
+          "requires": [
+            "navigation.compute_path_to_pose",
+            "navigation.follow_path"
+          ],
+          "execution": {
+            "mode": "asynchronous",
+            "cancelable": true
           },
-          {
-            "id": "USV-RESCUE.basic.payload-toggle",
-            "label": "负载开关",
-            "availability": "available"
-          }
-        ]
-      }
-    }
-  ],
-  "exampleDevices": [
-    {
-      "id": "UAV-01",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UAV-02",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UAV-03",
-      "modelId": "UAV-PATROL"
-    },
-    {
-      "id": "UGV-01",
-      "modelId": "UGV-RESPONSE"
-    },
-    {
-      "id": "USV-01",
-      "modelId": "USV-RESCUE"
+          "inputs": {
+            "goal": {"type": "geometry_msgs/msg/PoseStamped", "required": true, "description": "Target pose in a frame understood by the navigation system"}
+          },
+          "feedback": {
+            "current_pose": {"type": "geometry_msgs/msg/PoseStamped", "required": false},
+            "distance_remaining": {"type": "float32", "required": false}
+          },
+          "errorIds": [
+            "failed_to_load_implementation",
+            "transform_error",
+            "timeout",
+            "execution_error"
+          ]
+        }
+      ],
+      "dataFlows": [
+        {
+          "profileId": "tb3/sim",
+          "from": {
+            "skillId": "navigation.compute_path_to_pose",
+            "output": "path"
+          },
+          "to": {
+            "skillId": "navigation.follow_path",
+            "input": "path"
+          },
+          "type": "nav_msgs/msg/Path",
+          "evidence": "documented_baseline"
+        }
+      ]
     }
   ]
 }

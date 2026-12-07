@@ -9,6 +9,7 @@ const sourceGuide = join(process.cwd(), 'examples/electron/host-actions.md')
 const sourceInstructions = join(process.cwd(), 'examples/electron/scene-instructions.md')
 const sceneInstructions = loadSceneInstructions(sourceInstructions)
 const create = { kind: 'host-action.create-project', schemaVersion: 1, payload: { name: '' } }
+const enter = { kind: 'host-action.enter-project', schemaVersion: 1, payload: { projectName: '湖区巡检' } }
 const remove = { kind: 'host-action.delete-project', schemaVersion: 1, payload: { projectName: 'Sample' } }
 const resource = { kind: 'host-action.edit-skill', schemaVersion: 1, payload: { skillTitle: 'Inspect' } }
 const batch = { kind: 'host-action.batch', schemaVersion: 1, actions: [resource, remove] }
@@ -16,7 +17,7 @@ const resourceKinds = [
   'host-action.import-module', 'host-action.delete-module', 'host-action.import-skill',
   'host-action.delete-skill', 'host-action.create-skill', 'host-action.edit-skill',
 ]
-const managementKinds = [create.kind, 'host-action.enter-project', remove.kind]
+const managementKinds = [create.kind, enter.kind, remove.kind]
 const group = '<!-- action-group: project-management -->'
 
 let root: string
@@ -49,25 +50,39 @@ describe('Electron knowledge scopes', () => {
     const blocks = canManageProjects ? [sceneInstructions[scene], sceneInstructions.common]
       : [sceneInstructions.project, sceneInstructions[scene], sceneInstructions.common]
     expect(instructions.startsWith(blocks.join('\n\n') + '\n\n<host_action_guide>')).toBe(true)
-    expect(instructions.includes('当前场景不支持项目管理')).toBe(!canManageProjects)
+    expect(instructions.includes('当前场景不支持平台项目管理')).toBe(!canManageProjects)
     if (!canManageProjects) {
       expect(instructions).toContain('不要调用工具、询问目标或提交任何宿主动作及成果')
       for (const kind of managementKinds) expect(instructions).not.toContain(kind)
     }
-    for (const action of [create, remove, batch]) {
+    for (const action of [create, enter, remove, batch]) {
       expect(readHostActionResult(action, allowedHostActions)).toEqual(canManageProjects ? action : undefined)
     }
     expect(readHostActionResult(resource, allowedHostActions)).toEqual(resource)
   })
 
-  it('uses the source classification for both the manual and result validation', () => {
-    const source = loadWithGuide(guide => guide.replace(
-      `## ${create.kind}\n${group}`, `## ${create.kind}\n<!-- action-group: project-resource -->`,
-    ))
-    const { instructions, allowedHostActions } = exampleKnowledgeOptions(source, 'drawing', sceneInstructions)
-    expect(guideKinds(instructions)).toContain(create.kind)
-    expect(readHostActionResult(create, allowedHostActions)).toEqual(create)
-    expect(readHostActionResult(remove, allowedHostActions)).toBeUndefined()
+  it.each(managementKinds)('rejects a resource classification for %s', kind => {
+    expect(() => loadWithGuide(guide => guide.replace(
+      `## ${kind}\n${group}`, `## ${kind}\n<!-- action-group: project-resource -->`,
+    ))).toThrow(`动作手册分类与平台项目管理范围不一致：${kind}`)
+  })
+
+  it('rejects a platform project management classification for a skill action', () => {
+    expect(() => loadWithGuide(guide => guide.replace(
+      `## ${resource.kind}\n<!-- action-group: project-resource -->`, `## ${resource.kind}\n${group}`,
+    ))).toThrow(`动作手册分类与平台项目管理范围不一致：${resource.kind}`)
+  })
+
+  it('defines the meaning of project in the instructions for each scene', () => {
+    const source = loadHostActionGuide(sourceGuide)
+    const assistant = exampleKnowledgeOptions(source, 'assistant', sceneInstructions)
+    expect(assistant.instructions).toContain('默认指群衍万象平台管理的项目')
+    const drawing = exampleKnowledgeOptions(source, 'drawing', sceneInstructions)
+    expect(drawing.instructions).toContain('「项目」指用户要设计的业务')
+    expect(drawing.instructions).toContain('绘制或修改业务流程图和系统概要图')
+    expect(drawing.instructions).toContain('删除项目的请求也不授权删除图稿')
+    const hardware = exampleKnowledgeOptions(source, 'hardware-skill-development', sceneInstructions)
+    expect(hardware.instructions).toContain('「项目」指当前导入或连接的硬件项目')
   })
 
   it('rejects missing and unknown classifications, duplicate and unknown actions, and out-of-scope examples', () => {

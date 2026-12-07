@@ -46,12 +46,16 @@ export function saveSettingsFile(path: string, settings: SavedSettings): void {
 }
 
 export function writePrivateJsonFile(path: string, value: unknown): void {
+  writePrivateFile(path, JSON.stringify(value, null, 2) + '\n')
+}
+
+export function writePrivateFile(path: string, contents: string): void {
   mkdirSync(dirname(path), { recursive: true })
   const temporary = `${path}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
   try {
     try {
-      writeFileSync(fd, JSON.stringify(value, null, 2) + '\n')
+      writeFileSync(fd, contents)
       fsyncSync(fd)
     } finally {
       closeSync(fd)

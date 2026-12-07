@@ -348,11 +348,12 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
             id: 'tool_bash_progress',
             name: 'Bash',
             input: {
+              timeout: 12_000,
               command: [
                 "printf 'step\\n'; head -c 7 progress-fixture.txt",
-                "timeout 6 bash -c 'until test -f first-progress; do sleep 0.05; done'",
+                'until test -f first-progress; do sleep 0.05; done',
                 "tail -c +8 progress-fixture.txt; printf '\\nstep\\n'",
-                "timeout 6 bash -c 'until test -f second-progress; do sleep 0.05; done'",
+                'until test -f second-progress; do sleep 0.05; done',
                 "printf 'terminal-only-结束行\\n'",
               ].join(' && '),
             },
@@ -578,7 +579,7 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
       const progress = events.filter((event): event is Extract<AgentEvent, { type: 'tool.progress' }> =>
         event.type === 'tool.progress' && event.toolUseId === 'tool_bash_progress')
       const finished = bashCompleted.find(event => event.toolUseId === 'tool_bash_progress')
-      expect(finished?.execution).toEqual({ exitCode: 0 })
+      expect(finished?.execution, finished?.outputPreview).toEqual({ exitCode: 0 })
       expect(progress.map(event => event.outputDelta).join('')).toBe('step\n[REDACTED]\nstep\nterminal-only-结束行\n')
       expect(progress.length).toBeGreaterThanOrEqual(2)
       expect(progress.every(event => event.sequence < finished!.sequence)).toBe(true)

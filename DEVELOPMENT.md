@@ -31,7 +31,7 @@ npm test                        # 运行全量 Vitest（需已存在 pack:delive
 npm run test:unit               # 运行 tests/unit/（含依赖 pack:delivery 的交付与品牌门禁；定向单测可用 npx vitest run tests/unit/<file>）
 npm run test:integration        # 运行 tests/integration/（加载 dist/runtime/<platform>-<arch>/ 宿主 Runtime）
 npm --prefix examples/electron run start:smoke:diagram # 构建示例并用 Mock 验证 Skill、结构化结果与 React Flow 布局
-npm --prefix examples/electron run test:hardware # 验证 ZIP 导入、Artifact 物化和归档边界
+npm --prefix examples/electron run test:hardware # 验证 ZIP 和目录导入、Artifact 物化和路径边界
 npm --prefix examples/electron run start:docker # 导入硬件 ZIP 并准备本机 Docker 开发环境
 npm --prefix examples/electron run start:docker -- /path/to/docker-profile.json # 连接已启动的本机 Docker 工作区
 npm --prefix examples/electron run docker:init -- /path/to/docker-profile.json # 为新工作区生成带项目 ID 的配置
@@ -41,6 +41,8 @@ npm --prefix examples/electron run docker:check -- /path/to/docker-profile.json 
 集成测试要求先构建当前平台 Runtime。Windows 使用 `loom-runtime.exe`，测试显式跳过 Windows 禁用的 Bash 和 POSIX 专属场景。Linux 集成测试额外覆盖强制终止 Runtime 后 Bash 进程组的回收。
 
 Electron Docker 接入、TB3 镜像挂载和无界面仿真步骤见 [TB3 Docker 快速上手](examples/electron/docs/tb3-docker-quickstart.md)。
+
+Electron Demo 用 esbuild 在本地打包聊天和绘图脚本。聊天冒烟覆盖回复流式原文、完成和重载后的 Markdown 展示，以及复制原文。绘图冒烟覆盖双图的账户隔离与会话恢复，见 [Electron 双图的账户隔离](docs/specs/2026-12-01-electron-drawing-account-isolation-design.md)。
 
 每次成功打包都按生成的归档更新 Electron 示例锁文件的完整性摘要，包括显式允许的本地同版本重打包。示例的 `npm ci` 会校验这个摘要。
 

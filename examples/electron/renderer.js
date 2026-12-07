@@ -1,4 +1,7 @@
-(() => {
+import { micromark } from 'micromark'
+import { gfm, gfmHtml } from 'micromark-extension-gfm'
+
+;(() => {
   const modeBadge = document.getElementById('modeBadge')
   const newSessionBtn = document.getElementById('newSessionBtn')
   const userSelect = document.getElementById('userSelect')
@@ -27,6 +30,7 @@
   const maxContextTokensInput = document.getElementById('maxContextTokensInput')
   const apiKeyInput = document.getElementById('apiKeyInput')
   const workspaceInput = document.getElementById('workspaceInput')
+  const workspaceField = document.getElementById('workspaceField')
   const sessionSceneInput = document.getElementById('sessionSceneInput')
   const workspaceTarget = document.getElementById('workspaceTarget')
   const hardwareSetup = document.getElementById('hardwareSetup')
@@ -34,6 +38,7 @@
   const hardwareDockerContextStatus = document.getElementById('hardwareDockerContextStatus')
   const refreshHardwareDockerContextsBtn = document.getElementById('refreshHardwareDockerContextsBtn')
   const importHardwareZipBtn = document.getElementById('importHardwareZipBtn')
+  const importHardwareDirectoryBtn = document.getElementById('importHardwareDirectoryBtn')
   const prepareHardwareDockerBtn = document.getElementById('prepareHardwareDockerBtn')
   const hardwareProjectInfo = document.getElementById('hardwareProjectInfo')
   const hardwareSetupStatus = document.getElementById('hardwareSetupStatus')
@@ -73,9 +78,9 @@
   const hostActionConfirm = document.getElementById('hostActionConfirmBtn')
 
   const hostActionLabels = Object.freeze({
-    'host-action.create-project': '新建项目',
-    'host-action.enter-project': '进入项目',
-    'host-action.delete-project': '删除项目',
+    'host-action.create-project': '新建平台项目',
+    'host-action.enter-project': '进入平台项目',
+    'host-action.delete-project': '删除平台项目',
     'host-action.import-module': '导入模组',
     'host-action.delete-module': '删除模组',
     'host-action.import-skill': '导入技能',
@@ -89,6 +94,9 @@
   const IME_CONFIRM_GRACE_MS = 100
   const messageNodes = new Map()
   const thinkingRuns = new Map()
+  const rawMessageText = new WeakMap()
+  const markdownExtensions = [gfm()]
+  let markdownFootnoteSequence = 0
   const runningBashCards = new Map()
   let bashCardTicker
   let sessionReady = false
@@ -116,6 +124,7 @@
   let activeSkills
   let hardwareImportMode = false
   let hardwareProject
+  let hardwareChecks = []
   let hardwareDockerContext = ''
   let loadingDockerContexts = false
   let dockerContainer
@@ -137,7 +146,7 @@
   })
   projectCreateForm.addEventListener('submit', event => {
     event.preventDefault()
-    projectNameInput.setCustomValidity(projectNameInput.value.trim() ? '' : '请填写项目名称')
+    projectNameInput.setCustomValidity(projectNameInput.value.trim() ? '' : '请填写平台项目名称')
     if (projectCreateForm.reportValidity()) projectCreateStatus.textContent = '表单校验通过。示例未接入项目存储。'
   })
   for (const button of document.querySelectorAll('[data-back-to-chat]')) {
@@ -206,8 +215,8 @@
 
   async function showProjectLookup(locator) {
     const sequence = ++projectLookupSequence
-    projectEnterTitle.textContent = '进入项目'
-    projectEnterStatus.textContent = '正在查找项目…'
+    projectEnterTitle.textContent = hostActionLabels['host-action.enter-project']
+    projectEnterStatus.textContent = '正在查找平台项目…'
     projectChoices.replaceChildren()
     try {
       const result = await window.agentChat.resolveProject(locator, currentUserId())
@@ -327,10 +336,10 @@
   function appendDesignCard(container, runId, { data, skillRestrictions }) {
     const id = `design-${runId}`
     if (messageNodes.has(id)) return false
-    const sessionId = previewState ? previewState.sessionId : activeSessionId
-    const userId = previewState ? previewState.userId : activeUserId ?? undefined
-    const loadCurrent = sessionId?.startsWith('drawing-')
-      ? () => window.agentChat.readProjectDesign({ sessionId, userId })
+    const sessionId = activeSessionId
+    const userId = activeUserId ?? undefined
+    const loadCurrent = !previewState && activeScene === 'drawing'
+      ? () => window.agentChat.readAccountDesign({ sessionId, userId })
       : undefined
     const card = window.appDiagram.resultCard(data, skillRestrictions, loadCurrent)
     card.id = id
@@ -457,7 +466,7 @@
       for (const msg of turn.messages || []) {
         if (messageNodes.has(msg.messageId)) continue
         const node = createMessageNode(msg.role)
-        messageTextNode(node).textContent = msg.text
+        setMessageText(node, msg.text, true)
         setMessageTime(node, msg.timestamp)
         messageNodes.set(msg.messageId, node)
         fragment.appendChild(node)
@@ -643,7 +652,7 @@
             timestamp: item.timestamp, finishedAt: item.thinkingFinishedAt,
           })
         }
-        else appendMessage(item.id, item.role, item.text, item.timestamp)
+        else appendMessage(item.id, item.role, item.text, item.timestamp, true)
       }
       for (const runId of thinkingRuns.keys()) {
         if (runId !== run?.runId) finishThinkingRun(runId)
@@ -653,7 +662,10 @@
       if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
       if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
       for (const message of run?.assistantMessages ?? []) {
-        appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
+        // The active-run snapshot can contain messages already completed in history.
+        if (!messageNodes.has(message.messageId)) {
+          appendMessage(message.messageId, 'assistant', message.text, streamingTimestamps?.[message.messageId])
+        }
       }
       for (const tool of run?.activeTools ?? []) {
         const id = `tool-${JSON.stringify([run.runId, tool.toolUseId])}`
@@ -703,6 +715,46 @@
     return node?.querySelector('.msg-text') ?? node
   }
 
+  function setMessageText(node, text, completed) {
+    rawMessageText.set(node, text)
+    const body = messageTextNode(node)
+    body.classList.remove('markdown')
+    if (completed && node.classList.contains('assistant')) {
+      const template = document.createElement('template')
+      const footnotePrefix = `markdown-footnote-${++markdownFootnoteSequence}-`
+      try {
+        template.innerHTML = micromark(text, {
+          extensions: markdownExtensions,
+          htmlExtensions: [gfmHtml({ clobberPrefix: footnotePrefix })],
+        }).trimEnd()
+        // Filter generated URLs while the template content is still inert.
+        for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt)
+        for (const link of template.content.querySelectorAll('a[href]')) {
+          const url = link.getAttribute('href')
+          if (url.startsWith('#' + footnotePrefix)) {
+            const target = template.content.getElementById(url.slice(1))
+            if (target) {
+              link.addEventListener('click', event => {
+                event.preventDefault()
+                if (target.tabIndex < 0) target.setAttribute('tabindex', '-1')
+                target.focus({ preventScroll: true })
+                target.scrollIntoView({ block: 'nearest' })
+              })
+              continue
+            }
+          }
+          if (!/^https?:\/\//i.test(url)) link.removeAttribute('href')
+        }
+        body.replaceChildren(template.content)
+        body.classList.add('markdown')
+        return
+      } catch {
+        // A parsing failure still leaves the original message readable and copyable.
+      }
+    }
+    body.textContent = text
+  }
+
   function createMessageNode(role) {
     const node = document.createElement('div')
     node.className = `msg ${role}`
@@ -724,7 +776,7 @@
     let resetCopyFeedback
     copy.onclick = async () => {
       try {
-        await window.agentChat.copyMessage(body.textContent ?? '')
+        await window.agentChat.copyMessage(rawMessageText.get(node) ?? '')
         copy.dataset.state = 'copied'
         copy.title = '已复制'
       } catch {
@@ -757,7 +809,7 @@
     time.hidden = false
   }
 
-  function appendMessage(id, role, text, timestamp) {
+  function appendMessage(id, role, text, timestamp, completed = false) {
     removeEmptyState()
     let node = messageNodes.get(id)
     if (!node) {
@@ -765,7 +817,7 @@
       messagesEl.appendChild(node)
       messageNodes.set(id, node)
     }
-    messageTextNode(node).textContent = text
+    setMessageText(node, text, completed)
     if (timestamp !== undefined) setMessageTime(node, timestamp)
     scrollToBottom()
     return node
@@ -1207,8 +1259,9 @@
 
   function renderHardwareSetup() {
     hardwareSetup.hidden = !hardwareImportMode
+    const runtime = hardwareProject?.runtimeKind === 'container' ? 'Docker Run' : 'Compose 镜像开发模式'
     hardwareProjectInfo.textContent = hardwareProject
-      ? `${hardwareProject.name} · ${hardwareProject.profile} · ${hardwareProject.image}`
+      ? [hardwareProject.name, hardwareProject.profile, hardwareProject.apiVersion, runtime, hardwareProject.image].filter(Boolean).join(' · ')
       : ''
     const containerLabel = hardwareImportMode ? dockerContainer?.slice(0, 12) : dockerContainer
     const locations = [
@@ -1222,7 +1275,12 @@
       dkInput.value = hardwareProject?.domainKnowledgeDir ?? ''
       skillsDirsInput.value = hardwareProject?.skillsDirs.join('\n') ?? ''
       scanSkillsBtn.disabled = !dockerContainer || !hardwareProject?.skillsDirs.length
-      if (dockerContainer) hardwareSetupStatus.textContent = 'Docker 环境已就绪'
+      if (dockerContainer) {
+        const labels = { passed: '通过', failed: '失败', 'pending-build': '待构建', 'not-run': '未执行' }
+        const summary = hardwareChecks.map(check => [check.name, labels[check.status], check.status === 'failed' && check.detail].filter(Boolean).join(' '))
+        hardwareSetupStatus.textContent = ['开发容器已就绪', ...summary].join(' · ')
+        hardwareSetupStatus.title = hardwareChecks.map(check => [check.name, labels[check.status], check.detail].filter(Boolean).join(' · ')).join('\n')
+      }
     }
     updateControls()
   }
@@ -1272,20 +1330,35 @@
     }
   }
 
-  importHardwareZipBtn.onclick = () => {
-    void setupHardware('正在选择并导入 ZIP…', async () => {
-      const imported = await window.agentChat.importHardwareZip()
-      if (imported) hardwareProject = imported
-      hardwareSetupStatus.textContent = imported ? '项目已导入。请确认镜像后准备 Docker。' : ''
+  function importHardware(message, select) {
+    void setupHardware(message, async () => {
+      const imported = await select()
+      if (!imported) {
+        hardwareSetupStatus.textContent = hardwareProject ? '项目已导入。请准备 Docker。' : ''
+        return
+      }
+      hardwareProject = imported
+      hardwareChecks = []
+      previewOpSeq += 1
+      previewState = null
+      cachedHistoryItems = []
+      cachedHistoryNextCursor = null
+      showEmptyState('已导入项目', '可查看左侧历史，准备 Docker 后可继续对话。')
+      renderSidebarHistory()
+      hardwareSetupStatus.textContent = '项目已导入。请确认镜像后准备 Docker。'
+      void refreshHistoryBar()
     })
   }
+  importHardwareZipBtn.onclick = () => importHardware('正在选择并导入 ZIP…', window.agentChat.importHardwareZip)
+  importHardwareDirectoryBtn.onclick = () => importHardware('正在选择并导入目录…', window.agentChat.importHardwareDirectory)
 
   prepareHardwareDockerBtn.onclick = () => {
     void setupHardware('正在启动容器并检查开发环境…', async () => {
       const ready = await window.agentChat.prepareHardwareDocker(hardwareDockerContext)
       dockerContainer = ready.containerId
       hardwareDockerContext = ready.context
-      setStatus('Docker 环境已就绪，可以启动会话', 'idle')
+      hardwareChecks = ready.checks ?? []
+      setStatus('开发容器已就绪，可以启动会话。业务启动单独验证。', 'idle')
       void refreshHistoryBar()
     })
   }
@@ -1297,7 +1370,7 @@
     const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
     sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
     drawingModeBadge.hidden = !drawingActive && !developmentActive
-    drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '项目绘图'
+    drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
     skillSelect.disabled = drawingActive || sendBtn.disabled || skillSelect.options.length < 2
     skillArgsInput.disabled = skillSelect.disabled
@@ -1305,17 +1378,21 @@
     if (newSessionBtn) newSessionBtn.disabled = switchingSession || running
     connectBtn.disabled = switchingSession || running || preparingHardware
     startFromSettingsBtn.disabled = connectBtn.disabled || (hardwareImportMode && !dockerContainer)
-    importHardwareZipBtn.disabled = preparingHardware || Boolean(dockerContainer)
-    hardwareDockerContextSelect.disabled = importHardwareZipBtn.disabled || loadingDockerContexts
+    const hardwareSetupDisabled = preparingHardware || Boolean(dockerContainer)
+    importHardwareZipBtn.disabled = importHardwareDirectoryBtn.disabled = hardwareSetupDisabled
+    hardwareDockerContextSelect.disabled = hardwareSetupDisabled || loadingDockerContexts
     refreshHardwareDockerContextsBtn.disabled = hardwareDockerContextSelect.disabled
-    prepareHardwareDockerBtn.disabled = importHardwareZipBtn.disabled || loadingDockerContexts || !hardwareProject || !hardwareDockerContext
+    prepareHardwareDockerBtn.disabled = hardwareSetupDisabled || loadingDockerContexts || !hardwareProject || !hardwareDockerContext
     userSelect.disabled = addUserBtn.disabled = switchingSession || running
     removeUserBtn.disabled = userSelect.disabled || !currentUserId()
     addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
     permissionModeInput.disabled = switchingSession
     thinkingCheckbox.disabled = switchingSession
     sessionSceneInput.disabled = switchingSession || workspaceInput.readOnly
+    workspaceField.hidden = sessionSceneInput.value === 'drawing'
   }
+
+  sessionSceneInput.onchange = updateControls
 
   function applyLiveEvent(ev) {
     if (ev.sessionInstanceId !== activeSessionInstanceId) {
@@ -1383,13 +1460,13 @@
       case 'message.delta': {
         if (previewState) break
         const node = messageNodes.get(ev.messageId)
-        const existing = messageTextNode(node)?.textContent ?? ''
+        const existing = rawMessageText.get(node) ?? ''
         appendMessage(ev.messageId, 'assistant', existing + ev.delta, node ? undefined : ev.timestamp)
         break
       }
       case 'message.completed':
         if (previewState) break
-        appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp)
+        appendMessage(ev.messageId, 'assistant', ev.text, ev.timestamp, true)
         break
       case 'thinking.delta':
         if (!previewState && ev.delta) renderThinkingBlock(ev.runId, ev.blockId, ev.delta, false, { append: true, timestamp: ev.timestamp })
@@ -1573,6 +1650,7 @@
     if (switchingSession || running || preparingHardware) return
     if (hardwareImportMode && !dockerContainer) {
       setDrawerOpen(true)
+      setStatus(hardwareProject ? '请先准备 Docker 再继续对话' : '请先导入项目并准备 Docker', 'idle')
       return
     }
     const resuming = sessionId !== undefined
@@ -1608,7 +1686,7 @@
         apiKeyInput.value = ''
         apiKeyInput.placeholder = '已保存 (' + view.savedApiKeyMask + ')，留空即沿用'
       }
-      if (view.scene === 'drawing') workspaceInput.value = view.workspaceRoot
+      if (view.scene === 'drawing') sessionSceneInput.value = view.scene
       const state = view.sessionState
       const shortId = state.sessionId.slice(0, 8)
       const account = userId ?? '默认空间'
@@ -1679,7 +1757,9 @@
       const empty = document.createElement('div')
       empty.className = 'history-empty'
       empty.textContent =
-        scopeUserId !== undefined
+        hardwareImportMode && !hardwareProject
+          ? '请导入项目查看该项目的历史会话。'
+          : scopeUserId !== undefined
           ? `账户「${scopeUserId}」暂无历史会话\n发送一条新对话后会自动出现在这里。`
           : '默认空间暂无历史会话\n点击「+ 新建会话」并发起首轮对话。'
       historyBar.replaceChildren(empty)
@@ -1742,8 +1822,10 @@
       const delBtn = document.createElement('button')
       delBtn.className = 'btn-danger-ghost btn-xs'
       delBtn.textContent = '删除'
-      delBtn.title = isCurrentActive ? '当前活跃会话不可直接删除' : `删除历史会话 ${s.sessionId}`
-      delBtn.disabled = switchingSession || isCurrentActive
+      const needsDocker = hardwareImportMode && !dockerContainer
+      delBtn.title = needsDocker ? '请先准备 Docker 再删除历史会话'
+        : isCurrentActive ? '当前活跃会话不可直接删除' : `删除历史会话 ${s.sessionId}`
+      delBtn.disabled = needsDocker || switchingSession || isCurrentActive
       delBtn.onclick = async (e) => {
         e.stopPropagation()
         delBtn.disabled = true
@@ -1867,6 +1949,7 @@
     historyBtn.onclick = () => { void refreshHistoryBar() }
   }
   function selectAccount() {
+    window.appDiagram?.close()
     accountDrafts.set(draftAccount, promptInput.value)
     draftAccount = userSelect.value
     promptInput.value = accountDrafts.get(draftAccount) ?? ''
@@ -2017,6 +2100,7 @@
     workspaceInput.value = boot.defaults.workspaceRoot
     hardwareImportMode = Boolean(boot.defaults.hardwareImportMode)
     hardwareProject = boot.defaults.hardwareProject
+    hardwareChecks = boot.defaults.hardwareChecks ?? []
     hardwareDockerContext = boot.defaults.hardwareDockerContext ?? ''
     dockerContainer = boot.defaults.dockerContainer
     workspaceInput.readOnly = hardwareImportMode || Boolean(dockerContainer)
@@ -2027,6 +2111,8 @@
     demoSkillsBtn.hidden = !demoSkillsDir
 
     renderHardwareSetup()
+    if (boot.defaults.hardwareRestoreError) hardwareSetupStatus.textContent = boot.defaults.hardwareRestoreError
+    else if (hardwareProject && !dockerContainer) hardwareSetupStatus.textContent = '已恢复上次选择的项目。请准备 Docker 后继续对话。'
     if (hardwareImportMode) void refreshHardwareDockerContexts()
     if (workspaceInput.readOnly) {
       dkInput.placeholder = '容器内绝对路径，留空不加载'
@@ -2037,7 +2123,7 @@
         ? '导入项目并准备 Docker 后启动技能开发会话。'
         : '按 Docker 配置使用容器工作区和技能目录。'
     }
-    sessionSceneInput.value = boot.defaults.scene
+    sessionSceneInput.value = (boot.sessionState && boot.userId === currentUserId() && boot.scene) || boot.defaults.scene
 
     if (modeBadge) {
       modeBadge.textContent = boot.defaults.mockMode ? 'Mock 模式' : '真实模型'
@@ -2054,7 +2140,7 @@
     setDrawerOpen((!hasReadyKey || (hardwareImportMode && !dockerContainer)) && !boot.sessionState)
 
     if (hardwareImportMode && !dockerContainer) {
-      setStatus('请导入硬件项目 ZIP 并准备 Docker', 'idle')
+      setStatus(hardwareProject ? '可以查看历史，准备 Docker 后可继续对话' : '请导入硬件项目 ZIP 或目录并准备 Docker', 'idle')
     } else if (boot.defaults.mockMode) {
       setStatus('Mock 模式就绪：点击「+ 新建会话」或选择左侧历史', 'idle')
     } else if (boot.defaults.hasSavedApiKey || boot.defaults.hasPresetKey) {

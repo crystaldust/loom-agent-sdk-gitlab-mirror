@@ -29,6 +29,19 @@ const profileSchema = z.object({
 
 export type DockerProfile = Omit<z.infer<typeof profileSchema>, 'executionTarget'> & {
   executionTarget: DockerExecutionTarget
+  hardwareChecks?: {
+    name: string
+    status: 'passed' | 'failed' | 'pending-build' | 'not-run'
+    detail?: string
+  }[]
+}
+
+export function hardwareWorkspaceBinding(root: string, workspaceId: string, workspaceRoot: string) {
+  return {
+    workspaceId,
+    hostStateDir: resolve(root, 'state'),
+    mounts: [{ hostPath: resolve(root, 'workspace'), containerPath: workspaceRoot, readOnly: false }],
+  }
 }
 
 export function readDockerProfile(args: readonly string[]): DockerProfile | undefined {
