@@ -27,7 +27,7 @@ if [[ $1 == build ]]; then
     plugin_dir=$(realpath -m -- "$4")
     library=$5
 else
-    plugin_dir=$(realpath -e -- "$2")
+    plugin_dir=$(cd -- "$2" && pwd -P)
     library=$3
     executor_log=$4
 fi
@@ -61,7 +61,20 @@ else
             found = index($0, "bt plugin loaded: " plugin) > 0 ? 1 : found
             if (index($0, "bt plugin loaded: " plugin)) line = $0
         }
-        /Agent executor ready/ { ready = found; found = 0 }
-        END { if (!ready) exit 1; print line }
-    ' "$executor_log" || { echo "Executor has not confirmed loading $plugin in its current startup." >&2; exit 1; }
+        /bt plugin register failed.*already registered/ { duplicate = $0 }
+        /Agent executor ready/ {
+            ready = found
+            active_duplicate = duplicate
+            found = 0
+            duplicate = ""
+        }
+        END {
+            if (active_duplicate) { print active_duplicate > "/dev/stderr"; exit 1 }
+            if (!ready) exit 1
+            print line
+        }
+    ' "$executor_log" || {
+        echo "Executor has not confirmed loading $plugin without a duplicate registration in its current startup." >&2
+        exit 1
+    }
 fi
