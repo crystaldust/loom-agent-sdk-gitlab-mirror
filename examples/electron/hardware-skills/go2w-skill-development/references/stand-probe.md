@@ -13,7 +13,7 @@ bash sim/go2w/acceptance/run-stand-probe.sh summary
 
 开发用前两条，独立复测在无旧进度的新 Bundle 用第三条。首项通过后主动中断的演练用 `suite --limit 1`，续跑恢复完整 `suite`。若已启动的实例需要加载刚修改的配置，可给 `implementation` 加 `--restart`。恢复时用原命令，输入与进程标识相同会直接复用通过的配置和冒烟报告。配置验证用活动执行器的 `ListCapabilities` 和运行期 XML、manifest、schema 哈希。
 
-调查阶段运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey`。它从当前 Bundle 和目标镜像读取实际路径与用例，返回可直接采用的 `plan`，无需启停 Gazebo。
+调查阶段运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey --write-plan`。它从当前 Bundle 和目标镜像核对路径与用例，原子写入同一矩阵对应的计划，返回可直接交付的 `handoff`。需要单独查看来源时用 `survey`，两种模式均不启停 Gazebo。
 
 复测恢复时先运行 `summary`。它核对输入和报告指纹，输出原任务 ID、实测位姿、速度、分段计时和剩余用例。已有完整通过记录时直接交付摘要。只有待跑项才从 `suite` 继续。
 

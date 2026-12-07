@@ -10,7 +10,7 @@
 
 站立前探以场景要求决定航向语义。开阔地已对齐时，起步对齐和到点对齐是两个阶段。若需求是保持原朝向，遵循项目 README 的航向与停稳约定。重复用例若失败，记录首次失败判据并追查动作行为。独立复测已有完整进度时用项目 `summary` 交付。
 
-站立前探调查先运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey`。输出包含现用矩阵与用例顺序、Profile、XML、manifest、schema 和生成器的位置。核对需求与矩阵后，沿用返回的 `plan` 交付调查。遇到缺项再查对应文件；节点端口和行为选择留在实现阶段核对。
+站立前探调查先运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey --write-plan`。确认需求符合返回的现用矩阵后，直接交付输出的 `handoff`。源码、节点端口、生成器实现与编译检查留到实现阶段。调查入口仅在缺项时需要额外定位。
 
 ## 匍匐通行
 
