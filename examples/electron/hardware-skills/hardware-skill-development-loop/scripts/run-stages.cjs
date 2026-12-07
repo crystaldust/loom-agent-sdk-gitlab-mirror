@@ -12,8 +12,8 @@ const checksPath = directory + 'implementation-checks.json'
 const stages = [
   { id: 'survey', path: planPath, work: '已有经过核对的验收矩阵时先用项目调查入口写阶段计划。入口报告无缺项且需求匹配即可交付。节点实现、源码和编译核对留给实现阶段。' },
   { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建、核对加载并在真实仿真跑最小探针。' },
-  { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有项目批量验收入口时直接使用，逐项保存证据。先完成本阶段交接，候选指南留给沉淀阶段。' },
-  { id: 'consolidation', work: '从实测沉淀模组开发指南候选、记录问题和脚本，另交付独立复测的自然语言需求。' },
+  { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有项目批量验收入口时直接使用，逐项保存证据。进度文件由验收工具维护。阶段交接字段仅通过结构化成果工具提交，候选指南留给沉淀阶段。' },
+  { id: 'consolidation', work: '从现有实现与通过报告生成可加载的候选。先读候选交付约定，沿用已经实测的项目入口，并提交独立复测的自然语言需求。' },
 ]
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -86,9 +86,21 @@ function validateHandoff(workspace, stagesId, data) {
     throw new Error('The acceptance plan still has pending cases.')
   }
   if (stage.id === 'consolidation') {
-    if (!/^\.qywx\/development\/[^/]+\/[^/]+\/SKILL\.md$/.test(data.path) ||
-        !fs.readFileSync(artifact, 'utf8').trim()) throw new Error('Expected an editable module Skill candidate.')
-    workspaceFile(workspace, directory + 'retest.txt')
+    if (!/^\.qywx\/development\/[^/]+\/[^/]+\/SKILL\.md$/.test(data.path)) {
+      throw new Error('Expected an editable module Skill candidate.')
+    }
+    const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(fs.readFileSync(artifact, 'utf8'))?.[1]
+    const name = /^name:[ \t]*(['"]?)([a-z0-9-]+)\1[ \t]*$/m.exec(header ?? '')?.[2]
+    const candidateDir = path.dirname(data.path)
+    if (name !== path.basename(candidateDir)) throw new Error('Candidate name must match its directory.')
+    const notes = ['NOTES.md', 'references/NOTES.md'].map(file => path.join(candidateDir, file))
+    const selected = notes.find(file => fs.existsSync(path.join(workspace, file)))
+    if (!selected || !fs.readFileSync(workspaceFile(workspace, selected), 'utf8').trim()) {
+      throw new Error('Candidate notes are required.')
+    }
+    if (!fs.readFileSync(workspaceFile(workspace, directory + 'retest.txt'), 'utf8').trim()) {
+      throw new Error('Independent retest request is empty.')
+    }
   }
 }
 

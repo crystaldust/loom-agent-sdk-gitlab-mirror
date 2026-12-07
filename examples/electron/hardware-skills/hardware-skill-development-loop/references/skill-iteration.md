@@ -6,6 +6,10 @@
 
 把可复现验证资料写入交付目录，包括需求、基线、最终产物和配置、矩阵与进度记录、预期失败和实际终态，以及给下一次独立会话的自然语言复测输入。复测输入只说任务及验收约束，避免点名 Skill 或脚本。
 
+## 宿主分阶段沉淀
+
+从 `delivery/module-development/implementation.md`、`progress.json` 和已有 `summary` 交付取证。进度由验收器维护，阶段名称与交付状态通过结构化成果工具提交。候选写入 `.qywx/development/<模块>/<候选名>/SKILL.md`，frontmatter 的 `name` 与目录一致。保留非空的 `NOTES.md`（根目录或 `references/`）和 `delivery/module-development/retest.txt`。写完后交付候选路径，由宿主装载到新 Bundle。沿用项目已实测的入口，只有缺失的机械步骤才写新包装。
+
 ## 缺少专用 Skill
 
 从目标模组的实际项目提取驱动、能力入口、实现与构建依赖、仿真器、状态来源、终态和安全退出。完成一个最小可复现的正常任务，再用边界条件验证失败路径。从已核对的接口和证据编写专用 Skill 候选：
