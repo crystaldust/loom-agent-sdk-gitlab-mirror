@@ -15,7 +15,7 @@ bash sim/go2w/acceptance/run-stand-probe.sh summary
 
 调查阶段运行 `bash sim/go2w/acceptance/run-stand-probe.sh survey --write-plan`。它从当前 Bundle 和目标镜像核对路径与用例，原子写入同一矩阵对应的计划，返回可直接交付的 `handoff`。需要单独查看来源时用 `survey`，两种模式均不启停 Gazebo。
 
-复测恢复时先运行 `summary`。它核对输入和报告指纹，输出原任务 ID、实测位姿、速度、分段计时和剩余用例。已有完整通过记录时直接交付摘要。只有待跑项才从 `suite` 继续。
+生成站立前探候选时，入口引用项目现有 `run-stand-probe.sh` 的 `suite --fresh` 和 `summary`，NOTES 引用已实测记录。复测恢复时先运行 `summary`。它核对输入和报告指纹，输出原任务 ID、实测位姿、速度、分段计时和剩余用例。已有完整通过记录时直接交付摘要。只有待跑项才从 `suite` 继续。
 
 配置型新增能力可查看 `src/agent_bt_manager/capabilities/` 的行为树、`capabilities_manifest.json` 和 `params_schema.json`。参数投影源在镜像的 `/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py`。查阅现有能力与注册节点只取和需求有关的条目，原生变更再按当前 Profile 构建。
 

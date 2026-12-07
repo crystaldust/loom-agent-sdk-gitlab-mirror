@@ -73,7 +73,8 @@ test('restarts from passing case evidence after an in-flight cancellation', asyn
           return complete(stage, directory + 'progress.json')
         }
         file(directory + 'retest.txt')
-        return complete(stage, file(candidate))
+        file('.qywx/development/example/example-development/references/NOTES.md', 'Observed and verified.')
+        return complete(stage, file(candidate, '---\nname: example-development\ndescription: Verify the example\n---\n'))
       },
     },
   })
