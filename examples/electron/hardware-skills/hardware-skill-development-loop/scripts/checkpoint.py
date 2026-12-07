@@ -36,13 +36,25 @@ def fingerprint(root, files):
             for path in sorted({workspace_file(root, value) for value in files})}
 
 
+def verify_report_identity(data, case, mission, terminal):
+    if data.get("passed") is not True:
+        raise ValueError(f"Report must record a passing result: {case}")
+    expected = {"case_id": case, "mission_id": mission, "terminal": terminal}
+    for key, value in expected.items():
+        if key in data and data[key] != value:
+            raise ValueError(f"Report {key} does not match the recorded {case}")
+
+
 def check(root, path):
     document = read_json(path)
     if document["version"] != 1 or fingerprint(root, document["inputs"]) != document["inputs"]:
         raise ValueError("Acceptance inputs changed. Keep the evidence and start a new record.")
-    for entry in document["passed"].values():
-        if digest(workspace_file(root, entry["report"])) != entry["sha256"]:
+    for case, entry in document["passed"].items():
+        report = workspace_file(root, entry["report"])
+        content = report.read_bytes()
+        if hashlib.sha256(content).hexdigest() != entry["sha256"]:
             raise ValueError(f"Acceptance report changed: {entry['report']}")
+        verify_report_identity(json.loads(content), case, entry["mission"], entry["terminal"])
     return document
 
 
@@ -118,10 +130,12 @@ def main():
                 if args.case not in read_json(root / PLAN)["cases"]:
                     raise ValueError(f"Unplanned acceptance case: {args.case}")
                 report = workspace_file(root, args.report)
-                if read_json(report).get("passed") is not True or report == path:
-                    raise ValueError(f"Report must record a passing result: {report}")
+                if report == path:
+                    raise ValueError(f"Expected an acceptance report: {report}")
+                content = report.read_bytes()
+                verify_report_identity(json.loads(content), args.case, args.mission, args.terminal)
                 entry = {"mission": args.mission, "terminal": args.terminal,
-                         "report": str(report.relative_to(root)), "sha256": digest(report)}
+                         "report": str(report.relative_to(root)), "sha256": hashlib.sha256(content).hexdigest()}
                 if args.case in document["passed"] and document["passed"][args.case] != entry:
                     raise ValueError(f"Existing passing record is immutable: {args.case}")
                 document["passed"][args.case] = entry

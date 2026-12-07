@@ -59,6 +59,11 @@ test('restarts from passing case evidence after an in-flight cancellation', asyn
   assert.equal(first.status, 'cancelled')
   assert.deepEqual(first.state.interruption.pending, ['repeat'])
   assert.equal(first.state.interruption.passed.normal.mission, 'first-mission')
+  const differentCase = file(directory + 'different.json', JSON.stringify({
+    passed: true, case_id: 'normal', mission_id: 'other', terminal: 'Succeeded',
+  }))
+  assert.throws(() => record('record', 'repeat', '--mission', 'other', '--terminal', 'Succeeded',
+    '--report', differentCase), /Report case_id does not match/)
 
   const candidate = '.qywx/development/example/example-development/SKILL.md'
   const resumed = await runStages({

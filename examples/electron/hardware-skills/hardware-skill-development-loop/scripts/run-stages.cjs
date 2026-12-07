@@ -65,8 +65,11 @@ function acceptance(workspace) {
   const cases = plannedCases(workspace)
   for (const [id, entry] of Object.entries(document.passed)) {
     const report = fs.readFileSync(workspaceFile(workspace, entry.report))
-    if (!cases.includes(id) || !entry.mission || !entry.terminal ||
-        entry.sha256 !== sha(report) || JSON.parse(report).passed !== true) {
+    const fields = JSON.parse(report)
+    const expected = { case_id: id, mission_id: entry.mission, terminal: entry.terminal }
+    if (!cases.includes(id) || !entry.mission || !entry.terminal || entry.sha256 !== sha(report) ||
+        fields.passed !== true || Object.entries(expected).some(([key, value]) =>
+          Object.hasOwn(fields, key) && fields[key] !== value)) {
       throw new Error('Invalid recorded result: ' + id)
     }
   }
