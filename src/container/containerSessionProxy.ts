@@ -17,6 +17,7 @@ import {
 import { hasExited, waitForExit } from '../processTree.js'
 import {
   BRIDGE_METHODS,
+  BRIDGE_CAPABILITY_WEB_TOOLS,
   BRIDGE_PROTOCOL_VERSION,
   BridgeAttachmentStatusResultSchema,
   BridgeContainerToHostFrameSchema,
@@ -27,6 +28,7 @@ import {
   type BridgeArtifactVerifyReqFrame,
   type BridgeAttachmentReadReqFrame,
   type BridgeResponseFrame,
+  type BridgeWebToolRequest,
 } from '../protocol/bridgeV1.js'
 import {
   DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
@@ -78,6 +80,7 @@ import type {
   SessionState,
   SkillsStatus,
 } from '../types.js'
+import { configuredWebTools, WebToolRun } from '../webTools.js'
 import { SDK_VERSION } from '../version.js'
 import { HostLlmProxy } from './hostLlmProxy.js'
 import { attachBoundedNdjsonReader, PriorityNdjsonWriter } from './priorityWriter.js'
@@ -108,6 +111,7 @@ interface PendingBridgeRpc {
 class BridgeReplyError extends AgentSdkError {}
 
 interface InFlightHostRun {
+  webTools: WebToolRun
   runId?: string
   preparedRunId?: string
   preparingAttachments?: boolean
@@ -165,6 +169,7 @@ export function validateContainerSessionInputs(options: SessionOptions): {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new AgentSdkError('invalid_config', 'SessionOptions are required')
   }
+  configuredWebTools(options.webTools)
   if (typeof options.onEvent !== 'function') {
     throw new AgentSdkError('invalid_config', 'SessionOptions.onEvent callback is required')
   }
@@ -249,7 +254,7 @@ function buildBridgeExecEnv(verified: VerifiedDockerTarget): Record<string, stri
   }
 }
 
-function parseBridgeInitialization(raw: unknown): readonly string[] {
+function parseBridgeInitialization(raw: unknown) {
   const parsed = BridgeInitializeResultSchema.safeParse(raw)
   if (!parsed.success) {
     throw new AgentSdkError('protocol_mismatch', `Invalid bridge/initialize response: ${parsed.error.message}`)
@@ -260,7 +265,7 @@ function parseBridgeInitialization(raw: unknown): readonly string[] {
       `Container bridge version (${parsed.data.sdkVersion}) does not match host SDK (${SDK_VERSION})`,
     )
   }
-  return parsed.data.capabilities
+  return parsed.data
 }
 
 function verifiedWorkspaceBinding(target: VerifiedDockerTarget): WorkspaceHistoryBinding {
@@ -604,7 +609,12 @@ export class ContainerSessionProxy implements AgentSession {
         'initialize',
         options.runtimeTimeouts?.initializeMs ?? DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
       )
-      const bridgeCapabilities = parseBridgeInitialization(rawInit)
+      const bridgeInit = parseBridgeInitialization(rawInit)
+      const bridgeCapabilities = bridgeInit.capabilities
+      const webTools = configuredWebTools(options.webTools)
+      if (webTools.length && !bridgeCapabilities.includes(BRIDGE_CAPABILITY_WEB_TOOLS)) {
+        throw new AgentSdkError('protocol_mismatch', 'Container bridge does not support host web tools')
+      }
 
       // 2. session/create or session/resume (never send real apiKey in host-proxy mode!)
       const modelForContainer: ModelConfig = verifiedTarget.networkMode === 'host-proxy'
@@ -640,6 +650,7 @@ export class ContainerSessionProxy implements AgentSession {
           ...(options.domainKnowledgeDir ? { domainKnowledgeDir: posix.resolve(options.domainKnowledgeDir) } : {}),
           ...(options.domainKnowledgeMode ? { domainKnowledgeMode: options.domainKnowledgeMode } : {}),
           ...(options.skillsDirs ? { skillsDirs: options.skillsDirs.map((d) => posix.resolve(d)) } : {}),
+          ...(webTools.length ? { webTools } : {}),
           sessionId: effectiveSessionId,
           ...(options.userId !== undefined ? { userId: options.userId } : {}),
           ...(mode === 'create' ? { persistence: validated.persistenceMode } : {}),
@@ -883,6 +894,7 @@ export class ContainerSessionProxy implements AgentSession {
     })
     void admissionPromise.catch(() => {})
     const runTracker: InFlightHostRun = {
+      webTools: new WebToolRun(),
       accumulatedText: '',
       resolveAdmission,
       rejectAdmission,
@@ -955,6 +967,7 @@ export class ContainerSessionProxy implements AgentSession {
       }
       if (this.inFlightRun !== runTracker || runTracker.runId) return
       runTracker.attachmentController?.abort()
+      runTracker.webTools.abort()
       this.inFlightRun = null
       runTracker.rejectAdmission(err)
     })
@@ -1015,6 +1028,7 @@ export class ContainerSessionProxy implements AgentSession {
     if (this.stateSnapshot.lifecycle !== 'ready') {
       return { confirmed: true }
     }
+    this.inFlightRun?.webTools.abort()
     try {
       const raw = await this.callBridgeRpc(
         BRIDGE_METHODS.sessionCancel, {},
@@ -1039,6 +1053,7 @@ export class ContainerSessionProxy implements AgentSession {
   }
 
   private async doDispose(): Promise<void> {
+    this.inFlightRun?.webTools.abort()
     if (this.stateSnapshot.lifecycle === 'closed') return
     if (this.stateSnapshot.lifecycle !== 'closing') {
       this.emitLocalEvent({
@@ -1083,6 +1098,7 @@ export class ContainerSessionProxy implements AgentSession {
     this.rejectPendingRpcs(closedError)
     if (this.inFlightRun) {
       const pendingRun = this.inFlightRun
+      this.inFlightRun?.webTools.abort()
       this.inFlightRun = null
       if (!pendingRun.runId) {
         pendingRun.rejectAdmission(closedError)
@@ -1194,6 +1210,9 @@ export class ContainerSessionProxy implements AgentSession {
           this.handleContainerAgentEvent(frame.payload as AgentEvent)
         }
         return
+      case 'webTool.req':
+        void this.handleWebToolRequest(frame).catch(() => {})
+        return
       case 'artifact.verify.req':
         this.handleArtifactVerifyReq(frame)
         return
@@ -1288,6 +1307,15 @@ export class ContainerSessionProxy implements AgentSession {
         ),
       )
     }
+  }
+
+  private async handleWebToolRequest(frame: BridgeWebToolRequest): Promise<void> {
+    const tracker = this.inFlightRun
+    const result = tracker?.runId === frame.runId && frame.sessionId === this.sessionId
+      ? await tracker.webTools.execute(frame.request, this.options.webTools)
+      : { status: 'not_allowed' as const }
+    if (tracker !== this.inFlightRun || this.stateSnapshot.lifecycle !== 'ready') return
+    this.writer.writeControl({ kind: 'webTool.res', reqId: frame.reqId, result })
   }
 
   private handleArtifactVerifyReq(frame: BridgeArtifactVerifyReqFrame): void {
@@ -1632,6 +1660,7 @@ export class ContainerSessionProxy implements AgentSession {
         this.stateSnapshot.lastResult = structuredClone(event.result)
         if (this.inFlightRun && (!this.inFlightRun.runId || this.inFlightRun.runId === event.runId)) {
           const tracker = this.inFlightRun
+          this.inFlightRun?.webTools.abort()
           this.inFlightRun = null
           tracker.resolveRun?.(structuredClone(event.result))
         }
@@ -1683,6 +1712,7 @@ export class ContainerSessionProxy implements AgentSession {
     this.rejectPendingRpcs(crashErr)
 
     const activeTracker = this.inFlightRun
+    this.inFlightRun?.webTools.abort()
     this.inFlightRun = null
 
     if (activeTracker) {
@@ -1993,7 +2023,7 @@ async function runOneShotBridgeCommand<T>(options: {
       { protocolVersion: BRIDGE_PROTOCOL_VERSION, sdkVersion: SDK_VERSION, networkMode: 'direct' },
       Math.min(timeoutMs, DEFAULT_BRIDGE_INIT_TIMEOUT_MS),
     )
-    const capabilities = parseBridgeInitialization(initialization)
+    const { capabilities } = parseBridgeInitialization(initialization)
     const scopedParams = typeof params === 'function'
       ? params(verified)
       : options.workspaceRoot === undefined

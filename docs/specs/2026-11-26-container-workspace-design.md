@@ -330,6 +330,7 @@ export type ExecutionTarget = HostExecutionTarget | DockerExecutionTarget
 1. **双向帧类型（`src/protocol/bridgeV1.ts`）**：
    - 宿主 -> 容器请求：`bridge/initialize`、`session/create`、`session/resume`、`session/send`、`session/respond`、`session/cancel`、`session/getState`、`session/dispose`、`history/list`、`history/messages`、`history/has`、`history/delete`、`skills/list`。
    - 容器 -> 宿主请求：`artifact/verify`（提交前产物复核，携带 `runId` 与候选文件元数据，宿主返回 `{ ok, mappedFiles?, error? }`）。
+   - 网页工具帧：`webTool.req` 与 `webTool.res`。Bridge 用 `web-tools-v1` 声明支持。请求含会话和运行标识、请求 ID、工具名及参数。宿主核对当前运行并返回受限结果，检索凭证只存在宿主。
    - 单向事件帧：`agent.event`、`startup.progress`。
    - 模型隧道帧：`llm.req`、`llm.abort`、`llm.res.head`、`llm.res.chunk`、`llm.res.end`、`llm.res.err`（写队列保证控制面与 `artifact/verify` 帧优先于大体积 `llm.res.chunk`）。
 2. **可取消、带超时的技能扫描（不阻塞控制面）**：

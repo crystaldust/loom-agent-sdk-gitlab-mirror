@@ -30,6 +30,7 @@ import {
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
 import { checkDocumentUpload, documentSmokeReply } from './document-smoke'
 import { checkSkillsDemo } from './skills-smoke'
+import { createTavilyWebTools } from './web-tools'
 import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
 import { assertProjectDesignIsolation, legacyProjectDesignDirectory, ProjectDesignStore, projectDesignStorageRoot, readLegacyDesignDraft } from './project-design'
@@ -1048,6 +1049,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   }
   let drawingWorkspace: DrawingSessionWorkspace | undefined
   let session: AgentSession | undefined
+  const webTools = createTavilyWebTools(process.env.TAVILY_API_KEY)
   try {
     if (drawingEnabled && designRoot && checkedToolRoots) {
       drawingWorkspace = new DrawingSessionWorkspace(
@@ -1058,6 +1060,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     }
     const workspaceRoot = scene === 'drawing' && drawingWorkspace ? drawingWorkspace.directory : configuredWorkspace
     const options: SessionOptions = {
+      ...(webTools && { webTools }),
       workspaceRoot: sessionToolPath(workspaceRoot),
       outputDir: scene === 'assistant' ? drawingWorkspace?.directory : dockerProfile?.outputDir,
       ...sessionTarget,

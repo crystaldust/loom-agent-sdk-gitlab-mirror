@@ -3,8 +3,10 @@ import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './wo
 import { ArtifactVerifyCandidateFileSchema, ModelConfigSchema, SessionRuntimeTimeoutsSchema } from './v1.js'
 import { MAX_SKILLS_DIRS } from '../skillsStore.js'
 import { AttachmentListSchema, AttachmentReadReplySchema, AttachmentReadRequestSchema } from '../attachmentProtocol.js'
+import { WebToolNamesSchema, WebToolReplySchema, WebToolRequestSchema } from '../webTools.js'
 
 export const BRIDGE_PROTOCOL_VERSION = 'v1' as const
+export const BRIDGE_CAPABILITY_WEB_TOOLS = 'web-tools-v1' as const
 export const MAX_BRIDGE_FRAME_BYTES = 64 * 1024 * 1024
 export const MAX_LLM_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 export const MAX_CONCURRENT_LLM_REQUESTS = 4
@@ -107,6 +109,7 @@ export const BridgeSessionCreateParamsSchema = z.object({
   domainKnowledgeDir: PosixAbsolutePathSchema.optional(),
   domainKnowledgeMode: z.enum(['hybrid', 'strict']).optional(),
   skillsDirs: z.array(PosixAbsolutePathSchema).min(1).max(MAX_SKILLS_DIRS).optional(),
+  webTools: WebToolNamesSchema.optional(),
   sessionId: z.string().min(1).optional(),
   userId: z.string().optional(),
   persistence: z.enum(['disabled', 'create_or_resume', 'resume_only']).optional(),
@@ -125,6 +128,7 @@ export const BridgeSessionResumeParamsSchema = z.object({
   domainKnowledgeDir: PosixAbsolutePathSchema.optional(),
   domainKnowledgeMode: z.enum(['hybrid', 'strict']).optional(),
   skillsDirs: z.array(PosixAbsolutePathSchema).min(1).max(MAX_SKILLS_DIRS).optional(),
+  webTools: WebToolNamesSchema.optional(),
   sessionId: z.string().min(1),
   userId: z.string().optional(),
   permissionMode: z.enum(['default', 'bypassPermissions']).optional(),
@@ -268,12 +272,23 @@ export const BridgeLlmResErrFrameSchema = z.object({
 }).strict()
 export type BridgeLlmResErrFrame = z.infer<typeof BridgeLlmResErrFrameSchema>
 
+export const BridgeWebToolRequestSchema = z.object({
+  kind: z.literal('webTool.req'), reqId: z.string().uuid(), sessionId: z.string().min(1),
+  runId: z.string().min(1), request: WebToolRequestSchema,
+}).strict()
+export type BridgeWebToolRequest = z.infer<typeof BridgeWebToolRequestSchema>
+
+const BridgeWebToolResponseSchema = z.object({
+  kind: z.literal('webTool.res'), reqId: z.string().uuid(), result: WebToolReplySchema,
+}).strict()
+
 export const BridgeContainerToHostFrameSchema = z.discriminatedUnion('kind', [
   BridgeResponseFrameSchema,
   BridgeEventFrameSchema,
   BridgeArtifactVerifyReqFrameSchema,
   BridgeAttachmentReadReqFrameSchema,
   BridgeAttachmentReadCancelFrameSchema,
+  BridgeWebToolRequestSchema,
   BridgeLlmReqFrameSchema,
   BridgeLlmAbortFrameSchema,
 ]).superRefine((frame, ctx) => {
@@ -292,6 +307,7 @@ export const BridgeHostToContainerFrameSchema = z.discriminatedUnion('kind', [
   BridgeRequestFrameSchema,
   BridgeArtifactVerifyResFrameSchema,
   BridgeAttachmentReadResFrameSchema,
+  BridgeWebToolResponseSchema,
   BridgeLlmResHeadFrameSchema,
   BridgeLlmResChunkFrameSchema,
   BridgeLlmResEndFrameSchema,

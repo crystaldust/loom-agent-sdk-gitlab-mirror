@@ -27,8 +27,8 @@ import {
   DEFAULT_TURN_ADMISSION_TIMEOUT_MS,
   DEFAULT_TURN_INTERRUPT_TIMEOUT_MS,
   ModelConfigSchema,
-  SDK_ALL_ALLOWED_TOOLS,
-  SDK_ALLOWED_TOOLS,
+  getSdkAllowedTools,
+  SDK_SERVER_CAPABILITY_WEB_TOOLS,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
   SessionRuntimeTimeoutsSchema,
@@ -46,6 +46,7 @@ import {
   validateSkillInvocationInput,
   validateSkillsDirsInput,
 } from './skillsStore.js'
+import { configuredWebTools, WebToolRun } from './webTools.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 import { AttachmentStore } from './attachmentStore.js'
 import { readAttachmentSnapshot } from './attachmentReader.js'
@@ -105,6 +106,7 @@ type EventPayload<Event = AgentEvent> = Event extends AgentEvent ? Omit<Event, '
 type ActiveRunSnapshot = NonNullable<SessionState['activeRun']>
 
 interface ActiveRunState {
+  webTools: WebToolRun
   runId: string
   userMessage: NonNullable<ActiveRunSnapshot['userMessage']>
   admitted: boolean
@@ -477,6 +479,7 @@ export function validateSessionOptions(options: SessionOptions, homeDir?: string
     ? validateDirectoryReadable(options.domainKnowledgeDir, 'domain_knowledge_unavailable', 'domainKnowledgeDir')
     : undefined
   const domainKnowledgeMode = validateDomainKnowledgeMode(options.domainKnowledgeMode, Boolean(domainKnowledgeDir))
+  configuredWebTools(options.webTools)
   const skillsDirs = validateSkillsDirsInput(options.skillsDirs, homeDir)
   return {
     persistenceMode, permissionMode, sessionId, accountKey, runtimeTimeouts: parsedRuntimeTimeouts.data,
@@ -831,6 +834,10 @@ export class SessionOwner implements AgentSession {
       owner.client = client
 
       await client.start(signal)
+      const webTools = configuredWebTools(options.webTools)
+      if (webTools.length && !client.capabilities.includes(SDK_SERVER_CAPABILITY_WEB_TOOLS)) {
+        throw new AgentSdkError('protocol_mismatch', 'Runtime does not support host web tools')
+      }
       if (options.validateSubmittedResult && !client.capabilities.includes(SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION)) {
         throw new AgentSdkError('protocol_mismatch', 'Runtime does not support submitted result validation')
       }
@@ -866,7 +873,8 @@ export class SessionOwner implements AgentSession {
               artifactsDir: ephemeralArtifactsDir,
             }),
         disablePersistence: persistenceMode === 'disabled',
-        allowedTools: skillsDirs ? [...SDK_ALL_ALLOWED_TOOLS] : [...SDK_ALLOWED_TOOLS],
+        ...(webTools.length ? { webTools } : {}),
+        allowedTools: getSdkAllowedTools(Boolean(skillsDirs), webTools),
       }, threadDeadline, signal)
       if (started.threadId !== owner.threadId || owner.lifecycle !== 'ready') {
         throw new AgentSdkError('protocol_mismatch', 'Runtime returned an unexpected thread identity or exited during startup')
@@ -1154,6 +1162,7 @@ export class SessionOwner implements AgentSession {
       : Promise.resolve()
 
     const run: ActiveRunState = {
+      webTools: new WebToolRun(),
       runId,
       userMessage: { messageId: runId, text: scrubApiKey(text, this.options.model.apiKey),
         ...(prepared ? { attachments: prepared.attachments } : {}) },
@@ -1223,6 +1232,7 @@ export class SessionOwner implements AgentSession {
         // Runtime teardown owns the result once it starts reconciling this turn.
         if (this.activeRun !== run || this.runtimeExitSettlingPromise) return
         if (!run.admitted) {
+          this.activeRun?.webTools.abort()
           this.activeRun = null
           run.settleResolve()
           const err = new AgentSdkError('protocol_mismatch', 'turn/send acknowledged without turn_accepted notification')
@@ -1248,6 +1258,7 @@ export class SessionOwner implements AgentSession {
         const rawCode = err instanceof AgentSdkError ? err.code : mapRuntimeErrorCode(undefined, errorMessage(err))
         if (rawCode === 'protocol_mismatch') {
           if (!run.admitted) {
+            this.activeRun?.webTools.abort()
             this.activeRun = null
             run.settleResolve()
             run.rejectAdmission?.(err instanceof Error ? err : new AgentSdkError('protocol_mismatch', errorMessage(err)))
@@ -1268,6 +1279,7 @@ export class SessionOwner implements AgentSession {
           }
         }
         if (!run.admitted) {
+          run.webTools.abort()
           if (run.ownsAttachments && this.snapshotStore) {
             try {
               const status = this.logId ? this.getAttachmentRunStatus(run.runId) : { present: false }
@@ -1486,6 +1498,7 @@ export class SessionOwner implements AgentSession {
     run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled, deadline))
     run.submissionValidation?.abort()
     run.attachmentController?.abort()
+    run.webTools.abort()
     if (admittedWhenCancelled) {
       this.expireInteractions(run.runId, 'run_cancelled')
     }
@@ -1564,6 +1577,7 @@ export class SessionOwner implements AgentSession {
       const run = this.activeRun
       this.expireInteractions(run.runId, 'session_disposed')
       if (!run.admitted) {
+        this.activeRun?.webTools.abort()
         this.activeRun = null
         run.admittedDoneResolve?.()
         run.settleResolve()
@@ -2370,6 +2384,15 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'web_tool_request': {
+        if (!run) break
+        void run.webTools.execute(event.request, this.options.webTools).then(result => {
+          if (this.activeRun !== run || this.lifecycle !== 'ready') return
+          return this.client.respondWebTool({ threadId: this.threadId, requestId: event.requestId, result })
+        }).catch(() => {})
+        break
+      }
+
       case 'artifact_verify_request': {
         if (!run || !this.client) break
         const verifier = this.internalDeps?.verifySubmittedFiles
@@ -2797,6 +2820,7 @@ export class SessionOwner implements AgentSession {
     }
 
     if (!run.admitted && !inspected.hasTurnStarted) {
+      this.activeRun?.webTools.abort()
       this.activeRun = null
       run.admittedDoneResolve?.()
       run.settleResolve()
@@ -2930,6 +2954,7 @@ export class SessionOwner implements AgentSession {
 
     // Interaction callbacks still belong to this run. Accept new work at its terminal event.
     this.expireInteractions(run.runId, 'run_ended')
+    this.activeRun?.webTools.abort()
     this.activeRun = null
     this.lastResult = result
     run.settleResolve()
@@ -2961,6 +2986,7 @@ export class SessionOwner implements AgentSession {
     this.lifecycleError = error
     if (this.activeRun && !this.activeRun.admitted) {
       const run = this.activeRun
+      this.activeRun?.webTools.abort()
       this.activeRun = null
       run.admittedDoneResolve?.()
       run.settleResolve()

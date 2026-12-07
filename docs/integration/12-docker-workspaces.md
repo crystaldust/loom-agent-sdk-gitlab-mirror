@@ -122,6 +122,7 @@ Bridge 从容器 `/` 启动并采样 `setupScript`。脚本加载的资源应使
 - **`networkMode: 'host-proxy'`（默认）**：宿主向配置的模型端点发请求，模型 API Key 留在宿主。配置最终服务地址，宿主代理拒绝 HTTP 重定向。官方 DeepSeek 的思考开关按真实模型地址执行，与宿主直连模式一致。
 - **`networkMode: 'direct'`**：容器内 Runtime 直接访问模型端点，模型凭证随会话配置进入容器。宿主需确认容器对应的网络、证书和凭证使用约定。
 - **工具与权限**：读写、搜索、技能与 Bash 均在目标容器中发生。按需审批和受保护路径规则见 [06 工具与权限](06-tools-and-permissions.md)。宿主应显示 `session.getState().permissionMode` 的实际值。使用 root 且未显式声明可信沙箱时，免审批会降为按需审批。只有宿主已经确认容器隔离可信时才使用 `assumeSandbox: true`。
+- **宿主网页工具**：若会话配置网页回调，Runtime 将受限网页请求经 Bridge 交给宿主执行。容器可以继续使用断网模式。宿主配置变更在新建或恢复会话时生效。
 - **进程归属**：`cancel()` 用于取消轮次，`dispose()` 用于释放该会话及 SDK 所持有的 Runtime。业务容器、仿真和外部服务由其启动方管理。容器停止时，宿主应在目标恢复后重新核验并打开会话。
 
 Electron 由主进程持有 Docker 配置、会话和模型凭证。渲染层通过 Preload 调用任务、审批和历史白名单接口。SDK 包内 `bin/**` 需解包为可绑定的物理文件。源码随附的 Electron Demo 提供 `docker:init`、`docker:check` 和 `start:docker`。Demo profile 可选 `runTimeoutMs`，默认每轮 300000 毫秒，等待审批或提问回填时暂停计时。启动、模型请求和工具自身的超时按各自配置或 Runtime 规则生效。桌面二次打包见 [10 Electron IPC 与部署](10-electron-ipc-and-deployment.md)。

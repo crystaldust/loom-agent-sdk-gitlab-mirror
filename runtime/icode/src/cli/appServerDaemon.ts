@@ -44,6 +44,7 @@ import { validateDirectProviderRpc } from './directProviderRpc.js'
 import { resolveSdkAttachment, withSdkAttachmentAccess } from './sdkAttachmentAccess.js'
 import { SDK_ATTACHMENT_CAPABILITY, type AttachmentReadReply } from '../../../../src/attachmentProtocol.js'
 import type { AttachmentDescriptor } from '../../../../src/types.js'
+import { respondToSdkWebTool } from './sdkWebTools.js'
 import {
   deletePersistedSessionUnderLock,
   SessionBusyError,
@@ -59,6 +60,8 @@ import {
   SDK_SERVER_CAPABILITY_SKILLS,
   SDK_SERVER_CAPABILITY_THINKING,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
+  SDK_SERVER_CAPABILITY_WEB_TOOLS,
+  WebToolRespondParamsSchema,
 } from '../../../../src/protocol/v1.js'
 
 /**
@@ -338,6 +341,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_THINKING,
                   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
                   SDK_ATTACHMENT_CAPABILITY,
+                  SDK_SERVER_CAPABILITY_WEB_TOOLS,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
@@ -1244,6 +1248,16 @@ export async function runAppServerDispatch(
         case SDK_APP_SERVER_METHODS.attachmentReadRespond: {
           const ok = resolveSdkAttachment(String(req.params?.threadId), String(req.params?.requestId), req.params?.reply as AttachmentReadReply)
           if (id !== undefined) io.write({ id, result: { ok } })
+          break
+        }
+
+        case SDK_APP_SERVER_METHODS.webToolRespond: {
+          const parsed = WebToolRespondParamsSchema.safeParse(req.params)
+          if (!parsed.success) {
+            fail(id, 'invalid_params', 'Invalid host web tool result')
+            break
+          }
+          if (id !== undefined) io.write({ id, result: { ok: respondToSdkWebTool(parsed.data) } })
           break
         }
 

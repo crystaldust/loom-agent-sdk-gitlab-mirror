@@ -28,6 +28,7 @@ import {
   ThreadStopParamsSchema,
   TurnInterruptParamsSchema,
   TurnSendParamsSchema,
+  WebToolRespondParamsSchema,
 } from '../../../../src/protocol/v1.js'
 import { getWindowsLocalPathIssue } from '../../../../src/windowsLocalPath.js'
 
@@ -40,6 +41,7 @@ const PARAM_SCHEMAS = {
   [APP_SERVER_METHODS.permissionRespond]: PermissionRespondParamsSchema,
   [APP_SERVER_METHODS.artifactVerifyRespond]: ArtifactVerifyRespondParamsSchema,
   [APP_SERVER_METHODS.attachmentReadRespond]: AttachmentReadRespondParamsSchema,
+  [APP_SERVER_METHODS.webToolRespond]: WebToolRespondParamsSchema,
   [APP_SERVER_METHODS.sessionDelete]: SessionDeleteParamsSchema,
 } as const
 

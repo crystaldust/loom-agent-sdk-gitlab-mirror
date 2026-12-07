@@ -131,7 +131,7 @@ describe('Direct-provider private RPC bridge', { timeout: DEFAULT_INITIALIZE_TIM
         protocolVersion: 'v1',
         capabilities: [
           'thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1', 'sdk-thinking-v1',
-          'sdk-submission-validation-v1', SDK_ATTACHMENT_CAPABILITY,
+          'sdk-submission-validation-v1', SDK_ATTACHMENT_CAPABILITY, 'sdk-web-tools-v1',
         ],
       })
       expect((await f.start()).result?.threadId).toBe('fixture-thread')
