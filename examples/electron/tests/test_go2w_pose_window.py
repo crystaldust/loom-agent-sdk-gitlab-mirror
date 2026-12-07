@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
                        "hardware-skills/go2w-skill-development/scripts"))
 from pose_window import angle_delta, complete_window, max_speed, pose_mean
+from strict_stand_probe import stopped_tail, verify_probe, verify_rejection
 
 
 def sample(stamp, x=0.0, yaw=0.0):
@@ -37,6 +38,42 @@ class PoseWindowTest(unittest.TestCase):
         samples = [sample(0.0, yaw=math.pi - 0.02), sample(1.0, yaw=-math.pi + 0.02)]
         self.assertAlmostEqual(angle_delta(pose_mean(samples)["yaw"], math.pi), 0.0)
         self.assertAlmostEqual(angle_delta(samples[0]["yaw"], samples[1]["yaw"]), 0.04)
+
+
+class StrictStandProbeTest(unittest.TestCase):
+    def samples(self, end=100):
+        return [{**sample(i / 20, x=0.75 * min(1.0, max(0.0, i / 20 - 2))),
+                 "speed": 0.75 if 40 < i < 60 else 0.0, "mode": 1}
+                for i in range(end + 1)]
+
+    def test_accepts_exact_terminal_low_speed_with_full_coverage(self):
+        trace = {"request": {"mission_id": "probe"}, "response": {"accepted": True, "mission_id": "probe"},
+                 "terminal": {"t": 4, "mission_id": "probe", "status": "Succeeded"},
+                 "submit_t": 2, "samples": self.samples()}
+        result = verify_probe(trace)
+        self.assertTrue(all(result["checks"].values()), result)
+        self.assertEqual(result["terminal_low_speed_s"], 1.0)
+
+    def test_ignores_earlier_stop_and_rejects_late_motion_or_sample_gap(self):
+        samples = self.samples()
+        self.assertLess(stopped_tail(samples[:66]), 1.0)
+        self.assertLess(stopped_tail(samples[:65] + samples[70:81]), 1.0)
+        samples[79]["speed"] = 0.042
+        self.assertLess(stopped_tail(samples[:81]), 1.0)
+
+    def test_rejects_return_to_origin_and_active_holding(self):
+        samples = [{**sample(i / 20), "mode": 1, "speed": 0.0} for i in range(91)]
+        trace = {"request": {"mission_id": "reject"}, "response": {"accepted": False, "error": "needs target"},
+                 "target_parameter": "target", "submit_t": 2.20, "response_t": 2.30,
+                 "states": [{"mission_id": "prior"}],
+                 "wheel_commands": [{"t": p["t"], "speed": 0, "yaw_rate": 0} for p in samples],
+                 "samples": samples}
+        self.assertTrue(all(verify_rejection(trace)["checks"].values()))
+        samples[55]["x"] = 0.0386
+        trace["wheel_commands"][60]["speed"] = 0.01
+        checks = verify_rejection(trace)["checks"]
+        self.assertFalse(checks["stationary"])
+        self.assertFalse(checks["no_wheel_motion_request"])
 
 
 if __name__ == "__main__":
