@@ -31,7 +31,7 @@ python3 "$SKILL_DIR/scripts/checkpoint.py" show
 python3 "$SKILL_DIR/scripts/checkpoint.py" record CASE --mission TASK_ID --terminal TERMINAL --report delivery/path/to/case.json
 ```
 
-`record` 只接收已经达到本用例判据的 JSON，报告顶层必须有 `"passed": true`，并保存实际终态、任务或请求标识及可复核的采样。预期拒绝用例也需要对应的拒绝证据。通过记录落盘后才开始下一用例。恢复时先 `show` 核对输入和报告指纹，再跳过已通过 ID，并保留其任务 ID。核对在途任务、世界时钟和可写目标后再继续。输入改变时启用新记录并重跑受影响的用例，旧记录留作证据。
+`record` 只接收已经达到本用例判据的 JSON，报告顶层必须有 `"passed": true`，并保存实际终态、任务或请求标识及可复核的采样。预期拒绝用例也需要对应的拒绝证据。报告声明用例、任务标识和终态时，三项必须与登记一致。通过记录落盘后才开始下一用例。恢复时先 `show` 核对输入和报告指纹，再跳过已通过 ID，并保留其任务 ID。核对在途任务、世界时钟和可写目标后再继续。输入改变时启用新记录并重跑受影响的用例，旧记录留作证据。
 
 ## 宿主调度入口
 
