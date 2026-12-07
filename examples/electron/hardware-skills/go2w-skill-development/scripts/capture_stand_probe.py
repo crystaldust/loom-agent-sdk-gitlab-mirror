@@ -25,6 +25,7 @@ from strict_stand_probe import CASES, stopped_tail
 AGENT = "go2w_sim"
 CAPABILITY = "go2w_stand_probe"
 CONTROLLER = "/opt/loom-desktop/go2w-sim.py"
+EXECUTOR_LOG = Path("/tmp/go2w-sim/executor.log")
 TERMINALS = {"succeeded", "failed", "cancelled", "canceled", "aborted"}
 
 
@@ -66,7 +67,7 @@ class Capture(Node):
 
     def on_state(self, msg):
         self.states.append({"t": stamp(msg.stamp), "observed_clock": self.clock,
-                            "mission_id": msg.mission_id, "status": msg.status})
+                            "mission_id": msg.mission_id, "status": msg.status, "error_code": msg.error_code})
 
     def wait(self, predicate, timeout, label):
         value = wait_for(self, predicate, timeout)
@@ -107,6 +108,19 @@ def target_contract(start):
     if "approach_speed_mps" in params:
         motion_params["approach_speed_mps"] = 0.15
     return name, motion_params
+
+
+def executor_excerpt(mission_id):
+    try:
+        with EXECUTOR_LOG.open("rb") as stream:
+            stream.seek(max(0, EXECUTOR_LOG.stat().st_size - 64 * 1024))
+            lines = stream.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    matches = [i for i, line in enumerate(lines) if mission_id in line]
+    if not matches:
+        return lines[-15:]
+    return lines[max(0, matches[0] - 3):matches[-1] + 8][-60:]
 
 
 def record(node, case, reference):
@@ -160,6 +174,7 @@ def record(node, case, reference):
     until = responded + 2.25 if reject else trace["terminal"]["t"] + 0.20
     node.wait(lambda: node.samples and node.samples[-1]["t"] >= until, 24, "Missing trailing samples")
     trace["samples"] = [sample for sample in node.samples if sample["t"] >= submit - pre]
+    trace["executor_excerpt"] = executor_excerpt(mission_id)
     trace["states"] = node.states
     trace["wheel_commands"] = [item for item in node.commands if item["t"] >= submit - pre]
     return trace
