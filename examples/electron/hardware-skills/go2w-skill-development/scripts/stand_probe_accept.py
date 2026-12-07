@@ -32,6 +32,8 @@ from sim_support import gz_service, sample_pose, wait_for
 DELIVERY = Path("delivery/module-development")
 SOURCE = Path("src/agent_bt_manager/capabilities")
 PLUGIN = Path("install/test-plugins/libgo2w_crawl.so")
+PROFILE = Path(".qywx/products/go2w/profiles/gazebo/profile.yaml")
+PROJECTION = "/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py"
 CONTROLLER = "/opt/loom-desktop/go2w-sim.py"
 TERMINAL = {"succeeded", "success", "failed", "failure", "cancelled", "canceled", "aborted"}
 SUCCESS = {"succeeded", "success"}
@@ -93,7 +95,7 @@ def input_paths(root, matrix_path, matrix):
     simulator = root / "sim/go2w"
     model = simulator / "models/go2w"
     inputs = [matrix_path, tools / "stand_probe_accept.py", tools / "pose_window.py",
-              tools / "sim_support.py", root / PLUGIN]
+              tools / "sim_support.py", root / PLUGIN, root / PROFILE]
     inputs.extend(simulator / name for name in (
         "world.sdf", "in_container.sh", "prepare_world.py", "prepare_capabilities.py", "transport.py"))
     inputs.append(model / "go2w.urdf")
@@ -205,6 +207,39 @@ def ready(root, matrix, restart, timings, ensure=False):
         raise RuntimeError(f"Runtime configuration differs from the workspace: {mirror}")
     return {"capability": name, "catalog_count": len(catalog.capability_ids),
             "runtime_mirror": mirror, "passed": True}
+
+
+def implementation_contract(root, matrix_path, matrix):
+    capability = matrix["capability"]
+    tree_path = SOURCE / f"{capability}.xml"
+    manifest_path = SOURCE / "capabilities_manifest.json"
+    schema_path = SOURCE / "params_schema.json"
+    tree = ElementTree.parse(root / tree_path).getroot()
+    entry = next(item for item in read(root / manifest_path)["capabilities"] if item["id"] == capability)
+    runner = "bash sim/go2w/acceptance/run-stand-probe.sh"
+    return {
+        "module": "go2w",
+        "capability": capability,
+        "description": entry.get("description") or capability,
+        "matrix": str(matrix_path.relative_to(root)),
+        "tree": str(tree_path),
+        "main_tree": tree.get("main_tree_to_execute"),
+        "nodes": [{"type": node.tag, "ports": node.attrib}
+                  for subtree in tree.findall("BehaviorTree")
+                  for node in subtree.iter() if node.attrib and node is not subtree],
+        "manifest": str(manifest_path),
+        "schema": str(schema_path),
+        "requires_any": entry.get("requires_any", []),
+        "profile": str(PROFILE),
+        "projection_source": PROJECTION,
+        "plugin": str(PLUGIN),
+        "commands": {
+            "implementation": f"{runner} implementation",
+            "suite": f"{runner} suite",
+            "fresh": f"{runner} suite --fresh",
+            "summary": f"{runner} summary",
+        },
+    }
 
 
 def reset(matrix):
@@ -405,6 +440,7 @@ def implementation_check(root, matrix_path, matrix, restart, smoke, timings):
                 result = ready(root, matrix, restart or (current is not None and previous.get("inputs") not in (None, inputs)),
                                report["timings_ms"], ensure=True)
                 report.update(result)
+                report["contract"] = implementation_contract(root, matrix_path, matrix)
             prep = run_report(root, matrix_path, matrix, "prepare", prepare)
             if not prep["passed"]:
                 return {"passed": False, "prepare": prep}
@@ -451,6 +487,17 @@ def execute(args, root, matrix_path, matrix, timings):
                                       args.case != "prepare", timings)
         if args.case != "implementation" and args.case in result:
             return {**result[args.case], "reused": result.get("reused", [])}
+        if args.case == "implementation" and result["passed"]:
+            handoff = root / DELIVERY / "implementation.md"
+            lines = ["# 实现交接", "", "配置加载与真实冒烟通过，详见当前报告。", ""]
+            lines.extend(f"- {item} · {result[item]['mission_id']} · {result[item]['report']}"
+                         for item in ("prepare", "smoke"))
+            try:
+                with handoff.open("x", encoding="utf-8") as stream:
+                    stream.write("\n".join(lines) + "\n")
+            except FileExistsError:
+                pass
+            result["handoff"] = str(handoff.relative_to(root))
         return result
     if args.fresh and (root / DELIVERY / "progress.json").exists():
         raise ValueError("Fresh acceptance needs a Bundle with no prior progress")
