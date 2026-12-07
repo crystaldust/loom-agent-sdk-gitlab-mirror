@@ -189,3 +189,84 @@ test('reuses a completed independent run after an exhausted model 502', async t 
   assert.equal(result.result.status, 'completed')
   assert.equal(acceptance(workspace).passed.normal.mission, 'verified-mission')
 })
+
+test('seeds implementation and candidate artifacts from verified evidence without replacing agent notes', async t => {
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'loom-stage-handoff-')))
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const base = 'delivery/module-development/'
+  function write(relative, data) {
+    const file = path.join(workspace, relative)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const bytes = typeof data === 'string' ? data : JSON.stringify(data)
+    fs.writeFileSync(file, bytes)
+    return createHash('sha256').update(bytes).digest('hex')
+  }
+  const matrix = 'matrix.json'
+  const matrixHash = write(matrix, '{}')
+  write(base + 'plan.json', { cases: ['normal'] })
+  const contract = { module: 'example', capability: 'example_probe', description: 'Check a short probe.',
+    matrix, commands: { fresh: 'example suite --fresh', summary: 'example summary' } }
+  const checks = Object.fromEntries(['prepare', 'smoke'].map(name => {
+    const report = base + name + '.json'
+    const sha256 = write(report, { passed: true, case_id: name, mission_id: name + '-original',
+      matrix_sha256: matrixHash, ...(name === 'prepare' ? { contract, runtime_mirror: { tree: true } } : {}) })
+    return [name, { report, sha256 }]
+  }))
+  write(base + 'implementation-checks.json', { version: 1, inputs: { [matrix]: matrixHash }, checks })
+  write(base + 'implementation.md', '# Existing agent notes\n')
+  const record = (...args) => execFileSync('python3', [path.join(scripts, 'checkpoint.py'), '--workspace', workspace, ...args])
+  record('init', '--input', matrix)
+  const report = base + 'normal.json'
+  write(report, { passed: true, case_id: 'normal', mission_id: 'real-normal', terminal: 'Succeeded' })
+  record('record', 'normal', '--mission', 'real-normal', '--terminal', 'Succeeded', '--report', report)
+  const outputs = [base + 'plan.json', base + 'implementation.md', base + 'progress.json']
+  const stateFile = path.join(workspace, 'host-stages.json')
+  let stage
+  let consolidationAttempts = 0
+  const result = await runStages({ workspace, stateFile, request: '开发并验收前探',
+    onStage(event) { if (event.event === 'started') stage = event.stage },
+    session: {
+      async run(input) {
+        if (stage !== 'consolidation') return { status: 'completed', runId: stage,
+          data: { stage, outcome: 'complete', path: outputs.shift() } }
+        assert.match(input.text, /candidate-handoff.json/)
+        const receipt = JSON.parse(fs.readFileSync(path.join(workspace, base + 'candidate-handoff.json'), 'utf8'))
+        assert.equal(receipt.records[0].mission, 'real-normal')
+        assert.equal(receipt.matrixSha256, matrixHash)
+        assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, receipt.contract), 'utf8')).capability,
+          contract.capability)
+        if (++consolidationAttempts === 1) {
+          write(receipt.notes, 'A durable observation from the agent.')
+          return { status: 'completed', runId: stage, data: { stage, outcome: 'continue', path: receipt.skill } }
+        }
+        assert.equal(fs.readFileSync(path.join(workspace, receipt.notes), 'utf8'), 'A durable observation from the agent.')
+        return { status: 'completed', runId: stage, data: { stage, outcome: 'complete', path: receipt.skill } }
+      },
+    },
+  })
+  assert.equal(result.state.candidatePreflight.name, 'example-probe-development')
+  assert.match(fs.readFileSync(path.join(workspace, base + 'implementation.md'), 'utf8'), /Existing agent notes/)
+  const evidence = JSON.parse(fs.readFileSync(path.join(workspace, base + 'implementation-evidence.json'), 'utf8'))
+  assert.equal(evidence.checks.smoke.sha256, checks.smoke.sha256)
+  assert.equal(consolidationAttempts, 2)
+})
+
+test('SDK preflight rejects a metadata-only candidate and a model-disabled candidate', async t => {
+  const { preflightCandidate } = require(path.join(scripts, 'run-stages.cjs'))
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-skill-preflight-'))
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const relative = '.qywx/development/example/candidate/SKILL.md'
+  const candidate = path.join(workspace, relative)
+  fs.mkdirSync(path.dirname(candidate), { recursive: true })
+  fs.mkdirSync(path.join(workspace, 'delivery/module-development'), { recursive: true })
+  fs.writeFileSync(path.join(path.dirname(candidate), 'NOTES.md'), 'An observation.')
+  fs.writeFileSync(path.join(workspace, 'delivery/module-development/retest.txt'), '请独立复测这个能力')
+  fs.writeFileSync(candidate, '---\nname: candidate\n---\n')
+  await assert.rejects(preflightCandidate({ workspace, path: relative }), /without description or body text/)
+  fs.writeFileSync(candidate, '---\nname: candidate\ndescription: Inspect a test case\ndisable-model-invocation: true\n---\n')
+  await assert.rejects(preflightCandidate({ workspace, path: relative }), /not discoverable for automatic invocation/)
+  fs.writeFileSync(candidate, '---\nname: candidate\n---\nUse this skill to verify the example.')
+  const result = await preflightCandidate({ workspace, path: relative })
+  assert.equal(result.name, 'candidate')
+  assert.match(result.sha256, /^[0-9a-f]{64}$/)
+})

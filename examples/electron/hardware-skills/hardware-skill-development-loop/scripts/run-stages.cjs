@@ -2,8 +2,8 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
-const { createHash, randomUUID } = require('node:crypto')
 const { setTimeout: wait } = require('node:timers/promises')
+const { atomicSave, read, sha, workspaceFile, prepareImplementation, prepareCandidate, discoverCandidate } = require('./stage-artifacts.cjs')
 
 const directory = 'delivery/module-development/'
 const planPath = directory + 'plan.json'
@@ -11,36 +11,10 @@ const progressPath = directory + 'progress.json'
 const checksPath = directory + 'implementation-checks.json'
 const stages = [
   { id: 'survey', path: planPath, work: '已有经过核对的验收矩阵时先用项目调查入口写阶段计划。入口报告无缺项且需求匹配即可交付。节点实现、源码和编译核对留给实现阶段。' },
-  { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建、核对加载并在真实仿真跑最小探针。' },
+  { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建或生成配置，核对实际加载并跑最小真实探针。项目入口已经交付实现索引时直接提交。' },
   { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有项目批量验收入口时直接使用，逐项保存证据。进度文件由验收工具维护。阶段交接字段仅通过结构化成果工具提交，候选指南留给沉淀阶段。' },
-  { id: 'consolidation', work: '从现有实现与通过报告生成可加载的候选。先读候选交付约定，沿用已经实测的项目入口，并提交独立复测的自然语言需求。' },
+  { id: 'consolidation', work: '从现有实现与通过报告生成可加载的候选。沿用已实测的项目入口，补写适用范围和本轮经验。' },
 ]
-
-const read = file => JSON.parse(fs.readFileSync(file, 'utf8'))
-const sha = value => createHash('sha256').update(value).digest('hex')
-
-function atomicSave(file, data) {
-  const temporary = file + '.' + randomUUID()
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flush: true })
-    fs.renameSync(temporary, file)
-  } finally {
-    fs.rmSync(temporary, { force: true })
-  }
-}
-
-function workspaceFile(workspace, relative) {
-  if (typeof relative !== 'string' || path.isAbsolute(relative) || relative.split('/').includes('..')) {
-    throw new Error('Use a workspace-relative artifact path.')
-  }
-  const root = fs.realpathSync(workspace)
-  const target = fs.realpathSync(path.resolve(root, relative))
-  const inside = path.relative(root, target)
-  if (inside === '..' || inside.startsWith('..' + path.sep) || !fs.statSync(target).isFile()) {
-    throw new Error('Artifact is outside the workspace or is not a file: ' + relative)
-  }
-  return target
-}
 
 function plannedCases(workspace) {
   const { cases } = read(workspaceFile(workspace, planPath))
@@ -107,6 +81,11 @@ function validateHandoff(workspace, stagesId, data) {
   }
 }
 
+async function preflightCandidate({ workspace, path: relative, listSkills = require('@loom/agent-sdk').listSkills }) {
+  validateHandoff(workspace, 'consolidation', { stage: 'consolidation', outcome: 'complete', path: relative })
+  return discoverCandidate(workspace, relative, listSkills)
+}
+
 function implementationEvidence(workspace) {
   try {
     const { version, inputs, checks } = read(workspaceFile(workspace, checksPath))
@@ -120,7 +99,7 @@ function implementationEvidence(workspace) {
       const content = fs.readFileSync(workspaceFile(workspace, entry.report))
       const report = JSON.parse(content)
       return sha(content) === entry.sha256 && report.passed === true && report.case_id === check
-        ? [[check, { report: entry.report, mission: report.mission_id }]] : []
+        ? [[check, { report: entry.report, mission: report.mission_id, sha256: entry.sha256 }]] : []
     }))
   } catch (error) {
     if (error instanceof SyntaxError || error.code === 'ENOENT') return {}
@@ -128,7 +107,7 @@ function implementationEvidence(workspace) {
   }
 }
 
-function stageInput(request, stage, budgetMs, completed, pending, checks, interrupt, retry) {
+function stageInput(request, stage, budgetMs, completed, pending, checks, interrupt, retry, handoff) {
   const lines = [
     request,
     '先查阅项目可用的开发资料，核对流程和交接约定。宿主当前只调度阶段 ' + stage.id + '。' + stage.work,
@@ -146,6 +125,9 @@ function stageInput(request, stage, budgetMs, completed, pending, checks, interr
     lines.push('宿主已核对下列已通过报告的输入和文件哈希。先用项目入口核对当前仿真实例，匹配时沿用报告并完成缺失工作，无需重新调查：' +
       Object.entries(checks).map(([id, proof]) => id + ' ' + proof.report + ' ' + proof.mission).join('，') + '。')
   }
+  if (handoff) lines.push(stage.id === 'consolidation'
+    ? '使用宿主已生成的候选和验收索引，先读 ' + handoff + '。沿用生成的契约、复测命令和证据，补写本轮确实新增的经验后提交候选。仅证据不一致时复查对应源码。'
+    : '已生成实现交接和证据索引 ' + handoff + '。当前实例复核通过即可提交实现索引，使用原报告和指纹。')
   if (interrupt) lines.push('本轮验收只执行并落盘第一个待跑用例，宿主会在首项通过后主动取消以验证恢复。')
   if (retry) lines.push('这是模型连接错误后的同阶段重投。沿用当前工作区和已完成报告，先补缺失交付。')
   return { text: lines.join('\n\n') }
@@ -229,7 +211,7 @@ async function runIndependentVerification({ session, workspace, request, budgetM
 
 async function runStages({ session, workspace, stateFile, request, budgetMs = 20 * 60_000,
   stopAfterFirstPassed = false, signal, onStage = () => {}, maxModelResubmits = 2,
-  modelBackoffMs = 2_000 }) {
+  modelBackoffMs = 2_000, listSkills }) {
   workspace = fs.realpathSync(workspace)
   validateRunOptions(request, budgetMs, maxModelResubmits, modelBackoffMs)
   const identity = sha(workspace + '\0' + request)
@@ -249,9 +231,17 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
     const signals = [controller.signal, AbortSignal.timeout(budgetMs), ...(signal ? [signal] : [])]
     const lastAttempt = state.attempts.at(-1)
     const resuming = lastAttempt?.stage === stage.id && lastAttempt.status !== 'completed'
-    const checks = (resuming || stage.id === 'acceptance') ? implementationEvidence(workspace) : {}
+    const checks = (resuming || stage.id === 'acceptance' || stage.id === 'consolidation') ? implementationEvidence(workspace) : {}
+    let handoff
+    if (stage.id === 'implementation' && resuming && prepareImplementation(workspace, checks)) {
+      handoff = directory + 'implementation-evidence.json'
+    }
+    if (stage.id === 'consolidation') {
+      handoff = prepareCandidate(workspace, prepareImplementation(workspace, checks), acceptance(workspace))
+    }
     const interrupt = stage.id === 'acceptance' && stopAfterFirstPassed && !state.interruption
-    const input = stageInput(request, stage, budgetMs, state.completed, previous, checks, interrupt, Boolean(backoff))
+    const input = stageInput(request, stage, budgetMs, state.completed, previous,
+      stage.id === 'consolidation' ? {} : checks, interrupt, Boolean(backoff), handoff)
     let stopError
     const monitor = interrupt
       ? setInterval(() => {
@@ -308,6 +298,10 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
       continue
     }
     continued = 0
+    if (stage.id === 'implementation') prepareImplementation(workspace, implementationEvidence(workspace))
+    if (stage.id === 'consolidation') {
+      state.candidatePreflight = await preflightCandidate({ workspace, path: data.path, listSkills })
+    }
     if (stage.id === 'acceptance' && state.interruption) {
       const { passed } = acceptance(workspace)
       for (const [id, entry] of Object.entries(state.interruption.passed)) {
@@ -323,4 +317,4 @@ async function runStages({ session, workspace, stateFile, request, budgetMs = 20
   return { status: 'completed', state }
 }
 
-module.exports = { acceptance, runIndependentVerification, runStages, validateHandoff }
+module.exports = { acceptance, preflightCandidate, runIndependentVerification, runStages, validateHandoff }

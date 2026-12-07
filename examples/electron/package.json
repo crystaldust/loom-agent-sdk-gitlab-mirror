@@ -18,7 +18,8 @@
     "start:mock": "npm run start -- --mock",
     "start:smoke": "npm run start -- --smoke",
     "start:smoke:diagram": "npm run start -- --smoke-diagram",
-    "test:hardware": "npm run build:ts && node --test tests/hardware-project.test.cjs"
+    "test:hardware": "npm run build:ts && node --test tests/hardware-project.test.cjs && npm run test:hardware:skills",
+    "test:hardware:skills": "node --test tests/hardware-skill-stages.test.cjs && python3 -B -m unittest discover -s tests -p test_go2w_pose_window.py"
   },
   "dependencies": {
     "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.13.tgz",

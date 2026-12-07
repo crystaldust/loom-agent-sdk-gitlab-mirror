@@ -8,7 +8,7 @@
 
 ## 宿主分阶段沉淀
 
-从 `delivery/module-development/implementation.md`、`progress.json` 和已有 `summary` 交付取证。进度由验收器维护，阶段名称与交付状态通过结构化成果工具提交。候选写入 `.qywx/development/<模块>/<候选名>/SKILL.md`，frontmatter 的 `name` 与目录一致。保留非空的 `NOTES.md`（根目录或 `references/`）和 `delivery/module-development/retest.txt`。写完后交付候选路径，由宿主装载到新 Bundle。沿用项目已实测的入口，只有缺失的机械步骤才写新包装。
+先读 `delivery/module-development/candidate-handoff.json`。宿主从已核验的实施契约和完整通过的用例生成了候选、NOTES 和复测需求骨架时，保留实测字段并补写适用范围和新增经验。没有此索引时，从 `implementation.md`、`progress.json` 和 `summary` 取证。两种路径都只在证据冲突时复查对应源码。进度由验收器维护，阶段名称与交付状态通过结构化成果工具提交。候选写入 `.qywx/development/<模块>/<候选名>/SKILL.md`，frontmatter 的 `name` 与目录一致。保留非空的 `NOTES.md`（根目录或 `references/`）和 `delivery/module-development/retest.txt`。写完后交付候选路径，由宿主用 SDK 验证能自动发现，再将候选原样装入新 Bundle。沿用项目已实测的入口，只有缺失的机械步骤才写新包装。
 
 ## 缺少专用 Skill
 
