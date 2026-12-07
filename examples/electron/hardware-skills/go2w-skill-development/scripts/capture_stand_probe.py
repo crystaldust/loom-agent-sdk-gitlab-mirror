@@ -65,7 +65,8 @@ class Capture(Node):
                                   "yaw_rate": abs(msg.angular.z)})
 
     def on_state(self, msg):
-        self.states.append({"t": self.clock, "mission_id": msg.mission_id, "status": msg.status})
+        self.states.append({"t": stamp(msg.stamp), "observed_clock": self.clock,
+                            "mission_id": msg.mission_id, "status": msg.status})
 
     def wait(self, predicate, timeout, label):
         value = wait_for(self, predicate, timeout)
@@ -143,7 +144,9 @@ def record(node, case):
 
         def terminal():
             return next((state for state in node.states if state["mission_id"] == mission_id
-                         and state["status"].lower() in TERMINALS and state["t"] is not None), None)
+                         and state["status"].lower() in TERMINALS and state["t"] >= submit
+                         and state["observed_clock"] is not None
+                         and abs(state["t"] - state["observed_clock"]) <= 0.10), None)
 
         try:
             trace["terminal"] = node.wait(terminal, 75, "No terminal executor status")
