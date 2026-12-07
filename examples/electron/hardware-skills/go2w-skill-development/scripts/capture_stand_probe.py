@@ -4,7 +4,7 @@
 import json
 import math
 from pathlib import Path
-import re
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -18,13 +18,13 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
 from unitree_go.msg import SportModeState
 
-from pose_window import angle_delta
-from sim_support import gz_service, sample_pose, stamp, wait_for
-from strict_stand_probe import CASES, continuous, stopped_tail
+from sim_support import sample_pose, stamp, wait_for
+from strict_stand_probe import CASES, stopped_tail
 
 
 AGENT = "go2w_sim"
 CAPABILITY = "go2w_stand_probe"
+CONTROLLER = "/opt/loom-desktop/go2w-sim.py"
 TERMINALS = {"succeeded", "failed", "cancelled", "canceled", "aborted"}
 
 
@@ -82,27 +82,25 @@ class Capture(Node):
         return future.result()
 
 
-def reset(node):
-    node.wait(lambda: node.states and node.clock is not None and node.samples, 45, "simulator not ready")
-    if node.states[-1]["status"].lower() not in TERMINALS | {"idle", ""}:
-        raise ValueError("Executor has an active task before reset")
-    reply = gz_service("/world/go2w_training/set_pose", "gz.msgs.Pose", "gz.msgs.Boolean",
-                       'name: "go2w" position: {x: 0 y: 0 z: 0.40} orientation: {w: 1}')
-    if not re.search(r"\bdata:\s*true\b", reply):
-        raise ValueError(f"Rejected Gazebo set_pose: {reply}")
-    node.samples.clear()
+def cold_start():
+    for command in ("stop", "start"):
+        subprocess.run([sys.executable, CONTROLLER, command], check=True,
+                       stdout=sys.stderr, timeout=20)
 
 
-def target_contract():
+def target_contract(start):
     location = Path("/tmp/go2w-sim/capabilities/params_schema.json")
     entry = json.loads(location.read_text())["capabilities"][CAPABILITY]
     params = entry["params"]
+    yaw = start["yaw"]
+    ahead = {"x": start["x"] + 0.75 * math.cos(yaw),
+             "y": start["y"] + 0.75 * math.sin(yaw), "yaw": yaw}
     if "target_pose" in params:
-        name, target = "target_pose", {"x": 0.75, "y": 0.0, "yaw": 0.0}
+        name, target = "target_pose", ahead
         if params[name].get("type") == "pose3d":
             target["z"] = 0.0
     elif "probe_targets" in params:
-        name, target = "probe_targets", [{"x": 0.75, "y": 0.0, "z": 0.0, "yaw": 0.0}]
+        name, target = "probe_targets", [{**ahead, "z": 0.0}]
     else:
         raise ValueError("Active schema has no supported explicit stand-probe target parameter")
     motion_params = {name: target}
@@ -111,21 +109,25 @@ def target_contract():
     return name, motion_params
 
 
-def record(node, case):
+def record(node, case, reference):
     reject = case == CASES[2]
-    reset(node)
+    node.wait(lambda: node.states and node.clock is not None and node.samples, 45, "simulator not ready")
+    if node.states[-1]["status"].lower() != "idle":
+        raise ValueError("Executor is not idle after cold start")
 
     def ready():
         samples = node.samples
         if not samples:
             return False
-        last = samples[-1]
-        return (stopped_tail(samples) >= 1.0 and math.hypot(last["x"], last["y"]) <= 0.02
-                and angle_delta(last["yaw"], 0) <= 0.02
+        return (stopped_tail(samples) >= 1.0
                 and (not reject or samples[-1]["t"] - samples[0]["t"] >= 2.25))
 
-    node.wait(ready, 35, "No stable standing pose after Gazebo reset")
-    target, params = target_contract()
+    node.wait(ready, 45, "No low-speed standing window after cold start")
+    target, params = target_contract(node.samples[-1])
+    if case == CASES[1]:
+        if reference is None:
+            raise ValueError("Normal case did not establish the reference target")
+        params = reference["request"]["params"]
     mission_id = "host_probe_" + uuid4().hex[:12]
     request = {"agent_id": AGENT, "capability_id": CAPABILITY, "mission_id": mission_id,
                "params": {} if reject else params}
@@ -169,18 +171,23 @@ def main():
     problems = {}
     try:
         for case in CASES:
-            node = Capture()
+            node = None
             try:
+                cold_start()
+                node = Capture()
                 ids = node.call(node.catalog, ListCapabilities.Request(), "ListCapabilities").capability_ids
                 if CAPABILITY not in ids:
                     raise ValueError(f"Active executor has not loaded {CAPABILITY}")
-                traces[case] = record(node, case)
-            except (OSError, ValueError, KeyError, RuntimeError) as error:
-                problems[case] = {"message": str(error), "samples": node.samples[-1200:],
-                                  "states": node.states[-50:], "commands": node.commands[-150:]}
+                traces[case] = record(node, case, traces.get(CASES[0]))
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                problems[case] = {"message": str(error), "samples": node.samples[-1200:] if node else [],
+                                  "states": node.states[-50:] if node else [],
+                                  "commands": node.commands[-150:] if node else []}
             finally:
-                node.destroy_node()
-        print(json.dumps({"schema": 1, "traces": traces, "problems": problems}, allow_nan=False))
+                if node is not None:
+                    node.destroy_node()
+        print(json.dumps({"schema": 1, "fixture": "cold-same-spawn", "traces": traces,
+                          "problems": problems}, allow_nan=False))
     finally:
         rclpy.shutdown()
     return 1 if problems else 0
