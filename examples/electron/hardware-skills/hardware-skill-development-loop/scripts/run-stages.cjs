@@ -10,7 +10,7 @@ const planPath = directory + 'plan.json'
 const progressPath = directory + 'progress.json'
 const checksPath = directory + 'implementation-checks.json'
 const stages = [
-  { id: 'survey', path: planPath, work: '定位项目契约与执行入口。已有项目验收矩阵时沿用它的用例和判据。调查阶段完成最小必要检查，再交付计划。' },
+  { id: 'survey', path: planPath, work: '已有经过核对的验收矩阵时先用项目调查入口写阶段计划。入口报告无缺项且需求匹配即可交付。节点实现、源码和编译核对留给实现阶段。' },
   { id: 'implementation', path: directory + 'implementation.md', work: '实现用户需求，构建、核对加载并在真实仿真跑最小探针。' },
   { id: 'acceptance', path: progressPath, work: '按计划实际验收。已有项目批量验收入口时直接使用，逐项保存证据。先完成本阶段交接，候选指南留给沉淀阶段。' },
   { id: 'consolidation', work: '从实测沉淀模组开发指南候选、记录问题和脚本，另交付独立复测的自然语言需求。' },
