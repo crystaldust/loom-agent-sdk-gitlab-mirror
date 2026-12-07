@@ -90,8 +90,14 @@ def instance():
 
 def input_paths(root, matrix_path, matrix):
     tools = Path(__file__).resolve().parent
+    simulator = root / "sim/go2w"
+    model = simulator / "models/go2w"
     inputs = [matrix_path, tools / "stand_probe_accept.py", tools / "pose_window.py",
-              tools / "sim_support.py", root / PLUGIN, root / "sim/go2w/world.sdf"]
+              tools / "sim_support.py", root / PLUGIN]
+    inputs.extend(simulator / name for name in (
+        "world.sdf", "in_container.sh", "prepare_world.py", "prepare_capabilities.py", "transport.py"))
+    inputs.append(model / "go2w.urdf")
+    inputs.extend(file for file in sorted((model / "dae").iterdir()) if file.suffix in {".dae", ".stl"})
     if (tools / "run-stand-probe.sh").is_file():
         inputs.append(tools / "run-stand-probe.sh")
     return inputs + [root / SOURCE / name for name in (
