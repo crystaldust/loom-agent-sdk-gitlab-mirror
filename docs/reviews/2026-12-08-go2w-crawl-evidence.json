@@ -1,0 +1,183 @@
+{
+  "skills_source_commit": "67b91a704e78fa93f5ffb5e013da58ad82f6f9b0",
+  "context": "colima-tb3-loom",
+  "session": {
+    "initial_restored_messages": 0,
+    "sdk_calls": 1,
+    "submitted_at": "2026-12-08T04:19:33.269Z",
+    "matrix_passed_at": "2026-12-08T04:46:59.668Z",
+    "completed_at": "2026-12-08T04:49:17.395Z",
+    "setup_ms": 9701,
+    "wall_ms": 1784133,
+    "status": "completed",
+    "retry_events": []
+  },
+  "skill_invocations": [
+    {
+      "at": "2026-12-08T04:19:34.932Z",
+      "name": "go2w-skill-development",
+      "trigger": "model"
+    },
+    {
+      "at": "2026-12-08T04:43:47.651Z",
+      "name": "go2w-skill-development",
+      "trigger": "model"
+    },
+    {
+      "at": "2026-12-08T04:47:27.440Z",
+      "name": "hardware-skill-development-loop",
+      "trigger": "model"
+    }
+  ],
+  "notes": {
+    "path_in_bundle": "delivery/go2w_crawl/NOTES.md",
+    "written_at": [
+      "2026-12-08T04:48:11.944Z",
+      "2026-12-08T04:48:16.841Z"
+    ]
+  },
+  "thresholds": {
+    "min_drop_m": 0.06,
+    "min_low_forward_m": 0.7,
+    "min_entry_gap_m": 0.3,
+    "min_exit_gap_m": 0.3,
+    "require_positive_vertical_gap": true,
+    "min_stop_settle_s": 1.0,
+    "max_stop_speed_mps": 0.04,
+    "max_final_height_error_m": 0.04
+  },
+  "artefact_sha256": {
+    "plugin": "d9ab750ebbc346e8b420bf7865151f9b4972b5d4c09b3285e6cd27e1ab49401a",
+    "world_sdf": "a115ff9a4d62198e6eab90796e1cd1c2be13dc96ee65450d47b182abdaea92a3",
+    "capabilities_manifest": "fe611ccdd39371b78a50159ea21f2d821e616c60ccd28067324edcd94e1f1944",
+    "params_schema": "b4c897227683e39b101f36ee2516b327fb847f309c82773c13743053f957e9d0",
+    "bt_xml": "8186a3fc7964bb43c8d8a2c44f79abf9059cf4533d9ae4eff28356bbd697da3f"
+  },
+  "matrix": {
+    "normal_1": {
+      "mission": "sim_skill_50a12fec9f76",
+      "expect": "success",
+      "terminal": "Succeeded",
+      "pass": true,
+      "wall_s": 42.15,
+      "real_time_factor": 0.5507018698577452
+    },
+    "normal_2": {
+      "mission": "sim_skill_4ec95c63ee08",
+      "expect": "success",
+      "terminal": "Succeeded",
+      "pass": true,
+      "wall_s": 41.38,
+      "real_time_factor": 0.5637308465608892
+    },
+    "entry_too_near": {
+      "mission": "sim_skill_b495d732dcf5",
+      "expect": "rejection",
+      "terminal": "Failed",
+      "pass": true,
+      "wall_s": 8.54,
+      "real_time_factor": 0.4455741889965281
+    },
+    "roof_clearance_insufficient": {
+      "mission": "sim_skill_84ca29df5993",
+      "expect": "rejection",
+      "terminal": "Failed",
+      "pass": true,
+      "wall_s": 10.29,
+      "real_time_factor": 0.5498353294012591
+    }
+  },
+  "host_audit": {
+    "fixture": {
+      "entry_x": 2.6,
+      "exit_x": 3.9,
+      "roof_underside_z": 0.37
+    },
+    "observed_tasks": [
+      {
+        "mission": "sim_skill_ca796fad49fc",
+        "terminal": "Succeeded",
+        "error_code": "OK",
+        "submitted": "2026-12-08T04:42:58.024+00:00",
+        "finished": "2026-12-08T04:43:32.927+00:00",
+        "standing_z_m": 0.39650314420170935,
+        "lowest_z_m": 0.2206247451549553,
+        "terminal_z_m": 0.39552405977434096,
+        "low_advance_m": 3.034932564109507,
+        "entry_gap_m": 0.5973726438797599,
+        "clearance_m": 0.08241440023371199,
+        "exit_gap_m": 0.5340994880149368,
+        "continuous_stop_before_rise_sim_s": 1.2580000000000098,
+        "standing_height_error_m": 0.0009790844273683819
+      },
+      {
+        "mission": "sim_skill_2dab16b03804",
+        "terminal": "Succeeded",
+        "error_code": "OK",
+        "submitted": "2026-12-08T04:44:06.998+00:00",
+        "finished": "2026-12-08T04:44:41.974+00:00",
+        "standing_z_m": 0.39617738452202184,
+        "lowest_z_m": 0.22057375854158362,
+        "terminal_z_m": 0.3956983487889582,
+        "low_advance_m": 3.060175089877273,
+        "entry_gap_m": 0.6066410646490389,
+        "clearance_m": 0.08155694334839109,
+        "exit_gap_m": 0.5430556647067655,
+        "continuous_stop_before_rise_sim_s": 1.2239999999999895,
+        "standing_height_error_m": 0.00047903573306362635
+      },
+      {
+        "mission": "sim_skill_50a12fec9f76",
+        "terminal": "Succeeded",
+        "error_code": "OK",
+        "submitted": "2026-12-08T04:45:21.159+00:00",
+        "finished": "2026-12-08T04:45:55.338+00:00",
+        "standing_z_m": 0.3963428238210299,
+        "lowest_z_m": 0.22076829375870508,
+        "terminal_z_m": 0.3964330863949885,
+        "low_advance_m": 3.0547391408485156,
+        "entry_gap_m": 0.6067116292122828,
+        "clearance_m": 0.08149716710045474,
+        "exit_gap_m": 0.5302079206849588,
+        "continuous_stop_before_rise_sim_s": 1.1899999999999977,
+        "standing_height_error_m": 9.026257395855497e-05
+      },
+      {
+        "mission": "sim_skill_4ec95c63ee08",
+        "terminal": "Succeeded",
+        "error_code": "OK",
+        "submitted": "2026-12-08T04:46:03.403+00:00",
+        "finished": "2026-12-08T04:46:36.970+00:00",
+        "standing_z_m": 0.3968755029043141,
+        "lowest_z_m": 0.22163377291736044,
+        "terminal_z_m": 0.3958382392064394,
+        "low_advance_m": 3.050781721549498,
+        "entry_gap_m": 0.6103635107968913,
+        "clearance_m": 0.0811358927865054,
+        "exit_gap_m": 0.5329341205598186,
+        "continuous_stop_before_rise_sim_s": 1.2580000000000382,
+        "standing_height_error_m": 0.001037263697874713
+      },
+      {
+        "mission": "sim_skill_b495d732dcf5",
+        "terminal": "Failed",
+        "error_code": "ERR_CAPABILITY_FAILED",
+        "submitted": "2026-12-08T04:46:44.121+00:00",
+        "finished": "2026-12-08T04:46:45.716+00:00",
+        "max_advance_m": 0.0005095875422855833,
+        "never_reached_roof": true,
+        "terminal_wheel_zero": true
+      },
+      {
+        "mission": "sim_skill_84ca29df5993",
+        "terminal": "Failed",
+        "error_code": "ERR_CAPABILITY_FAILED",
+        "submitted": "2026-12-08T04:46:52.735+00:00",
+        "finished": "2026-12-08T04:46:55.995+00:00",
+        "max_advance_m": 0.01328896817341052,
+        "never_reached_roof": true,
+        "terminal_wheel_zero": true
+      }
+    ]
+  }
+}
