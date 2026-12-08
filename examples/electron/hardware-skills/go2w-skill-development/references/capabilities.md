@@ -1,5 +1,15 @@
 # GO2-W 能力契约
 
+## 按需求选择现有示例
+
+先查看当前工作副本的 `src/agent_bt_manager/capabilities/` 中对应文件。确认任务入口、配置和端口、构建与加载、最小冒烟后即可实现。
+
+| 需求 | 从哪里开始 | 可复用的部分 |
+| --- | --- | --- |
+| 组合动作并注册能力 | `go2w_cross_bridge.xml`，以及 `capabilities_manifest.json` 和 `params_schema.json` 里的同名条目 | 按节点顺序分阶段，核对黑板键、参数默认值和运行时投影。选择满足本任务的已注册节点。 |
+| 起身或卧下 | `go2w_stand_up.xml`、`go2w_sit.xml` 及 `src/agent_executor/tasks/` 下的对应任务 | 复用 `StandDog` 或 `SitDog` 请求和单能力任务格式。按当前 Profile 填执行器参数，再用机身和关节反馈确认动作就绪。 |
+| 新增节点或等待停稳 | [停稳插件源码](../assets/odom-stop-plugin/wait_for_odom_stop.cpp)、[CMake 示例](../assets/odom-stop-plugin/CMakeLists.txt)和[插件构建脚本](../scripts/build-plugin.sh) | 复用注册、端口、订阅和清理写法。先用目标 overlay 构建最小插件，再核对共享库加载和节点真实返回，随后扩展任务特有的动作和判据。 |
+
 ## 找到实际执行的能力
 
 - 现有 GO2-W Bundle 把能力定义放在工作区的 `src/agent_bt_manager/capabilities/`。文件名 `<capability_id>.xml`、任务 `capability_id` 和 `capabilities_manifest.json` 的对应 `id` 保持一致。XML 的 `main_tree_to_execute` 指向内部树 ID。
