@@ -8,6 +8,24 @@
 
 ## 提交与验收
 
+### 时钟及停稳预检
+
+启仿真后，在执行第一个长动作前运行 `preflight.py --motion`，用 ROS `/clock` 对单调墙钟测 RTF，并从连续机身里程计确认站立与低速。低姿态动作另外验证实际机身高度和姿态。传入已在当前执行器生效的 `--stop-wall-s` 时，报告按实测 RTF 估算墙钟等待可覆盖的仿真时间。预算提示用于优先检查，运动验收仍逐帧核对终态前的连续低速窗。
+
+检查行为树退出节点的时钟及条件。固定 `Sleep` 依赖当前负载，临时扩展等待后重跑原判据。已有连续低速节点时，核对实际注册、时钟、端口默认值与断流后停轮，再验证用例。发生回拨、过阈或采样间断时重新累计有效窗口。
+
+### 距离调整与双向验收
+
+复用演示入口的参数计算方式。驱动是 Python 脚本，接收能力 ID 与方向 `1` 或 `-1`，输出一行 `kind=submitted` 的 JSON，其中保存 `capability`、`mission`、实发 `params.target_pose` 和执行器 `response`。验收脚本独立订阅真实机身里程计、站姿与任务状态。现有入口符合该契约后可以直接调用。
+
+```bash
+python3 "${LOOM_SKILL_DIR}/scripts/demo-acceptance.py" smoke --driver sim/go2w/demo/run_motion.py
+python3 "${LOOM_SKILL_DIR}/scripts/demo-acceptance.py" run --driver sim/go2w/demo/run_motion.py \
+  --distance-m 2 --output delivery/demo-acceptance
+```
+
+离线冒烟检查驱动语法、任务收据和 JSON 判定的正反例。仿真入口保存每个驱动的标准输出、错误输出、退出码和独立原始帧。按用户的距离和容差传入 `--distance-m`、`--tolerance-m`，能力 ID 可用 `--forward-capability`、`--backward-capability` 覆盖。若驱动本身支持用不同距离调参，先按任务需求配置，再按相同值验收。审计已保存的帧用 `audit --forward PATH --backward PATH --distance-m N`。从失败报告选首个失败判据，保留旧运行目录。输出经 `tee` 时，调用器设置 `set -o pipefail` 以保留非零退出码。
+
 - 用当前 Bundle 的任务入口提交，沿用它配置的 ROS、overlay 和能力目录。在支持直接调用的 Profile 中，`check.py <capability_id> <params>` 验证单项能力，无参数会运行起卧和步态检查。
 - 记录 `mission_id`、节点事件和任务终态。等待超时且任务仍在运行时按 ID 取消，并核实该任务已进入终态再提交下一轮。短任务遥测缺帧时按同一 ID 核对执行器日志。
 - `StandDog` 和 `SitDog` 的 SUCCESS 表示请求被接受。确认实际起卧时看机身姿态及稳定性。导航验收记录起止位姿、实际经过的航点、切点速度和结束速度。起卧衔接改动用同一个实例覆盖「卧下 → 起身 → 导航」。

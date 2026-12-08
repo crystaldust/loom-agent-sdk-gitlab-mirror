@@ -12,6 +12,17 @@ def angle_delta(a, b):
     return abs(math.remainder(a - b, 2 * math.pi))
 
 
+def with_position_speed(samples):
+    """Preserve reported speed and cross-check it against consecutive planar poses."""
+    checked = []
+    for i, sample in enumerate(samples):
+        speed = sample["speed"]
+        if i and (elapsed := sample["t"] - samples[i - 1]["t"]) > 0:
+            speed = max(speed, planar_distance(samples[i - 1], sample) / elapsed)
+        checked.append({**sample, "speed": speed})
+    return checked
+
+
 def complete_window(samples, seconds):
     if not samples:
         return []

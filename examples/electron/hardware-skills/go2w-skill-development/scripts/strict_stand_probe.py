@@ -47,7 +47,7 @@ def valid_samples(samples):
                                       for k in ("t", "x", "y", "yaw", "speed"))
 
 
-def verify_probe(trace):
+def verify_probe(trace, *, direction=1, distance_range=(0.60, 0.90), signed_distance=False):
     request, response, samples = (trace[key] for key in ("request", "response", "samples"))
     start = trace["submit_t"]
     terminal = trace["terminal"]
@@ -72,13 +72,15 @@ def verify_probe(trace):
     a, b = before[-1], during[-1]
     dx, dy = b["x"] - a["x"], b["y"] - a["y"]
     displacement = math.hypot(dx, dy)
+    projected = dx * math.cos(a["yaw"]) + dy * math.sin(a["yaw"])
     lateral = abs(-dx * math.sin(a["yaw"]) + dy * math.cos(a["yaw"]))
     yaw = angle_delta(b["yaw"], a["yaw"])
-    checks.update(displacement=0.60 <= displacement <= 0.90,
-                  forward=dx * math.cos(a["yaw"]) + dy * math.sin(a["yaw"]) > 0,
+    distance = direction * projected if signed_distance else displacement
+    checks.update(displacement=distance_range[0] <= distance <= distance_range[1],
                   lateral=lateral <= 0.05, yaw=yaw <= 0.10)
+    checks["forward" if direction == 1 else "backward"] = direction * projected > 0
     return {"checks": checks, "mission_id": request["mission_id"], "start": a, "end": b,
-            "displacement_m": displacement, "lateral_m": lateral, "yaw_error_rad": yaw,
+            "displacement_m": displacement, "projected_m": projected, "lateral_m": lateral, "yaw_error_rad": yaw,
             "terminal_low_speed_s": stopped_tail(during)}
 
 

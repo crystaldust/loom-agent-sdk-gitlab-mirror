@@ -9,9 +9,9 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 
 1. 首次接手时，有元 SKILL 就读它的[理解项目规范](../hardware-skill-development-loop/references/understand-qywx-project.md)，再确认 Product、Profile 和生效链。按当前 Profile 确认工作副本、目标实例与执行器。续跑先读取进度记录，再检查记录中的插件、用例和证据。排查异常时先保留任务 ID、日志和遥测。
 2. 从同类能力和已注册节点确定行为树及输入契约。同步 XML、能力清单及项目使用的参数 schema。新增节点时用目标容器里的头文件和 overlay 编译，并核对执行器实际加载的共享库。
-3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。ROS 话题有发布者还需确认收到新鲜样本。动作控制先做开阔地短程探针，通过后再组合障碍和路径。
+3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。运动验收前测当前 RTF 和连续站稳窗口，按[时钟及停稳预检](references/simulation.md#时钟及停稳预检)处理固定墙钟等待。动作控制先做开阔地短程探针，通过后再组合障碍和路径。
 4. 同时检查执行器终态和真实动作。前探的停稳以终态前连续的原始机身线速度为准。缺目标的静止观察期间不发送主动位置保持指令。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
-5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。
+5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。每轮含参数调整都按元 SKILL 的[回灌约定](../hardware-skill-development-loop/references/skill-iteration.md#验收后的经验回灌)追加工作区 NOTES。
 
 站立前探 Bundle 带有 `sim/go2w/acceptance/matrix.json` 时，从同目录 README 进入。开发先运行 `bash sim/go2w/acceptance/run-stand-probe.sh implementation`，再用同入口的 `suite` 逐项验收并存进度。独立复测直接用 `suite --fresh`，执行相同矩阵并生成新证据。命令输出含 ROS 环境、就绪、复位、动作及采样计时。
 
@@ -23,7 +23,8 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 
 用当前 Profile 的 ROS 与执行器 overlay。这些命令以 `${LOOM_SKILL_DIR}` 指向的只读 Skill 目录运行，输出写入当前 Bundle。
 
-- **启动后预检**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/preflight.py"`。低姿态控制加 `--require-3d --require-joints`。新增能力后加 `--capability <id>`。导航任务加 `--nav2`。按 JSON 中的失败项定位世界、话题或服务。
+- **启动后预检**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/preflight.py"`。平移演示用 `--motion` 测 RTF 并观察连续低速，已知当前 XML 的固定停稳等待时传 `--stop-wall-s`。低姿态控制加 `--require-3d --require-joints`。用 `--capability <id>` 核对能力，可重复。导航任务加 `--nav2`。按 JSON 中的失败项定位世界、话题或服务。
+- **距离调整与双向验收**。复用[演示验收入口](references/simulation.md#距离调整与双向验收)做离线冒烟和 Gazebo 正反向实测，按任务 ID 保存独立帧和执行器终态。
 - **构建并核实插件**。运行 `bash "${LOOM_SKILL_DIR}/scripts/build-plugin.sh" build <源码目录> <构建目录> <插件目录> <库名.so>`，目录均在当前工作区。将仿真执行器的 `bt_plugin_dir` 指向该插件目录，经托管入口重启后运行同一脚本的 `verify <插件目录> <库名.so> <执行器日志>`。套接字客户端临时导出的变量不会传给已经运行的托管进程。
 - **提交并验证新动作**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/verify-motion.py" --capability <id> --params '<JSON>' --output <报告.json>`。开阔地选短行程，带洞口时附加 `--world-sdf <实际加载的SDF> --roof <model/link/collision>`。可显式用 `--place X Y Z YAW` 摆位。读 `checks` 定位首个失败阶段，用同一配置复测。
 - **批量仿真验收**。在当前 Bundle 启动仿真并加载新插件后，运行 `python3 "${LOOM_SKILL_DIR}/scripts/verify-suite.py" --workspace "$PWD" --matrix "${LOOM_SKILL_DIR}/assets/crawl-acceptance.json"`。同场景回归沿用已有矩阵及节点判据。其他场景使用匹配的矩阵和 Profile 路径。脚本记录期望、真实终态、执行器日志、双时钟和实测关节轨迹。

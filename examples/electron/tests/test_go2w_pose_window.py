@@ -1,5 +1,6 @@
 """Regression tests for timestamped GO2-W acceptance sampling."""
 
+import json
 import math
 from pathlib import Path
 import sys
@@ -76,6 +77,25 @@ class StrictStandProbeTest(unittest.TestCase):
         checks = verify_rejection(trace)["checks"]
         self.assertFalse(checks["stationary"])
         self.assertFalse(checks["no_wheel_motion_request"])
+
+
+class DemoAcceptanceTest(unittest.TestCase):
+    def test_offline_checks_both_directions_and_keeps_driver_failure(self):
+        script = Path(sys.path[0]) / "demo-acceptance.py"
+        result = subprocess.run([sys.executable, "-B", str(script), "smoke"],
+                                capture_output=True, text=True, check=True)
+        report = json.loads(result.stdout)
+        self.assertTrue(all(report["checks"].values()), report)
+
+    def test_detects_old_flush_error_before_running_ros(self):
+        script = Path(sys.path[0]) / "demo-acceptance.py"
+        with tempfile.TemporaryDirectory() as test_dir:
+            driver = Path(test_dir) / "demo.py"
+            driver.write_text("import json\nprint(json.dumps({}, flush=True))\n")
+            result = subprocess.run([sys.executable, "-B", str(script), "smoke", "--driver", str(driver)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("flush on print()", json.loads(result.stdout)["error"])
 
 
 class PluginReceiptTest(unittest.TestCase):
