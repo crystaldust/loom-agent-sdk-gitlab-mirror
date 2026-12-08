@@ -102,3 +102,19 @@ cmake --build "$plugin_build"
 ```
 
 如果 CMake 报 `Threads` 探测失败，先看实际编译器错误。通过 ccache 构建时确认缓存目录可写，或在临时容器关闭 ccache 并换新的构建目录。
+
+
+## 构建和就绪回执
+
+用当前 Profile 的 ROS 及执行器 overlay 构建。运行 `GO2W_BUILD_QUIET=1 bash "${LOOM_SKILL_DIR}/scripts/build-plugin.sh" build <源码目录> <构建目录> <插件目录> <库名.so>`。构建回执保留配置和编译日志、真实退出码及首条错误。产物记录路径、更新时间和 SHA-256。首次编译用 `exit_code=0` 且 `artifact.rebuilt=true` 的回执。增量构建可以复用未变化的产物，前提是回执与同一工作副本和构建目标匹配。
+
+配置托管执行器的 `bt_plugin_dir` 和项目世界后，运行以下入口取得就绪回执。托管实例已启动且输入仍匹配时只用 `--ready`。需要应用新世界、能力配置或插件时，加 `--restart` 才会重启该 Bundle 自己的托管仿真。
+
+```bash
+python3 "${LOOM_SKILL_DIR}/scripts/verify-suite.py" \
+  --workspace "$PWD" --matrix sim/go2w/acceptance/crawl-acceptance.json --ready --restart
+```
+
+回执在 `delivery/acceptance/readiness-receipt.json`。它记录 overlay、真实站稳和 RTF、三维机身里程计、关节、能力枚举、当前执行器启动日志、加载结果及世界、能力、插件指纹。自定义 Profile 用 `--setup`、`--supervisor`、`--world-sdf`、`--executor-log`、`--capabilities-dir` 等传实际值。保持当前 Bundle、世界、能力和插件一致，按失败检查项继续取证。
+
+开阔地短程冒烟通过后直接按项目矩阵运行。首个带顶板正例用矩阵的摆位、实发参数和完整判据记录证据。它失败时批量入口停在该用例，保留轨迹和终态。修复后按指纹决定续跑或打开新的证据目录。
