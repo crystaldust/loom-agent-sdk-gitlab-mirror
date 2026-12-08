@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.etree import ElementTree
 
 from resume_record import in_workspace, lock_record, read_record, utc_now, write_record
 
@@ -79,13 +80,15 @@ def evidence_command(command, log, env, timeout):
                               timeout=timeout).returncode
 
 
-def preflight(args, matrix, folder, env):
+def preflight(args, matrix, folder, env, *, motion=False):
     command = [sys.executable, str(HERE / "preflight.py"), "--world", args.world,
                "--namespace", args.namespace, "--agent-id", args.agent_id,
                "--odom", args.odom, "--joints", args.joints, "--require-3d", "--require-joints",
                "--capability", matrix["capability"], "--timeout", "45"]
     if args.nav2:
         command.append("--nav2")
+    if motion:
+        command.append("--motion")
     result = evidence_command(command, folder / "preflight.log", env, 55)
     if result:
         raise RuntimeError(f"Preflight failed; see {folder / 'preflight.log'}")
@@ -239,17 +242,67 @@ def run(args, matrix):
     output = in_workspace(workspace, args.output)
     checkpoint = output / "progress.json"
     with lock_record(checkpoint):
+        if args.ready:
+            return ready_receipt(args, matrix, workspace, output)
         return run_suite(args, matrix, workspace, output, checkpoint)
+
+
+def input_fingerprint(args, workspace):
+    return {"matrix_sha256": digest(args.matrix), "plugin_sha256": digest(args.plugin),
+            "world_sha256": digest(args.world_sdf),
+            "capabilities_sha256": digest_capabilities(args.capabilities_dir), "workspace": str(workspace),
+            "partition": args.partition, "world": args.world, "namespace": args.namespace,
+            "agent_id": args.agent_id, "model": args.model, "odom": args.odom, "joints": args.joints}
+
+
+def ready_receipt(args, matrix, workspace, output):
+    started = time.monotonic()
+    receipt = {"ready": False, "stage": "overlay", "overlays": list(args.setup or DEFAULT_SETUP)}
+    try:
+        env = overlay_environment(receipt["overlays"], args.partition)
+        if args.restart:
+            receipt["stage"] = "restart"
+            restart(args, output, env)
+        receipt["stage"] = "preflight"
+        preflight(args, matrix, output, env, motion=True)
+        receipt["stage"] = "fingerprint"
+        executor = Path(args.executor_log)
+        with executor.open(errors="replace") as log:
+            startup = None
+            for line in log:
+                if "Agent executor ready" in line:
+                    startup = line.strip()
+        if startup is None:
+            raise ValueError("Missing active executor startup")
+        startup = re.sub(r"\x1b\[[0-9;]*m", "", startup)
+        active_dir = re.search(r"capabilities_dir=(.+)$", startup)
+        if active_dir and Path(active_dir[1].strip()).resolve() != Path(args.capabilities_dir).resolve():
+            raise ValueError(f"Executor capabilities directory differs: {active_dir[1]}")
+        world = ElementTree.parse(args.world_sdf)
+        receipt.update(
+            fingerprint=input_fingerprint(args, workspace),
+            world_sdf=str(Path(args.world_sdf).resolve()),
+            physics_step_s=world.findtext(".//physics/max_step_size"),
+            executor_startup=startup,
+            executor_log=str(executor),
+            checks=json.loads((output / "preflight.log").read_text()),
+            plugin_load=(output / "plugin-load.log").read_text().strip(),
+            ready=True, stage="ready",
+        )
+    except (OSError, RuntimeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError) as error:
+        receipt["error"] = str(error)
+    receipt["wall_s"] = round(time.monotonic() - started, 3)
+    path = output / "readiness-receipt.json"
+    write_record(path, receipt)
+    print(json.dumps({"receipt": str(path), "ready": receipt["ready"], "stage": receipt["stage"],
+                      "error": receipt.get("error")}, ensure_ascii=False), flush=True)
+    return 0 if receipt["ready"] else 1
 
 
 def run_suite(args, matrix, workspace, output, checkpoint):
     progress = read_record(checkpoint)
     plan = [case["name"] for case in matrix["cases"]]
-    fingerprint = {"matrix_sha256": digest(args.matrix), "plugin_sha256": digest(args.plugin),
-                   "world_sha256": digest(args.world_sdf),
-                   "capabilities_sha256": digest_capabilities(args.capabilities_dir), "workspace": str(workspace),
-                   "partition": args.partition, "world": args.world, "namespace": args.namespace,
-                   "agent_id": args.agent_id, "model": args.model, "odom": args.odom, "joints": args.joints}
+    fingerprint = input_fingerprint(args, workspace)
     prior = progress.get("fingerprint")
     if prior and (not args.resume or prior != fingerprint):
         raise ValueError("Use --resume only for the same Bundle, cases, fixture and plugin SHA-256; otherwise use a new output folder")
@@ -300,7 +353,10 @@ def run_suite(args, matrix, workspace, output, checkpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, required=True)
-    parser.add_argument("--plan", action="store_true", help="Validate and print case names without starting a trial")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="Validate and print case names without starting a trial")
+    mode.add_argument("--ready", action="store_true", help="Write a runtime readiness receipt without issuing a task")
+    parser.add_argument("--restart", action="store_true", help="With --ready, restart this Bundle's managed simulator first")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output", default="delivery/acceptance")
     parser.add_argument("--world-sdf", default="/tmp/go2w-sim/world.sdf")
@@ -319,6 +375,10 @@ def main():
     parser.add_argument("--nav2", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.restart and not args.ready:
+        parser.error("--restart requires --ready")
+    if args.resume and args.ready:
+        parser.error("--resume applies to the acceptance matrix")
     args.odom = args.odom or f"{args.namespace}/gazebo/odom"
     args.joints = args.joints or f"{args.namespace}/joint_states"
     try:

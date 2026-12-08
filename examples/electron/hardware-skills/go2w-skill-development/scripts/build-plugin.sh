@@ -9,7 +9,9 @@ Usage:
   build-plugin.sh verify <plugin-dir> <library.so> <executor-log>
 
 Source the same ROS and executor overlays that the simulator uses first.
-Use an out-of-tree build directory. Executor loading is checked separately
+Use an out-of-tree build directory. Set GO2W_BUILD_QUIET=1 for a compact
+result and full logs on disk. Each attempt writes a receipt in build-dir/receipts.
+Executor loading is checked separately
 after the simulator has started with bt_plugin_dir pointing to plugin-dir.
 EOF
 }
@@ -21,10 +23,14 @@ case ${1:-} in
     *) usage >&2; exit 2 ;;
 esac
 
+resolve_path() {
+    python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[2]).resolve(strict=sys.argv[1] == "existing"))' "$@"
+}
+
 if [[ $1 == build ]]; then
-    source_dir=$(realpath -e -- "$2")
-    build_dir=$(realpath -m -- "$3")
-    plugin_dir=$(realpath -m -- "$4")
+    source_dir=$(resolve_path existing "$2")
+    build_dir=$(resolve_path optional "$3")
+    plugin_dir=$(resolve_path optional "$4")
     library=$5
 else
     plugin_dir=$(cd -- "$2" && pwd -P)
@@ -35,7 +41,7 @@ fi
 plugin="$plugin_dir/$library"
 
 if [[ $1 == build ]]; then
-    workspace=$(realpath -e -- "${QYWX_WORKSPACE:-$PWD}")
+    workspace=$(resolve_path existing "${QYWX_WORKSPACE:-$PWD}")
     for directory in "$source_dir" "$build_dir" "$plugin_dir"; do
         case "$directory/" in
             "$workspace/"*) ;;
@@ -47,10 +53,34 @@ if [[ $1 == build ]]; then
     [[ -w $build_dir && -w $plugin_dir ]] || { echo 'Build and plugin directories must be writable.' >&2; exit 2; }
     # A root-owned ccache directory can make CMake's compiler/Threads probe fail.
     export CCACHE_DISABLE=${CCACHE_DISABLE:-1}
-    cmake -S "$source_dir" -B "$build_dir" "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$plugin_dir" 2>&1 |
-        tee "$build_dir/configure.log"
-    cmake --build "$build_dir" --parallel "${GO2W_BUILD_JOBS:-2}" 2>&1 | tee "$build_dir/build.log"
-    [[ -s $plugin ]] || { echo "Build output missing: $plugin" >&2; exit 1; }
+    run_logged() {
+        local log=$1
+        local -a codes
+        shift
+        if [[ ${GO2W_BUILD_QUIET:-0} == 1 ]]; then
+            "$@" > "$log" 2>&1
+        else
+            "$@" 2>&1 | tee "$log"
+            codes=("${PIPESTATUS[@]}")
+            if (( codes[0] )); then return "${codes[0]}"; fi
+            return "${codes[1]}"
+        fi
+    }
+
+    started=$(python3 -c 'import time; print(time.time_ns())')
+    attempt="$build_dir/receipts/$started"
+    mkdir -p -- "$attempt"
+    stage=configure
+    code=0
+    run_logged "$attempt/configure.log" cmake -S "$source_dir" -B "$build_dir" \
+        "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$plugin_dir" || code=$?
+    cp -- "$attempt/configure.log" "$build_dir/configure.log"
+    if (( code == 0 )); then
+        stage=build
+        run_logged "$attempt/build.log" cmake --build "$build_dir" --parallel "${GO2W_BUILD_JOBS:-2}" || code=$?
+        cp -- "$attempt/build.log" "$build_dir/build.log"
+    fi
+    python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/build_receipt.py" "$attempt" "$plugin" "$started" "$stage" "$code"
     printf 'Built %s\nConfigure the simulator executor with bt_plugin_dir=%s, restart, then verify.\n' "$plugin" "$plugin_dir"
 else
     [[ -s $plugin && -r $executor_log ]] || { echo 'Missing plugin or active executor log.' >&2; exit 1; }
