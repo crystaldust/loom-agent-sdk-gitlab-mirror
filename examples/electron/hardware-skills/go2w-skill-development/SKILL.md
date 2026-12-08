@@ -1,9 +1,11 @@
 ---
 name: go2w-skill-development
-description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗模组技能（capability）。用于编写行为树、扩展仿真动作，以及在 Gazebo 和 Nav2 中验收起卧、低姿态通行、导航和巡逻。
+description: 开发、调整、排查或验收 QYWX GO2-W 机器狗的模组技能，如起卧、匍匐、导航和巡逻。开工先用 Skill 工具调用本平台 SKILL 和模组技能开发元 SKILL，再查行为树、构建插件和跑 Gazebo。
 ---
 
 # 开发 GO2-W 模组技能
+
+在首次项目调查前，若当前会话尚未调用元 SKILL，立即用 `Skill` 工具调用 `hardware-skill-development-loop`。它负责调度开发与交付。若技能列表缺失该项，记录缺口后使用本平台流程。
 
 ## 工作流程
 
@@ -11,7 +13,8 @@ description: 在 Loom 的 QYWX GO2-W 项目中开发、修改或排查机器狗�
 2. 从同类能力和已注册节点确定行为树及输入契约。同步 XML、能力清单及项目使用的参数 schema。新增节点时用目标容器里的头文件和 overlay 编译，并核对执行器实际加载的共享库。
 3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。运动验收前测当前 RTF 和连续站稳窗口，按[时钟及停稳预检](references/simulation.md#时钟及停稳预检)处理固定墙钟等待。动作控制先做开阔地短程探针，通过后再组合障碍和路径。
 4. 同时检查执行器终态和真实动作。前探的停稳以终态前连续的原始机身线速度为准。缺目标的静止观察期间不发送主动位置保持指令。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
-5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。每轮含参数调整都按元 SKILL 的[回灌约定](../hardware-skill-development-loop/references/skill-iteration.md#验收后的经验回灌)追加工作区 NOTES。
+5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。
+6. 交付前按元 SKILL 的[回灌约定](../hardware-skill-development-loop/references/skill-iteration.md#验收后的经验回灌)写 NOTES，逐行检查能力、平台和元 SKILL。仅在当前世界验证的摆位、顶板尺寸、增益和步长放入能力证据。平台候选收录能用于其他 GO2-W 能力的排查或验收方法，并说明适用条件。首次通过的新能力交付能力 SKILL 候选和同矩阵复测入口。
 
 站立前探 Bundle 带有 `sim/go2w/acceptance/matrix.json` 时，从同目录 README 进入。开发先运行 `bash sim/go2w/acceptance/run-stand-probe.sh implementation`，再用同入口的 `suite` 逐项验收并存进度。独立复测直接用 `suite --fresh`，执行相同矩阵并生成新证据。命令输出含 ROS 环境、就绪、复位、动作及采样计时。
 
