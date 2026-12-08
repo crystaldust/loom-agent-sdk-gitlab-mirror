@@ -1,15 +1,15 @@
 ---
 name: go2w-skill-development
-description: 开发、调整、排查或验收 QYWX GO2-W 机器狗的模组技能，如起卧、匍匐、导航和巡逻。开工先用 Skill 工具调用本平台 SKILL 和模组技能开发元 SKILL，再查行为树、构建插件和跑 Gazebo。
+description: 开发或复测 QYWX GO2-W 机器狗的模组技能。开工先调用 hardware-skill-development-loop，再调用本平台 SKILL。提供行为树、插件构建、仿真预检和 Gazebo 验收方法。
 ---
 
 # 开发 GO2-W 模组技能
 
-在首次项目调查前，若当前会话尚未调用元 SKILL，立即用 `Skill` 工具调用 `hardware-skill-development-loop`。它负责调度开发与交付。若技能列表缺失该项，记录缺口后使用本平台流程。
+模组技能开发必须先调用 `hardware-skill-development-loop`。若本平台 SKILL 已先被调用，下一项工具调用立即用 `Skill` 补调元 SKILL，之后再查项目。已进入模组技能开发流程且技能列表缺少元 SKILL 时，报告 `skillsDirs` 配置缺口，将开发标为待开始。
 
 ## 工作流程
 
-1. 首次接手时，有元 SKILL 就读它的[理解项目规范](../hardware-skill-development-loop/references/understand-qywx-project.md)，再确认 Product、Profile 和生效链。按当前 Profile 确认工作副本、目标实例与执行器。续跑先读取进度记录，再检查记录中的插件、用例和证据。排查异常时先保留任务 ID、日志和遥测。
+1. 完成开工调用后读元 SKILL 的[理解项目规范](../hardware-skill-development-loop/references/understand-qywx-project.md)，再确认 Product、Profile 和生效链。按当前 Profile 确认工作副本、目标实例与执行器。续跑先读取进度记录，再检查记录中的插件、用例和证据。排查异常时先保留任务 ID、日志和遥测。
 2. 从同类能力和已注册节点确定行为树及输入契约。同步 XML、能力清单及项目使用的参数 schema。新增节点时用目标容器里的头文件和 overlay 编译，并核对执行器实际加载的共享库。
 3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。运动验收前测当前 RTF 和连续站稳窗口，按[时钟及停稳预检](references/simulation.md#时钟及停稳预检)处理固定墙钟等待。动作控制先做开阔地短程探针，通过后再组合障碍和路径。
 4. 同时检查执行器终态和真实动作。前探的停稳以终态前连续的原始机身线速度为准。缺目标的静止观察期间不发送主动位置保持指令。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
