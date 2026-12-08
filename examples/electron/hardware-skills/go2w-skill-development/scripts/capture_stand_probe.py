@@ -30,22 +30,23 @@ TERMINALS = {"succeeded", "failed", "cancelled", "canceled", "aborted"}
 
 
 class Capture(Node):
-    def __init__(self):
+    def __init__(self, agent=AGENT):
         super().__init__("loom_host_stand_probe_" + uuid4().hex[:8])
+        self.agent = agent
         self.clock = None
         self.mode = None
         self.samples = []
         self.states = []
         self.commands = []
         self.create_subscription(Clock, "/clock", self.on_clock, qos_profile_sensor_data)
-        self.create_subscription(Odometry, f"/{AGENT}/gazebo/odom", self.on_odom, qos_profile_sensor_data)
-        self.create_subscription(SportModeState, f"/{AGENT}/sport/state", self.on_mode, qos_profile_sensor_data)
-        self.create_subscription(Twist, f"/{AGENT}/gazebo/wheel_cmd", self.on_command, qos_profile_sensor_data)
-        self.create_subscription(AgentState, f"/agent/{AGENT}/agent_state", self.on_state,
+        self.create_subscription(Odometry, f"/{agent}/gazebo/odom", self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(SportModeState, f"/{agent}/sport/state", self.on_mode, qos_profile_sensor_data)
+        self.create_subscription(Twist, f"/{agent}/gazebo/wheel_cmd", self.on_command, qos_profile_sensor_data)
+        self.create_subscription(AgentState, f"/agent/{agent}/agent_state", self.on_state,
                                  QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.execute = self.create_client(ExecuteTask, f"/agent/{AGENT}/execute_task")
-        self.cancel = self.create_client(CancelTask, f"/agent/{AGENT}/cancel_task")
-        self.catalog = self.create_client(ListCapabilities, f"/agent/{AGENT}/list_capabilities")
+        self.execute = self.create_client(ExecuteTask, f"/agent/{agent}/execute_task")
+        self.cancel = self.create_client(CancelTask, f"/agent/{agent}/cancel_task")
+        self.catalog = self.create_client(ListCapabilities, f"/agent/{agent}/list_capabilities")
 
     def on_clock(self, msg):
         self.clock = stamp(msg.clock)
