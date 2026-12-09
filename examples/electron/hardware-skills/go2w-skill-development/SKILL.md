@@ -11,7 +11,7 @@ description: 开发或复测 QYWX GO2-W 机器狗的模组技能。开工先调�
 
 1. 完成开工调用后读元 SKILL 的[理解项目规范](../hardware-skill-development-loop/references/understand-qywx-project.md)，再确认 Product、Profile 和生效链。按当前 Profile 确认工作副本、目标实例与执行器。续跑先读取进度记录，再检查记录中的插件、用例和证据。排查异常时先保留任务 ID、日志和遥测。
 2. 从[项目自带示例](references/capabilities.md#按需求选择现有示例)选同类行为树和输入契约。同步 XML、能力清单及参数 schema。新增节点时沿用已验证的插件骨架，先在目标容器用当前 overlay 编译最小插件，再核对执行器实际加载的共享库和真实冒烟。
-3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。运动验收前测当前 RTF 和连续站稳窗口，按[时钟及停稳预检](references/simulation.md#时钟及停稳预检)处理固定墙钟等待。动作控制先做开阔地短程探针。已有带障碍正例矩阵时，由矩阵首个正例兼做障碍探针并直接留证。
+3. 用 Profile 的托管入口启停目标仿真，再跑预检。Gazebo 的 HOME 应可写，停机只操作托管仿真的进程。运动验收前测当前 RTF，确认连续低速和机身高度稳定，按[时钟及停稳预检](references/simulation.md#时钟及停稳预检)处理固定墙钟等待。动作控制先做开阔地短程探针。已有带障碍正例矩阵时，由矩阵首个正例兼做障碍探针并直接留证。
 4. 同时检查执行器终态和真实动作。前探的停稳以终态前连续的原始机身线速度为准。缺目标的静止观察期间不发送主动位置保持指令。低姿态任务要看实际降低、前行、净空，以及完全出洞并停稳后恢复起始站姿。批量动作验收用低开销里程计和关节反馈，另做材质取帧和图形回放。
 5. Gazebo 动作期限以有效仿真时间计算，数据新鲜度和断流后的退出以单调墙钟衡量。修改计时应覆盖时钟切换、回拨及冻结，并用实测任务确认停轮和失败终态。
 6. 交付前按元 SKILL 的[回灌约定](../hardware-skill-development-loop/references/skill-iteration.md#验收后的经验回灌)写 NOTES，逐行检查能力、平台和元 SKILL。仅在当前世界验证的摆位、顶板尺寸、增益和步长放入能力证据。平台候选收录能用于其他 GO2-W 能力的排查或验收方法，并说明适用条件。首次通过的新能力交付能力 SKILL 候选和同矩阵复测入口。
@@ -28,7 +28,7 @@ description: 开发或复测 QYWX GO2-W 机器狗的模组技能。开工先调�
 
 用当前 Profile 的 ROS 与执行器 overlay。这些命令以 `${LOOM_SKILL_DIR}` 指向的只读 Skill 目录运行，输出写入当前 Bundle。
 
-- **启动后预检**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/preflight.py"`。平移演示用 `--motion` 测 RTF 并观察连续低速，已知当前 XML 的固定停稳等待时传 `--stop-wall-s`。低姿态控制加 `--require-3d --require-joints`。用 `--capability <id>` 核对能力，可重复。导航任务加 `--nav2`。按 JSON 中的失败项定位世界、话题或服务。
+- **启动后预检**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/preflight.py"`。平移演示用 `--motion` 测 RTF 并核对连续低速和机身高度，已知当前 XML 的固定停稳等待时传 `--stop-wall-s`。低姿态控制加 `--require-3d --require-joints`。用 `--capability <id>` 核对能力，可重复。导航任务加 `--nav2`。按 JSON 中的失败项定位世界、话题或服务。
 - **距离调整与双向验收**。复用[演示验收入口](references/simulation.md#距离调整与双向验收)做离线冒烟和 Gazebo 正反向实测，按任务 ID 保存独立帧和执行器终态。
 - **构建并核实插件**。以 `GO2W_BUILD_QUIET=1` 运行 `bash "${LOOM_SKILL_DIR}/scripts/build-plugin.sh" build <源码目录> <构建目录> <插件目录> <库名.so>`，目录均在当前工作区。每次生成 `<构建目录>/receipts/<尝试>/receipt.json` 和完整日志。首次编译记录退出码 0 且本次生成的共享库。配置托管入口后，调用同一项目矩阵的 `verify-suite.py --ready` 取得就绪回执。需要切换到新世界、插件或能力配置时加 `--restart`。命令及输出见[构建和就绪入口](references/simulation.md#构建和就绪回执)。
 - **提交并验证新动作**。运行 `python3 "${LOOM_SKILL_DIR}/scripts/verify-motion.py" --capability <id> --params '<JSON>' --output <报告.json>`。开阔地选短行程，带洞口时附加 `--world-sdf <实际加载的SDF> --roof <model/link/collision>`。可显式用 `--place X Y Z YAW` 摆位。读 `checks` 定位首个失败阶段，用同一配置复测。

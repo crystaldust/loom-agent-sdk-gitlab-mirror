@@ -49,6 +49,8 @@ python3 "${LOOM_SKILL_DIR}/scripts/demo-acceptance.py" run --driver sim/go2w/dem
 - [插件构建](../scripts/build-plugin.sh)保留 `configure.log` 和 `build.log`。编译成功后通过工作区 launcher 把路径交给执行器，`verify` 使用当前启动日志核对成功载入指定库。共享库构建成功后，再用预检的 `--capability` 检查枚举。行为树 ID 要避开已注册的节点名。
 - [动作验收](../scripts/verify-motion.py)使用任务服务，并输出任务 ID、终态、带时间的采样和独立判据。基线必须静止且有三维机身里程计。顶板用标准 GO2-W 碰撞外廓和实际 SDF 的静态盒子评估，当前洞口验收假设从 `+x` 方向穿越。开阔地无需 `--roof`。用 `--min-drop`、`--min-advance`、`--max-stop-speed` 和 `--stop-window` 指定本次验收边界。每次试跑使用单独的 `--output` 路径。
 
+低顶板动作先用 `--motion --require-3d --require-joints`。就绪回执与带顶板矩阵入口均会检查连续低速和高度稳定。机身高度使用最近至少 3 秒仿真时间的连续站姿里程计，窗口内最高和最低相差至多 2.5 毫米。没有足够的新鲜样本或窗口断流时，`standing_height_stable` 为 false。在水平速度达标而高度仍变动时，先查站姿恢复和仿真参数，对照 `standing_height_span_m` 复测。在姿态稳定前保持停止提交动作。
+
 ### 批量验收与续跑
 
 从当前 Bundle 根目录运行。已经完成的单次验证无需重写为新的 Shell 流程。
