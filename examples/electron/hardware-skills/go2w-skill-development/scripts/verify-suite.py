@@ -311,7 +311,7 @@ def run_suite(args, matrix, workspace, output, checkpoint):
     write_record(checkpoint, progress)
 
     env = overlay_environment(args.setup or DEFAULT_SETUP, args.partition)
-    preflight(args, matrix, output, env)
+    preflight(args, matrix, output, env, motion=bool(matrix.get("roof")))
     for case in matrix["cases"]:
         name = case["name"]
         known = progress["cases"].get(name)
@@ -329,7 +329,7 @@ def run_suite(args, matrix, workspace, output, checkpoint):
         try:
             if case.get("restart_before"):
                 restart(args, folder, env)
-                preflight(args, matrix, folder, env)
+                preflight(args, matrix, folder, env, motion=bool(matrix.get("roof")))
             if (digest(args.plugin) != fingerprint["plugin_sha256"]
                     or digest(args.world_sdf) != fingerprint["world_sha256"]
                     or digest_capabilities(args.capabilities_dir) != fingerprint["capabilities_sha256"]):

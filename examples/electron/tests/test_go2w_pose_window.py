@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
                        "hardware-skills/go2w-skill-development/scripts"))
+from motion_readiness import motion_checks, motion_readiness
 from pose_window import angle_delta, complete_window, max_speed, pose_mean
 from strict_stand_probe import stopped_tail, verify_probe, verify_rejection
 
@@ -44,6 +45,28 @@ class PoseWindowTest(unittest.TestCase):
         samples = [sample(0.0, yaw=math.pi - 0.02), sample(1.0, yaw=-math.pi + 0.02)]
         self.assertAlmostEqual(angle_delta(pose_mean(samples)["yaw"], math.pi), 0.0)
         self.assertAlmostEqual(angle_delta(samples[0]["yaw"], samples[1]["yaw"]), 0.04)
+
+
+class MotionReadinessTest(unittest.TestCase):
+    def report(self, *, drift=0.0, drop=(), now=14.0):
+        poses = [{**sample(i / 20), "z": 0.31 + drift * i / 20,
+                  "mode": 1, "wall": 10 + i / 20, "speed": 0.0}
+                 for i in range(81) if i not in drop]
+        return motion_checks(motion_readiness([(now - 3, 1), (now, 4)], poses, now, None))
+
+    def test_blocks_slow_vertical_drift_when_horizontal_standing_passes(self):
+        checks = self.report(drift=0.001)
+        self.assertTrue(checks["standing_still"])
+        self.assertFalse(checks["standing_height_stable"])
+        self.assertTrue(all(self.report(drift=0.00001).values()))
+
+    def test_requires_a_full_continuous_fresh_height_window(self):
+        for drop in (range(25), range(38, 43)):
+            with self.subTest(drop=drop):
+                checks = self.report(drop=drop)
+                self.assertTrue(checks["standing_still"])
+                self.assertFalse(checks["standing_height_stable"])
+        self.assertFalse(self.report(now=16.0)["standing_height_stable"])
 
 
 class StrictStandProbeTest(unittest.TestCase):

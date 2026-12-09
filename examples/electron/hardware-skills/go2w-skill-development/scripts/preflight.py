@@ -17,24 +17,8 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import JointState, LaserScan
 from unitree_go.msg import SportModeState
 
-from pose_window import with_position_speed
+from motion_readiness import HEIGHT_WINDOW_S, motion_checks, motion_readiness
 from sim_support import gz_service, sample_pose, stamp, wait_for
-from strict_stand_probe import SETTLE_S, stopped_tail
-
-
-def motion_readiness(clocks, poses, now, stop_wall_s):
-    if len(clocks) >= 2:
-        elapsed = clocks[-1][0] - clocks[0][0]
-        rtf = (clocks[-1][1] - clocks[0][1]) / elapsed if elapsed >= 2 and now - clocks[-1][0] <= 1 else None
-    else:
-        elapsed, rtf = 0.0, None
-    quiet = stopped_tail(with_position_speed(poses)) if poses and now - poses[-1]["wall"] <= 1 else 0.0
-    estimated_wait = rtf * stop_wall_s if rtf is not None and stop_wall_s is not None else None
-    return {
-        "rtf": rtf, "clock_wall_s": elapsed, "standing_quiet_sim_s": quiet,
-        "stop_wall_s": stop_wall_s, "estimated_wait_sim_s": estimated_wait,
-        "stop_budget_warning": estimated_wait is not None and estimated_wait < SETTLE_S * 1.5,
-    }
 
 
 def check(node, args):
@@ -52,7 +36,7 @@ def check(node, args):
     messages = {}
     stamps = defaultdict(set)
     clocks = deque(maxlen=1600)
-    poses = deque(maxlen=120)
+    poses = deque()
     sport_received = None
 
     def receive(key, msg):
@@ -84,6 +68,8 @@ def check(node, args):
                         poses.clear()
                     if not poses or pose["t"] > poses[-1]["t"]:
                         poses.append({**pose, "wall": now, "mode": mode})
+                        while len(poses) > 2 and pose["t"] - poses[1]["t"] >= HEIGHT_WINDOW_S:
+                            poses.popleft()
 
     for key, (topic, cls) in names.items():
         node.create_subscription(cls, topic, lambda msg, k=key: receive(k, msg),
@@ -167,7 +153,7 @@ def check(node, args):
         if not args.motion:
             return True
         motion = motion_readiness(clocks, poses, time.monotonic(), args.stop_wall_s)
-        return motion["rtf"] is not None and motion["rtf"] > 0 and motion["standing_quiet_sim_s"] + 1e-9 >= SETTLE_S
+        return all(motion_checks(motion).values())
 
     wait_for(node, ready, args.timeout)
     checks, odom, joint_count, sport = data()
@@ -187,8 +173,7 @@ def check(node, args):
         report["nav2_state"] = nav_state
     if args.motion:
         motion = motion_readiness(clocks, poses, time.monotonic(), args.stop_wall_s)
-        checks["rtf_measured"] = motion["rtf"] is not None and motion["rtf"] > 0
-        checks["standing_still"] = motion["standing_quiet_sim_s"] + 1e-9 >= SETTLE_S
+        checks.update(motion_checks(motion))
         report["motion"] = motion
     report["ready"] = all(checks.values())
     return report
