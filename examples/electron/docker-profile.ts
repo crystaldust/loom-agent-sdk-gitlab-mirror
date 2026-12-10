@@ -14,6 +14,7 @@ const profileSchema = z.object({
   executionTarget: z.object({
     kind: z.literal('docker'),
     containerId: text,
+    user: text.optional(),
     workspaceId: text.optional(),
     workingDirectory: containerPath.optional(),
     setupScript: containerPath.optional(),

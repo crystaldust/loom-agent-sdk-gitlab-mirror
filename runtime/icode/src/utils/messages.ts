@@ -151,6 +151,7 @@ import { getCurrentProjectConfig } from './config.js'
 import { logAntError, logForDebugging } from './debug.js'
 import { stripIdeContextTags } from './displayTags.js'
 import { hasEmbeddedSearchTools } from './embeddedTools.js'
+import { PDF_AT_MENTION_INLINE_THRESHOLD, PDF_MAX_PAGES_PER_READ } from '../constants/apiLimits.js'
 import { formatFileSize } from './format.js'
 import { validateImagesForAPI } from './imageValidation.js'
 import { safeParseJSON } from './json.js'
@@ -3618,14 +3619,14 @@ Read the team config to discover your teammates' names. Check the task list peri
       ])
     }
     case 'pdf_reference': {
+      const { filename, pageCount, fileSize } = attachment
+      const pages = pageCount == null ? '' : `${pageCount} pages, `
+      const instruction = pageCount != null && pageCount > PDF_AT_MENTION_INLINE_THRESHOLD
+        ? `Use ${FILE_READ_TOOL_NAME} with the pages parameter (e.g., pages: "1-5", pdf_mode: "text" for text or "image" for visuals, maximum ${PDF_MAX_PAGES_PER_READ} pages per request).`
+        : `Use ${FILE_READ_TOOL_NAME} to read the document or request specific pages.`
       return wrapMessagesInSystemReminder([
         createUserMessage({
-          content:
-            `PDF file: ${attachment.filename} (${attachment.pageCount} pages, ${formatFileSize(attachment.fileSize)}). ` +
-            `This PDF is too large to read all at once. You MUST use the ${FILE_READ_TOOL_NAME} tool with the pages parameter ` +
-            `to read specific page ranges (e.g., pages: "1-5"). Do NOT call ${FILE_READ_TOOL_NAME} without the pages parameter ` +
-            `or it will fail. Start by reading the first few pages to understand the structure, then read more as needed. ` +
-            `Maximum 20 pages per request.`,
+          content: `Referenced PDF: ${filename} (${pages}${formatFileSize(fileSize)}). This reference contains no document content. ${instruction}`,
           isMeta: true,
         }),
       ])

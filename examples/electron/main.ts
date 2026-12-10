@@ -27,6 +27,7 @@ import {
   type SkillsStatus,
 } from '@loom/agent-sdk'
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
+import { checkPdfUpload, pdfSmokeReply } from './pdf-smoke'
 import { checkSkillsDemo } from './skills-smoke'
 import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
@@ -43,6 +44,8 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
+import { pinDockerTarget } from './docker-pdf'
+import { discardPdfOnFailure, preparePdfReference, selectPdf, type SelectedPdf } from './pdf-attachment'
 import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
 import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
@@ -114,6 +117,8 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   session: AgentSession
   sessionInstanceId: string
   workspaceRoot: string
+  pdfTarget?: DockerExecutionTarget
+  selectedPdf?: SelectedPdf
   history: Map<string, ChatRecord>
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
@@ -380,6 +385,19 @@ async function ensureMockSseServer(): Promise<string> {
             usage: { input_tokens: 42, output_tokens: 1 },
           },
         })
+        const pdfReply = smokeDirectory && pdfSmokeReply(messages)
+        if (pdfReply) {
+          if (pdfReply.input) {
+            sendToolUse(0, pdfReply.id, 'Read', pdfReply.input)
+            finish('tool_use')
+          } else {
+            sendEvt('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+            sendTextDelta(pdfReply.text)
+            sendEvt('content_block_stop', { index: 0 })
+            finish('end_turn')
+          }
+          return
+        }
         const thinkingReadResult = blocks?.find(block => block.type === 'tool_result' && block.tool_use_id === smokeThinkingTool)
         if (smokeDirectory && (textPreview === smokeThinkingPrompt || thinkingReadResult)) {
           const sendThinkingDelta = (text: string, index = 0) => sendEvt('content_block_delta', {
@@ -998,8 +1016,11 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   }
   const effectiveSkillsDirs = skillsDirs?.map(sessionToolPath)
   const effectiveKnowledgeDir = domainKnowledgeDir && sessionToolPath(domainKnowledgeDir)
+  const { executionTarget } = targetOptions()
+  const pinnedTarget = executionTarget && await pinDockerTarget(executionTarget, startupShutdown.signal)
+  const sessionTarget = pinnedTarget ? { executionTarget: pinnedTarget } : {}
   const initialSkills = effectiveSkillsDirs
-    ? await listSkills({ skillsDirs: effectiveSkillsDirs, ...targetOptions(), signal: startupShutdown.signal })
+    ? await listSkills({ skillsDirs: effectiveSkillsDirs, ...sessionTarget, signal: startupShutdown.signal })
     : undefined
   const drawingEnabled = scene === 'drawing' || (scene === 'assistant'
     && initialSkills?.skills.some(skill => skill.name === APP_DESIGN_SKILL))
@@ -1027,7 +1048,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     const options: SessionOptions = {
       workspaceRoot: sessionToolPath(workspaceRoot),
       outputDir: scene === 'assistant' ? drawingWorkspace?.directory : dockerProfile?.outputDir,
-      ...targetOptions(),
+      ...sessionTarget,
       domainKnowledgeDir: effectiveKnowledgeDir,
       skillsDirs: effectiveSkillsDirs,
       instructions: [
@@ -1117,7 +1138,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
-      workspaceRoot: options.workspaceRoot, allowedHostActions: knowledge.allowedHostActions, projectDesign, drawingWorkspace,
+      workspaceRoot: options.workspaceRoot, pdfTarget: pinnedTarget, allowedHostActions: knowledge.allowedHostActions, projectDesign, drawingWorkspace,
       knowledgeDir: !dockerProfile ? effectiveKnowledgeDir : undefined,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
@@ -1439,9 +1460,41 @@ function registerIpc(): void {
     return previewDemoAction(action.data, userId)
   })
 
-  ipcMain.handle('agent:send', async (evt, input: unknown) => {
+  ipcMain.handle('agent:selectPdf', async (evt, instanceId: unknown) => {
     assertTrustedIpcSender(evt)
-    return runWithBudget(readRunInput(input), (session, runInput) => session.send(runInput))
+    const chat = liveChat
+    if (!chat || instanceId !== chat.sessionInstanceId) throw new Error('会话已变化')
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择 PDF 附件', filters: [{ name: 'PDF 文档', extensions: ['pdf'] }], properties: ['openFile'],
+    })
+    if (result.canceled || !result.filePaths.length) return null
+    const pdf = await selectPdf(result.filePaths[0])
+    if (liveChat !== chat || manager.getSession() !== chat.session) throw new Error('会话已变化')
+    chat.selectedPdf = pdf
+    return { id: pdf.id, name: pdf.name }
+  })
+
+  ipcMain.handle('agent:removePdf', (evt, id: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (liveChat?.selectedPdf && liveChat.selectedPdf.id === id) delete liveChat.selectedPdf
+  })
+
+  ipcMain.handle('agent:send', async (evt, input: unknown, pdfId?: unknown) => {
+    assertTrustedIpcSender(evt)
+    const run = readRunInput(input)
+    if (pdfId === undefined) return runWithBudget(run, (session, runInput) => session.send(runInput))
+    const chat = liveChat
+    const pdf = chat?.selectedPdf
+    if (!chat || !pdf || pdf.id !== pdfId) throw new Error('附件已失效，请重新选择')
+    const prepared = await preparePdfReference(pdf, chat.workspaceRoot, chat.pdfTarget, startupShutdown.signal)
+    try {
+      if (liveChat !== chat || chat.selectedPdf !== pdf || manager.getSession() !== chat.session) throw new Error('附件或会话已变化')
+      const result = await runWithBudget({ ...run, text: run.text + '\n' + prepared.mention }, (session, runInput) => session.send(runInput))
+      if (chat.selectedPdf === pdf) delete chat.selectedPdf
+      return result
+    } catch (error) {
+      return discardPdfOnFailure(error, prepared.discard)
+    }
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
@@ -2162,6 +2215,9 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     await manager.closeSession()
     await mainWindow.loadFile(join(__dirname, 'index.html'))
     await checkProjectNavigation(mainWindow, () => manager.closeSession())
+    await manager.closeSession()
+    await mainWindow.loadFile(join(__dirname, 'index.html'))
+    await checkPdfUpload(mainWindow, (condition, label) => waitForSmokeUi(mainWindow!, condition, label))
   }
   app.quit()
 }

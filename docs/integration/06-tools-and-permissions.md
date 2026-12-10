@@ -75,6 +75,9 @@
 | offset | number | 否 | 起始行号（非负整数，1-based 行号，默认 1；传入 0 等价于 1），大文件分段读取 |
 | limit | number | 否 | 读取行数（> 0 的整数），配合 offset 使用 |
 | pages | string | 否 | 仅对 PDF 生效的页码范围（例如 "1-5"、"3"、"10-20"） |
+| pdf_mode | string | 否 | text 在本地提取文字层，image 将 pages 指定的页面渲染为图像 |
+
+在问题中用 `@报告.pdf` 引用本机文件，路径含空格时写成 `@"项目 报告.pdf"`。模型先收到文件引用，随后可按问题调用 Read。DeepSeek 官方端点或模型名包含 deepseek 时，整份读取默认在 Runtime 内提取文字。其他端点默认发送 PDF 文档块，也可以显式选择 text。传 pages 时可用 text 分页提取文字，省略 pdf_mode 或选择 image 则需要 pdftoppm 和支持图像的端点。
 
 - **默认读取上限**：未传 `limit` 时整体文件大小限制为 `256 KiB`（`262,144 B`），单次返回内容限制为 `25,000` tokens；显式传入 `limit` 分段读取时跳过整体字节数检查，仅校验单次返回不超过 `25,000` tokens。
 - **典型 `tool.started.input`**：`{ "file_path": "/workspace/src/main.ts", "offset": 1, "limit": 120 }`
