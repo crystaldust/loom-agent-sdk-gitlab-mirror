@@ -10,6 +10,7 @@ description: 模组技能开发、调参、排障和复测的必用入口。第�
 ## 开工与交付检查
 
 - 进入模组技能开发流程时，元 SKILL 是必需前置。新会话的第一项工具调用使用 `Skill` 加载本 SKILL。随后调用已配置的目标平台 SKILL，维护已有能力时也调用对应的能力 SKILL，完成后才开始项目调查。若意外先调用平台 SKILL，下一项工具调用立即补调本 SKILL。当前会话已完成调用的层直接复用。缺少平台 SKILL 时记录缺口，走白板开发流程。
+- 收到新需求或行为变更时，开工先读[从原话形成工程需求](references/requirements-engineering.md)。按[理解项目规范](references/understand-qywx-project.md)调查当前平台和已有能力。首次修改实现前，在交付目录写出 `module-development/REQUIREMENTS.md` 初稿，区分用户要求、项目事实和暂定选择。实测后补记验证结果和修订依据。
 - 实测后在最终回复前写下本轮 NOTES，逐行记录能力、平台、元 SKILL 的决定与证据。新能力通过后生成可加载的能力 SKILL 候选。有新证据支持更新其他层时，为对应层生成候选。已有规则可沿用时写明依据。按[回灌约定](references/skill-iteration.md#验收后的经验回灌)提交 NOTES、候选与复测入口。
 
 ## 小改动快路径
