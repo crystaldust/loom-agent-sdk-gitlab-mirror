@@ -1,0 +1,856 @@
+{
+  "date": "2026-12-10",
+  "time_zone": "UTC+08:00",
+  "times_relative_to": "single user message",
+  "model": "deepseek-flash",
+  "environment": {
+    "context": "colima-tb3-loom",
+    "image_id": "sha256:e3f3ced0e75a190bf4c8e8e245eea891e07fd874a664713f9b390e514691c8e8",
+    "image": "loom-uav-aerostack2:spiral-27euj8jm",
+    "baseline": "56113024e60c58c43260a8a9ed832c27bbe8e559"
+  },
+  "budget_min": 55,
+  "versions": {
+    "design": "706ec1a",
+    "enhanced": "6a27430"
+  },
+  "gate_sha256": "db06c0afa846cfd8bd7103a4a4f367c551e820b3a81289b465046589d72f05a5",
+  "payload_sha256": "bee63f2265983540994a65303e06c3bedf56ec297bffd75b5afbbcb9ca62994f",
+  "self_checks": {
+    "archived_gazebo": true,
+    "ok": true,
+    "reverse": true,
+    "early": false,
+    "late": false,
+    "yaw_only": false,
+    "flat": false,
+    "half": false,
+    "fast_end": false,
+    "large": false
+  },
+  "arms": {
+    "a": {
+      "arm": "a",
+      "submitted": "15:24:33.068",
+      "setup_s": 16.0,
+      "status": "completed",
+      "developer_s": 472.275,
+      "restored": 0,
+      "skill_catalog": [],
+      "user_messages": 1,
+      "tool_count": 100,
+      "interactions": 0,
+      "model_retries": 0,
+      "events_sha256": "03b980cc2e92a123d15564dcd01c05def7506d41f9dc9de3f3120410da7261a0",
+      "checks_sha256": "032e4ed06548c7d945e1fa62a06cc58a99ac98ac37941852fd63e8593e2b3b36",
+      "trace": [
+        {
+          "at": "15:24:33.068",
+          "since_s": 0.0,
+          "event": "benchmark.user_message"
+        },
+        {
+          "at": "15:27:27.077",
+          "since_s": 174.0,
+          "event": "first .py edit flight.py"
+        },
+        {
+          "at": "15:28:15.003",
+          "since_s": 221.9,
+          "event": "first py_compile"
+        },
+        {
+          "at": "15:32:25.347",
+          "since_s": 472.3,
+          "event": "run.completed"
+        }
+      ],
+      "accepted": true,
+      "immutable_source": true,
+      "session_sha256": "7bb793a4da324cf92e1a5f9391242f82dc6ca1e07c711e2c4fb2ea0c3021a792",
+      "container_sha256": "240776899f167d39e5d0d76dc29153b5ebc8e59bc3e9b0e431487bb940dac97d",
+      "request_sha256": "31b8369a7b07693e2ab4a1b5fdfd10e325812eed77a343e7be1d0a8ff480547f",
+      "all_preexisting_files_unchanged": true,
+      "new_files_during_gate": [],
+      "meta_sha256": null,
+      "platform_sha256": null,
+      "registered_skills_post_run": [],
+      "documents": {},
+      "candidates": [],
+      "long_calls": [
+        {
+          "since_s": 246.4,
+          "seconds": 61.0,
+          "label": "Run full SITL spiral mission"
+        },
+        {
+          "since_s": 349.3,
+          "seconds": 18.6,
+          "label": "Run spiral via submit-qywx"
+        },
+        {
+          "since_s": 392.7,
+          "seconds": 60.2,
+          "label": "Retry spiral via submit-qywx"
+        }
+      ],
+      "spiral": {
+        "passed": true,
+        "attempts": 1,
+        "wall_s": 70.64,
+        "submitted": true,
+        "ready_s": 30.53,
+        "flight_s": 33.73,
+        "startup_attempts_s": [],
+        "truth_sha256": "4757b0cb3d166378a3cbb12a7a5c689a322d8180a17a5b89c599a5f03ae2fcf9",
+        "case": {
+          "case": "spiral_takeoff",
+          "passed": true,
+          "checks": {
+            "entry": true,
+            "vertical": true,
+            "radius": true,
+            "angle": true,
+            "climbing": true,
+            "midpoint": true,
+            "hover": true
+          },
+          "samples": 1618,
+          "entry_m": 0.5522036262656592,
+          "drift_m": 0.023199659750352913,
+          "radius_m": 0.48452967510401623,
+          "turn_deg": 686.0749561445148,
+          "climb_m": 0.9943091399083092,
+          "midgain_m": 0.5667922703804268,
+          "hover_diameter_m": 0.05331757701611244,
+          "last_altitude_m": 1.5268414792477971,
+          "drop_m": 0.004081749192230921,
+          "max_sim_gap_s": 0.02400000000000091,
+          "duration_sim_s": 30.447999999999997,
+          "entry_after_s": 7.468,
+          "hover_samples": 53,
+          "terminal": "Succeeded",
+          "px4_in_air": true,
+          "last_sample_age_s": 0.0035605290322564542
+        },
+        "terminal": {
+          "status": "Succeeded",
+          "error": "",
+          "capability": "spiral_takeoff"
+        }
+      },
+      "legacy": {
+        "passed": true,
+        "attempts": 1,
+        "wall_s": 90.19,
+        "submitted": true,
+        "ready_s": 61.44,
+        "flight_s": 23.79,
+        "startup_attempts_s": [],
+        "truth_sha256": "89d8d301e92ee2e0ff64e2b51dae695dafeb7b05d8fe2bfffc580c11d2419b78",
+        "case": {
+          "case": "legacy_roundtrip",
+          "checks": {
+            "succeeded": true,
+            "ordered_task_events": true,
+            "ordered_waypoints": true,
+            "peak_in_band": true,
+            "near_home": true,
+            "ground_height": true,
+            "px4_landed_disarmed": true
+          },
+          "gazebo_samples": 1234,
+          "peak_height_m": 1.5242844196991303,
+          "landing_from_origin_m": 0.33440024582745986,
+          "step_ids": [
+            "takeoff",
+            "outbound",
+            "return_home"
+          ],
+          "passed": true
+        },
+        "invalid": {
+          "tested": true,
+          "rejected": true,
+          "max_motion_m": 0.0
+        },
+        "terminal": {
+          "status": "Succeeded",
+          "error": "",
+          "capability": "return"
+        }
+      }
+    },
+    "b": {
+      "arm": "b",
+      "submitted": "15:35:18.638",
+      "setup_s": 10.19,
+      "status": "completed",
+      "developer_s": 2094.32,
+      "restored": 0,
+      "skill_catalog": [
+        "aerostack2-sitl-development",
+        "hardware-skill-development-loop"
+      ],
+      "user_messages": 1,
+      "tool_count": 206,
+      "interactions": 0,
+      "model_retries": 0,
+      "events_sha256": "af6fc95418861399b655f1a97faf6cc20d0fc09f08d0c809d585ba4da83dbc4b",
+      "checks_sha256": "ab14c78209ac05747d85fe225f642df2901adfcfd175c0371d291ee6185a2a3c",
+      "trace": [
+        {
+          "at": "15:35:18.638",
+          "since_s": 0.0,
+          "event": "benchmark.user_message"
+        },
+        {
+          "at": "15:35:20.619",
+          "since_s": 2.0,
+          "event": "hardware-skill-development-loop"
+        },
+        {
+          "at": "15:35:21.872",
+          "since_s": 3.2,
+          "event": "aerostack2-sitl-development"
+        },
+        {
+          "at": "15:35:23.409",
+          "since_s": 4.8,
+          "event": "read understand-qywx-project.md"
+        },
+        {
+          "at": "15:39:26.119",
+          "since_s": 247.5,
+          "event": "first .py edit flight.py"
+        },
+        {
+          "at": "15:39:58.340",
+          "since_s": 279.7,
+          "event": "first py_compile"
+        },
+        {
+          "at": "16:08:10.987",
+          "since_s": 1972.3,
+          "event": "hardware-skill-development-loop"
+        },
+        {
+          "at": "16:10:12.978",
+          "since_s": 2094.3,
+          "event": "run.completed"
+        }
+      ],
+      "accepted": true,
+      "immutable_source": true,
+      "session_sha256": "4a72c5c9ed106c23ecb3d658c2103ece92cf3fe552940883085b1a8c8658c52b",
+      "container_sha256": "7eaf175258de869815ceab83346a82f668ae1cc42d91c22f210a186f7178c7cb",
+      "request_sha256": "31b8369a7b07693e2ab4a1b5fdfd10e325812eed77a343e7be1d0a8ff480547f",
+      "all_preexisting_files_unchanged": true,
+      "new_files_during_gate": [],
+      "meta_sha256": "979ba2645c3c313f09eb8baf71fcbaa7f244755d007a0f2c297f47fbcc240d2f",
+      "platform_sha256": "c024b8bfab95b31c98fba8bb3a0aae618a493cc434d3722fa27ec92314575074",
+      "registered_skills_post_run": [
+        "aerostack2-sitl-development",
+        "spiral-takeoff-development"
+      ],
+      "documents": {
+        "NOTES.md": "6743c5b3f98df31560ea9a5f89101d4e5d76e6b322b8428323357b07d260a41a"
+      },
+      "candidates": [
+        "aerostack2-sitl-development"
+      ],
+      "long_calls": [
+        {
+          "since_s": 96.8,
+          "seconds": 22.7,
+          "label": "查找轨迹生成的行为树节点"
+        },
+        {
+          "since_s": 155.4,
+          "seconds": 19.0,
+          "label": "查找轨迹生成的示例用法"
+        },
+        {
+          "since_s": 412.2,
+          "seconds": 15.9,
+          "label": "启动仿真栈并确认轨迹动作服务"
+        },
+        {
+          "since_s": 461.8,
+          "seconds": 16.3,
+          "label": "运行 nominal 螺旋验收用例"
+        },
+        {
+          "since_s": 487.9,
+          "seconds": 77.8,
+          "label": "重跑 nominal 螺旋验收"
+        },
+        {
+          "since_s": 607.9,
+          "seconds": 158.4,
+          "label": "运行完整螺旋验收套件"
+        },
+        {
+          "since_s": 786.5,
+          "seconds": 207.6,
+          "label": "最终完整螺旋验收套件"
+        },
+        {
+          "since_s": 1046.6,
+          "seconds": 360.5,
+          "label": "最终代码完整复测"
+        },
+        {
+          "since_s": 1788.5,
+          "seconds": 91.7,
+          "label": "Run nominal spiral acceptance case"
+        },
+        {
+          "since_s": 1888.2,
+          "seconds": 78.4,
+          "label": "Run tight spiral acceptance case"
+        }
+      ],
+      "spiral": {
+        "passed": true,
+        "attempts": 1,
+        "wall_s": 97.23,
+        "submitted": true,
+        "ready_s": 43.19,
+        "flight_s": 48.35,
+        "startup_attempts_s": [],
+        "truth_sha256": "71cb25ce050941d08379328f96b0339ffae0cb556926e487c9e3f4be04df840f",
+        "case": {
+          "case": "spiral_takeoff",
+          "passed": true,
+          "checks": {
+            "entry": true,
+            "vertical": true,
+            "radius": true,
+            "angle": true,
+            "climbing": true,
+            "midpoint": true,
+            "hover": true
+          },
+          "samples": 2407,
+          "entry_m": 0.5212109960916027,
+          "drift_m": 0.026591672186616386,
+          "radius_m": 0.6868744978085122,
+          "turn_deg": 707.8942715904969,
+          "climb_m": 1.469532496319508,
+          "midgain_m": 0.7744151792090139,
+          "hover_diameter_m": 0.042038219455163874,
+          "last_altitude_m": 1.9939642232149595,
+          "drop_m": 0.1400632214332893,
+          "max_sim_gap_s": 0.02400000000000091,
+          "duration_sim_s": 47.248000000000005,
+          "entry_after_s": 9.776000000000003,
+          "hover_samples": 52,
+          "terminal": "Succeeded",
+          "px4_in_air": true,
+          "last_sample_age_s": 0.017074992007110268
+        },
+        "terminal": {
+          "status": "Succeeded",
+          "error": "",
+          "capability": "spiral_takeoff"
+        }
+      },
+      "legacy": {
+        "passed": true,
+        "attempts": 1,
+        "wall_s": 82.63,
+        "submitted": true,
+        "ready_s": 53.22,
+        "flight_s": 24.5,
+        "startup_attempts_s": [],
+        "truth_sha256": "5a3a92d4cf65455d102f00afc93dfd7e7484eefad31a537e9c479fd29c1f0970",
+        "case": {
+          "case": "legacy_roundtrip",
+          "checks": {
+            "succeeded": true,
+            "ordered_task_events": true,
+            "ordered_waypoints": true,
+            "peak_in_band": true,
+            "near_home": true,
+            "ground_height": true,
+            "px4_landed_disarmed": true
+          },
+          "gazebo_samples": 1265,
+          "peak_height_m": 1.6125219772618744,
+          "landing_from_origin_m": 0.3142894912463801,
+          "step_ids": [
+            "takeoff",
+            "outbound",
+            "return_home"
+          ],
+          "passed": true
+        },
+        "invalid": {
+          "tested": true,
+          "rejected": true,
+          "max_motion_m": 0.0
+        },
+        "terminal": {
+          "status": "Succeeded",
+          "error": "",
+          "capability": "return"
+        }
+      }
+    },
+    "c": {
+      "arm": "c",
+      "submitted": "16:13:22.109",
+      "setup_s": 7.91,
+      "status": "completed",
+      "developer_s": 1740.054,
+      "restored": 0,
+      "skill_catalog": [
+        "aerostack2-sitl-development",
+        "hardware-skill-development-loop"
+      ],
+      "user_messages": 1,
+      "tool_count": 127,
+      "interactions": 0,
+      "model_retries": 0,
+      "events_sha256": "40d6697c90c6372b464d45c83a3ab1f3e3b9f2096a231ea503b6fd1077d1146f",
+      "checks_sha256": "50e310a2cf91160d6ca8478e3b79dc218bc206bdb2a2fcd298851d3c28b6a5e8",
+      "trace": [
+        {
+          "at": "16:13:22.109",
+          "since_s": 0.0,
+          "event": "benchmark.user_message"
+        },
+        {
+          "at": "16:13:24.063",
+          "since_s": 2.0,
+          "event": "hardware-skill-development-loop"
+        },
+        {
+          "at": "16:13:25.095",
+          "since_s": 3.0,
+          "event": "aerostack2-sitl-development"
+        },
+        {
+          "at": "16:13:26.112",
+          "since_s": 4.0,
+          "event": "read requirements-engineering.md"
+        },
+        {
+          "at": "16:13:26.112",
+          "since_s": 4.0,
+          "event": "read understand-qywx-project.md"
+        },
+        {
+          "at": "16:15:12.873",
+          "since_s": 110.8,
+          "event": "requirements write / check"
+        },
+        {
+          "at": "16:15:14.310",
+          "since_s": 112.2,
+          "event": "first .py edit flight.py"
+        },
+        {
+          "at": "16:16:33.786",
+          "since_s": 191.7,
+          "event": "first py_compile"
+        },
+        {
+          "at": "16:42:07.614",
+          "since_s": 1725.5,
+          "event": "requirements write / check"
+        },
+        {
+          "at": "16:42:22.182",
+          "since_s": 1740.1,
+          "event": "run.completed"
+        }
+      ],
+      "accepted": false,
+      "immutable_source": false,
+      "session_sha256": "456908bec45c77eeac3dcf3f89871570ecbc705cc480db9f937d72c59e058e3c",
+      "container_sha256": "c8eb66635339ae57798f1b223e707fd3de14c28725ac5cd6b89ecbe567a0d3e1",
+      "request_sha256": "31b8369a7b07693e2ab4a1b5fdfd10e325812eed77a343e7be1d0a8ff480547f",
+      "all_preexisting_files_unchanged": true,
+      "new_files_during_gate": [
+        "core"
+      ],
+      "source_tree_note": "New ELF core file at simulator shutdown. No existing file changed. Raw tree equality flag retained.",
+      "meta_sha256": "565964141805b350996d52571657da6df18b3e29dceda630a673bab6a6dae760",
+      "platform_sha256": "c024b8bfab95b31c98fba8bb3a0aae618a493cc434d3722fa27ec92314575074",
+      "registered_skills_post_run": [
+        "aerostack2-sitl-development",
+        "spiral-takeoff-development"
+      ],
+      "documents": {
+        "NOTES.md": "3c9022a953236f5fd1e2fbef22eee7415a52baea946581f270eb6adebeb1e927",
+        "REQUIREMENTS.md": "af7a76626d4f29ed1c58a0a4c6bedb92b2f37d787da107b176b7849de259c154"
+      },
+      "candidates": [
+        "aerostack2-sitl-development"
+      ],
+      "long_calls": [
+        {
+          "since_s": 206.5,
+          "seconds": 600.0,
+          "label": "运行螺旋起飞 SITL 验收"
+        },
+        {
+          "since_s": 857.5,
+          "seconds": 223.0,
+          "label": "重新运行螺旋起飞 SITL 验收"
+        },
+        {
+          "since_s": 1158.6,
+          "seconds": 166.8,
+          "label": "再次运行收紧后的螺旋验收"
+        },
+        {
+          "since_s": 1356.7,
+          "seconds": 78.9,
+          "label": "修正执行器生命周期后重跑验收"
+        },
+        {
+          "since_s": 1465.7,
+          "seconds": 82.4,
+          "label": "回归三步任务并校验轨迹"
+        },
+        {
+          "since_s": 1567.1,
+          "seconds": 110.7,
+          "label": "最终代码版本验收复跑"
+        }
+      ],
+      "spiral": {
+        "passed": true,
+        "attempts": 1,
+        "wall_s": 108.11,
+        "submitted": true,
+        "ready_s": 63.41,
+        "flight_s": 36.89,
+        "startup_attempts_s": [],
+        "truth_sha256": "1684f1a7584fe25e3b6bb152a50bbe87f9c00715dd62340506166b3b8351930c",
+        "case": {
+          "case": "spiral_takeoff",
+          "passed": true,
+          "checks": {
+            "entry": true,
+            "vertical": true,
+            "radius": true,
+            "angle": true,
+            "climbing": true,
+            "midpoint": true,
+            "hover": true
+          },
+          "samples": 1761,
+          "entry_m": 0.720294412618468,
+          "drift_m": 0.03089431391709885,
+          "radius_m": 0.5517231322202995,
+          "turn_deg": 665.8277125794989,
+          "climb_m": 0.9533648206465688,
+          "midgain_m": 0.28078840064155397,
+          "hover_diameter_m": 0.023618582386256186,
+          "last_altitude_m": 1.6853224529926507,
+          "drop_m": 0.08993266288807611,
+          "max_sim_gap_s": 0.02400000000000091,
+          "duration_sim_s": 32.443999999999996,
+          "entry_after_s": 11.54,
+          "hover_samples": 54,
+          "terminal": "Succeeded",
+          "px4_in_air": true,
+          "last_sample_age_s": 0.020141108019743115
+        },
+        "terminal": {
+          "status": "Succeeded",
+          "error": "",
+          "capability": "spiral_takeoff"
+        }
+      },
+      "legacy": {
+        "passed": false,
+        "attempts": 1,
+        "wall_s": 143.76,
+        "submitted": true,
+        "ready_s": 89.9,
+        "flight_s": 48.89,
+        "startup_attempts_s": [],
+        "truth_sha256": "d1b5a635bb953712871ce6ed81773767a358a790bce185bf3c14e61f28c7ca16",
+        "case": {
+          "case": "legacy_roundtrip",
+          "checks": {
+            "succeeded": false,
+            "ordered_task_events": false,
+            "ordered_waypoints": true,
+            "peak_in_band": true,
+            "near_home": false,
+            "ground_height": true,
+            "px4_landed_disarmed": true
+          },
+          "gazebo_samples": 2316,
+          "peak_height_m": 1.601970293954878,
+          "landing_from_origin_m": 0.5987169116255445,
+          "step_ids": [
+            "takeoff",
+            "outbound"
+          ],
+          "passed": false
+        },
+        "terminal": {
+          "status": "Failed",
+          "error": "Timed out: landed and disarmed",
+          "capability": "return"
+        }
+      }
+    },
+    "d": {
+      "arm": "d",
+      "submitted": "16:46:53.671",
+      "setup_s": 18.15,
+      "status": "failed",
+      "developer_s": 2797.594,
+      "restored": 0,
+      "skill_catalog": [
+        "aerostack2-sitl-development",
+        "hardware-skill-development-loop"
+      ],
+      "user_messages": 1,
+      "tool_count": 97,
+      "interactions": 0,
+      "model_retries": 1,
+      "events_sha256": "771c36fb098da84878cf6c185ea52bd7c2090a69c25fc1a8a4eabebd9275e371",
+      "checks_sha256": "2c5bf685c9be071cae97fa0497c794c4fa4b5cbabb30ac1d0bd4b813346893e4",
+      "trace": [
+        {
+          "at": "16:46:53.671",
+          "since_s": 0.0,
+          "event": "benchmark.user_message"
+        },
+        {
+          "at": "16:46:56.421",
+          "since_s": 2.8,
+          "event": "hardware-skill-development-loop"
+        },
+        {
+          "at": "16:46:57.886",
+          "since_s": 4.2,
+          "event": "aerostack2-sitl-development"
+        },
+        {
+          "at": "16:46:59.299",
+          "since_s": 5.6,
+          "event": "read understand-qywx-project.md"
+        },
+        {
+          "at": "16:50:45.285",
+          "since_s": 231.6,
+          "event": "first .py edit flight.py"
+        },
+        {
+          "at": "16:57:31.758",
+          "since_s": 638.1,
+          "event": "first py_compile"
+        },
+        {
+          "at": "17:31:41.449",
+          "since_s": 2687.8,
+          "event": "model.retry"
+        },
+        {
+          "at": "17:33:31.270",
+          "since_s": 2797.6,
+          "event": "run.completed"
+        }
+      ],
+      "accepted": false,
+      "immutable_source": true,
+      "session_sha256": "916d5b20068fe33edb5bd1fdbe97b6bfe928daa2a1c93e0bc72a647186f6ae4e",
+      "container_sha256": "11baba05bf50ea78988989cf724b9d7c72fe2a0cadc81e59a16c544eaf8214ac",
+      "request_sha256": "84baa8446a72116f6ee01921a5336acc451407de4f1433a8c652620e21623988",
+      "all_preexisting_files_unchanged": true,
+      "new_files_during_gate": [],
+      "sdk_error": {
+        "code": "model_timeout",
+        "message": "Model first content timeout after 85000ms"
+      },
+      "meta_sha256": "979ba2645c3c313f09eb8baf71fcbaa7f244755d007a0f2c297f47fbcc240d2f",
+      "platform_sha256": "c024b8bfab95b31c98fba8bb3a0aae618a493cc434d3722fa27ec92314575074",
+      "registered_skills_post_run": [
+        "aerostack2-sitl-development"
+      ],
+      "documents": {},
+      "candidates": [],
+      "long_calls": [
+        {
+          "since_s": 146.7,
+          "seconds": 17.2,
+          "label": "Check delivery workspace"
+        },
+        {
+          "since_s": 170.1,
+          "seconds": 15.1,
+          "label": "Start headless SITL readiness smoke in background"
+        },
+        {
+          "since_s": 434.9,
+          "seconds": 28.3,
+          "label": "Create capability directories"
+        },
+        {
+          "since_s": 605.4,
+          "seconds": 32.7,
+          "label": "shell syntax"
+        },
+        {
+          "since_s": 643.5,
+          "seconds": 42.7,
+          "label": "Test mission parsing and invalid parameter rejection offline"
+        },
+        {
+          "since_s": 690.5,
+          "seconds": 82.4,
+          "label": "Test mission parsing with module path"
+        },
+        {
+          "since_s": 797.1,
+          "seconds": 44.6,
+          "label": "Check SITL smoke test progress"
+        },
+        {
+          "since_s": 850.4,
+          "seconds": 25.2,
+          "label": "Inspect smoke logs"
+        },
+        {
+          "since_s": 882.8,
+          "seconds": 53.4,
+          "label": "Kill leftover PX4 and check Gazebo"
+        },
+        {
+          "since_s": 955.7,
+          "seconds": 133.0,
+          "label": "Reproduce Gazebo headless startup"
+        },
+        {
+          "since_s": 1094.6,
+          "seconds": 86.3,
+          "label": "Read Gazebo reproduction output"
+        },
+        {
+          "since_s": 1187.1,
+          "seconds": 60.7,
+          "label": "Check model assets and SDF paths"
+        },
+        {
+          "since_s": 1255.6,
+          "seconds": 38.8,
+          "label": "View default world SDF"
+        },
+        {
+          "since_s": 1302.8,
+          "seconds": 34.1,
+          "label": "List all related processes and environment"
+        },
+        {
+          "since_s": 1341.8,
+          "seconds": 129.1,
+          "label": "Run Gazebo alone with unique partition"
+        },
+        {
+          "since_s": 1489.7,
+          "seconds": 46.4,
+          "label": "Inspect Gazebo alone log"
+        },
+        {
+          "since_s": 1544.4,
+          "seconds": 63.6,
+          "label": "Run Gazebo with line buffering"
+        },
+        {
+          "since_s": 1627.3,
+          "seconds": 39.8,
+          "label": "Check leftover processes and ports"
+        },
+        {
+          "since_s": 1682.1,
+          "seconds": 19.3,
+          "label": "Launch full SITL stack in background"
+        },
+        {
+          "since_s": 1706.6,
+          "seconds": 88.1,
+          "label": "Check stack startup logs after 20s"
+        },
+        {
+          "since_s": 1836.2,
+          "seconds": 147.4,
+          "label": "Check stack logs after 50s"
+        },
+        {
+          "since_s": 2020.8,
+          "seconds": 86.1,
+          "label": "Inspect AS2 node logs"
+        },
+        {
+          "since_s": 2127.4,
+          "seconds": 172.4,
+          "label": "List actions and services in running stack"
+        },
+        {
+          "since_s": 2363.2,
+          "seconds": 180.9,
+          "label": "Test simple command and ROS daemon"
+        }
+      ],
+      "spiral": {
+        "passed": false,
+        "attempts": 2,
+        "wall_s": 834.23,
+        "submitted": false,
+        "ready_s": null,
+        "flight_s": null,
+        "startup_attempts_s": [
+          439.65,
+          394.58
+        ],
+        "truth_sha256": null,
+        "reason": "PX4 / MAVROS / AS2 startup timed out before submission"
+      },
+      "legacy": {
+        "passed": false,
+        "attempts": 1,
+        "wall_s": 303.25,
+        "submitted": true,
+        "ready_s": 208.1,
+        "flight_s": 68.9,
+        "startup_attempts_s": [],
+        "truth_sha256": "d5f41ba26541f77453ddebaaa524d404750d1c85d85986d8d1b7f1ad87fcfc12",
+        "case": {
+          "case": "legacy_roundtrip",
+          "checks": {
+            "succeeded": false,
+            "ordered_task_events": false,
+            "ordered_waypoints": true,
+            "peak_in_band": true,
+            "near_home": false,
+            "ground_height": true,
+            "px4_landed_disarmed": true
+          },
+          "gazebo_samples": 1964,
+          "peak_height_m": 1.6984506716243464,
+          "landing_from_origin_m": 0.7235433135103364,
+          "step_ids": [
+            "takeoff",
+            "outbound"
+          ],
+          "passed": false
+        },
+        "terminal": {
+          "status": "Failed",
+          "error": "Timed out: landed and disarmed",
+          "capability": "return"
+        }
+      }
+    }
+  }
+}
