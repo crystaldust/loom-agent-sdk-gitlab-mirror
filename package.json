@@ -1,6 +1,6 @@
 {
   "name": "@loom/agent-sdk",
-  "version": "0.4.16",
+  "version": "0.4.17",
   "private": true,
   "description": "Lean local Agent SDK for Electron and Node.js hosts",
   "type": "module",

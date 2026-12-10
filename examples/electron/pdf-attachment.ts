@@ -6,10 +6,18 @@ import { pipeline } from 'node:stream/promises'
 import { dockerPdfWorkspace } from './docker-pdf'
 import type { DockerExecutionTarget } from '@loom/agent-sdk'
 
+// The standalone example cannot import Runtime internals. The boundary test
+// exercises this limit against the Runtime's PDF_MAX_EXTRACT_SIZE.
+const MAX_PDF_SIZE_MIB = 100
+function checkPdfSize(size: number) {
+  if (size > MAX_PDF_SIZE_MIB * 1024 * 1024) throw new Error(`PDF 文件超过 ${MAX_PDF_SIZE_MIB} MiB 上限`)
+}
+
 export async function selectPdf(path: string) {
   const source = await realpath(path)
   const info = await lstat(source)
   if (extname(path).toLowerCase() !== '.pdf' || !info.isFile()) throw new Error('请选择 PDF 文件')
+  checkPdfSize(info.size)
   return { id: randomUUID(), name: basename(path), source, info }
 }
 
@@ -49,6 +57,7 @@ export async function preparePdfReference(pdf: SelectedPdf, workspace: string, t
   const file = await open(pdf.source, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   const verifyFile = async () => {
     const stat = await file.stat()
+    checkPdfSize(stat.size)
     if (!stat.isFile() || stat.dev !== pdf.info.dev || stat.ino !== pdf.info.ino ||
         stat.size !== pdf.info.size || stat.mtimeMs !== pdf.info.mtimeMs) throw new Error('PDF 文件已变化，请重新选择')
   }
@@ -72,14 +81,14 @@ export async function preparePdfReference(pdf: SelectedPdf, workspace: string, t
       const name = mentionSafe(pdf.name) ? pdf.name : 'document.pdf'
       if (docker) {
         const directory = 'pdf-attachment-' + randomUUID()
-        discard = await docker.copy(directory, name, file)
+        discard = await docker.copy(directory, name, file, pdf.info.size)
         localPath = posix.join(directory, name)
       } else {
         const directory = await mkdtemp(join(hostRoot, 'pdf-attachment-'))
         discard = () => rm(directory, { recursive: true, force: true })
         const dest = await open(join(directory, name), 'wx', 0o600)
         try {
-          await pipeline(file.createReadStream({ start: 0, autoClose: false }), dest.createWriteStream())
+          await pipeline(file.createReadStream({ start: 0, end: pdf.info.size - 1, autoClose: false }), dest.createWriteStream())
         } finally {
           await dest.close()
         }

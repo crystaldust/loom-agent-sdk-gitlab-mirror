@@ -36,7 +36,7 @@ export function dockerPdfWorkspace(target: DockerExecutionTarget, workspace: str
       const { stdout } = await command('if [ -f "$1" ] && [ -r "$1" ]; then printf yes; fi', [path], signal)
       return stdout === 'yes'
     },
-    async copy(directory: string, name: string, file: FileHandle) {
+    async copy(directory: string, name: string, file: FileHandle, selectedSize: number) {
       // Create as the Runtime user (or the image default). Keep the directory
       // and file private even on bind mounts with inherited group ACLs.
       signal?.throwIfAborted()
@@ -77,16 +77,15 @@ export function dockerPdfWorkspace(target: DockerExecutionTarget, workspace: str
           [ "$(stat -c '%d:%i' "$1")" = "$3" ] && rmdir "$1"`, params)
       }
       try {
-        const size = String((await file.stat()).size)
         await new Promise<void>((resolve, reject) => {
           // The CLI inherits the already-open regular file. PDF bytes and
           // the source pathname never appear in process arguments.
           const script = `${enterCreatedDirectory}
             exec 3>>"./$2"
             [ "$(stat -Lc '%d:%i' "/proc/$$/fd/3")" = "$4" ]
-            cat >&3
+            head -c "$5" >&3
             [ "$(stat -Lc '%s' "/proc/$$/fd/3")" = "$5" ]`
-          const child = spawn(binary, ['exec', '-i', ...args, '/bin/sh', '-ec', script, 'pdf', ...params, size],
+          const child = spawn(binary, ['exec', '-i', ...args, '/bin/sh', '-ec', script, 'pdf', ...params, String(selectedSize)],
             { stdio: [file.fd, 'ignore', 'pipe'], windowsHide: true, signal, timeout: 120_000 })
           let diagnostic = ''
           child.stderr!.setEncoding('utf8').on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-1024) })

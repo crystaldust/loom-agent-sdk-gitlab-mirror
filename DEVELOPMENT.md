@@ -41,9 +41,9 @@ npm --prefix examples/electron run docker:check -- /path/to/docker-profile.json 
 
 集成测试要求先构建当前平台 Runtime。Windows 使用 `loom-runtime.exe`，测试显式跳过 Windows 禁用的 Bash 和 POSIX 专属场景。Linux 集成测试额外覆盖强制终止 Runtime 后 Bash 进程组的回收。
 
-PDF 回归使用三份合成样本。[文字样本](examples/electron/tests/fixtures/文字%20样本.pdf)含校验串 `NATIVE-PDF-7319 page 1`。[中文 CID 字体样本](examples/electron/tests/fixtures/中文%20CID%20字体.pdf)使用预定义字符映射，正文应为“采购合同审批”。[扫描样本](examples/electron/tests/fixtures/扫描%20样本.pdf)没有文字层，第一页是横向蓝色矩形，第二页是纵向红色圆形。可手动上传并询问第二页的图形，检查模型是否读到了指定页。
+PDF 回归使用四份合成样本。[文字样本](examples/electron/tests/fixtures/文字%20样本.pdf)含校验串 `NATIVE-PDF-7319 page 1`。[中文 CID 字体样本](examples/electron/tests/fixtures/中文%20CID%20字体.pdf)使用预定义字符映射，正文应为“采购合同审批”。[扫描样本](examples/electron/tests/fixtures/扫描%20样本.pdf)没有文字层，第一页是横向蓝色矩形，第二页是纵向红色圆形。可手动上传并询问第二页的图形，检查模型是否读到了指定页。[文字预算样本](tests/fixtures/pdf-text-budget.pdf)的第二页含超过 256 KiB 的库存明细，第一页只有一句摘要，用于验证超限后同一会话可以继续读取其他页。
 
-定向运行 `npx vitest run tests/integration/runtime.e2e.test.ts -t "referenced PDF"` 可检查真实 Runtime 发给本地模拟端点的引用、正文、原生文档及指定页 JPEG。标准 Electron 冒烟从上传按钮发送工作区外的文字样本和扫描样本，模拟系统文件选择结果和模型回复。缺少 Poppler 的 `pdftoppm` 时仅跳过页图用例，文字提取和扫描件无文字层提示仍由集成测试验证。测试不调用 Files API，也不需要模型凭证。
+定向运行 `npx vitest run tests/integration/runtime.e2e.test.ts -t PDF` 可检查真实 Runtime 发给本地模拟端点的引用、正文、原生文档、指定页 JPEG 及超限后的工具结果。标准 Electron 冒烟从上传按钮发送工作区外的文字样本和扫描样本，模拟系统文件选择结果和模型回复。缺少 Poppler 的 `pdftoppm` 时仅跳过页图用例，文字提取和扫描件无文字层提示仍由集成测试验证。测试不调用 Files API，也不需要模型凭证。
 
 Docker 附件权限回归可通过 `LOOM_TEST_PDF_DOCKER_IMAGE=<本地镜像> npx vitest run tests/integration/dockerPdfUpload.test.ts` 单独运行。选择带有 sh 和 coreutils 的本地 Linux 镜像，测试不会拉取镜像，默认测试未指定镜像时跳过。
 

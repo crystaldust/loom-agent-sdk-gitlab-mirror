@@ -1,6 +1,6 @@
 import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { getDocument } from 'unpdf/pdfjs'
+import { getDocument, type PDFPageProxy } from 'unpdf/pdfjs'
 import { PDF_AT_MENTION_INLINE_THRESHOLD, PDF_MAX_EXTRACT_SIZE } from '../constants/apiLimits.js'
 import packedCMaps from '../../vendor/pdfjs-cmaps/cmaps.json'
 import { parsePDFPageRange } from './pdfUtils.js'
@@ -12,6 +12,50 @@ class LocalPdfDataFactory {
       throw new Error('PDF resource is not bundled')
     }
     return Buffer.from(packedCMaps[filename as keyof typeof packedCMaps], 'base64')
+  }
+}
+
+function checkBudget(length: number, maxBytes: number) {
+  if (length > maxBytes) throw new Error('PDF text exceeds the Read budget. Request a smaller page range.')
+}
+
+async function readPageText(page: PDFPageProxy, maxBytes: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const stream: ReadableStream<Awaited<ReturnType<PDFPageProxy['getTextContent']>>> = page.streamTextContent()
+  const reader = stream.getReader()
+  let cancelled = false
+  const cancel = (reason: unknown) => {
+    if (cancelled) return
+    cancelled = true
+    // A finished PDF.js worker may never acknowledge cancellation of buffered chunks.
+    // Send an Error as required by PDF.js and let task.destroy() finish cleanup.
+    void reader.cancel(reason instanceof Error ? reason : new Error('PDF text read cancelled')).catch(() => {})
+  }
+  const onAbort = () => cancel(signal.reason)
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    const lines: string[] = []
+    let length = 0
+    let separator = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) break
+      for (const item of value.items) {
+        if (!('str' in item)) continue
+        length += Buffer.byteLength(item.str) + separator.length
+        checkBudget(length, maxBytes)
+        lines.push(separator, item.str)
+        separator = item.hasEOL ? '\n' : ' '
+      }
+    }
+    return lines.join('').trim()
+  } catch (error) {
+    cancel(error)
+    throw error
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    reader.releaseLock()
   }
 }
 
@@ -36,6 +80,7 @@ export async function readPdfText(path: string, pages: string | undefined, maxBy
     await file.close()
   }
 
+  signal.throwIfAborted()
   const task = getDocument({
     data: bytes, verbosity: 0, useSystemFonts: false, useWorkerFetch: false,
     cMapPacked: true, BinaryDataFactory: LocalPdfDataFactory,
@@ -53,18 +98,19 @@ export async function readPdfText(path: string, pages: string | undefined, maxBy
     let length = 0
     for (let n = first; n <= last; n++) {
       signal.throwIfAborted()
+      const heading = `[Page ${n}/${doc.numPages}]\n`
+      length += Buffer.byteLength(heading) + (output.length ? 2 : 0)
+      checkBudget(length, maxBytes)
       const page = await doc.getPage(n)
-      const text = await page.getTextContent()
-      const lines: string[] = []
-      for (const item of text.items) {
-        if (!('str' in item)) continue
-        length += Buffer.byteLength(item.str) + 1
-        if (length > maxBytes) throw new Error('PDF text exceeds the Read budget. Request a smaller page range.')
-        lines.push(item.str, item.hasEOL ? '\n' : ' ')
+      try {
+        const text = await readPageText(page, maxBytes - length, signal)
+        const body = text || 'No extractable text. Read this page with pages and pdf_mode: "image" for visual inspection.'
+        length += Buffer.byteLength(body)
+        checkBudget(length, maxBytes)
+        output.push(heading + body)
+      } finally {
+        page.cleanup()
       }
-      const body = lines.join('').trim()
-      output.push(`[Page ${n}/${doc.numPages}]\n${body || 'No extractable text. Read this page with pages and pdf_mode: "image" for visual inspection.'}`)
-      page.cleanup()
     }
     return output.join('\n\n')
   } finally {
