@@ -73,6 +73,7 @@
     "turndown": "^7.2.4",
     "type-fest": "*",
     "undici": "*",
+    "unpdf": "3.0.0",
     "url-handler-napi": "file:./shims/url-handler-napi",
     "usehooks-ts": "*",
     "vscode-jsonrpc": "*",

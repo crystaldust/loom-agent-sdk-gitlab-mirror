@@ -3,7 +3,8 @@ import { readdir, readFile as readFileAsync } from 'fs/promises'
 import * as path from 'path'
 import { posix, win32 } from 'path'
 import { z } from 'zod/v4'
-import { isWindowsDirectProviderMode } from '../../cli/directProviderState.js'
+import { currentThreadId } from '../../bootstrap/threadContext.js'
+import { getActiveDirectProviderModelConfig, isWindowsDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   PDF_AT_MENTION_INLINE_THRESHOLD,
   PDF_EXTRACT_SIZE_THRESHOLD,
@@ -237,6 +238,7 @@ const inputSchema = lazySchema(() =>
     limit: semanticNumber(z.number().int().positive().optional()).describe(
       'The number of lines to read. Only provide if the file is too large to read at once.',
     ),
+    pdf_mode: z.enum(['text', 'image']).optional().describe('PDF only: extract local text, or render selected pages as images (requires pages).'),
     pages: z
       .string()
       .optional()
@@ -419,7 +421,10 @@ export const FileReadTool = buildTool({
     return ''
   },
   renderToolUseErrorMessage,
-  async validateInput({ file_path, pages }, toolUseContext: ToolUseContext) {
+  async validateInput({ file_path, pages, pdf_mode }, toolUseContext: ToolUseContext) {
+    if (pdf_mode && (!isPDFExtension(path.extname(file_path)) || (pdf_mode === 'image' && !pages))) {
+      return { result: false, message: 'pdf_mode requires a PDF file; image mode also requires pages.', errorCode: 7 }
+    }
     // Validate pages parameter (pure string parsing, no I/O)
     if (pages !== undefined) {
       const parsed = parsePDFPageRange(pages)
@@ -500,7 +505,7 @@ export const FileReadTool = buildTool({
     return { result: true }
   },
   async call(
-    { file_path, offset = 1, limit = undefined, pages },
+    { file_path, offset = 1, limit = undefined, pages, pdf_mode },
     context,
     _canUseTool?,
     parentMessage?,
@@ -605,6 +610,7 @@ export const FileReadTool = buildTool({
         offset,
         limit,
         pages,
+        pdf_mode,
         maxSizeBytes,
         maxTokens,
         readFileState,
@@ -628,6 +634,7 @@ export const FileReadTool = buildTool({
               offset,
               limit,
               pages,
+              pdf_mode,
               maxSizeBytes,
               maxTokens,
               readFileState,
@@ -815,6 +822,7 @@ async function callInner(
   offset: number,
   limit: number | undefined,
   pages: string | undefined,
+  pdfMode: Input['pdf_mode'],
   maxSizeBytes: number,
   maxTokens: number,
   readFileState: ToolUseContext['readFileState'],
@@ -898,6 +906,15 @@ async function callInner(
 
   // --- PDF ---
   if (isPDFExtension(ext)) {
+    const config = getActiveDirectProviderModelConfig(currentThreadId())
+    const deepSeek = config && (new URL(config.baseUrl).hostname === 'api.deepseek.com' || /deepseek/i.test(config.model))
+    if (pdfMode === 'text' || (!pages && deepSeek)) {
+      const { readPdfText } = await import('../../utils/pdfText.js')
+      const content = await readPdfText(resolvedFilePath, pages, maxSizeBytes, context.abortController.signal)
+      await validateContentTokens(content, ext, maxTokens)
+      const numLines = content.split('\n').length
+      return { data: { type: 'text', file: { filePath: file_path, content, numLines, startLine: 1, totalLines: numLines } } }
+    }
     if (pages) {
       const parsedRange = parsePDFPageRange(pages)
       const extractResult = await extractPDFPages(

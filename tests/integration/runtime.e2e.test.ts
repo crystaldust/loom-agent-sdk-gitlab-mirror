@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -248,6 +249,94 @@ afterEach(() => {
 })
 
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
+  const pdfCases = [
+    { model: 'deepseek-flash', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
+    { model: 'deepseek-flash', sample: '中文 CID 字体.pdf', mode: 'CJK text', expectedText: '采购合同审批' },
+    { model: 'native-pdf-model', sample: '文字 样本.pdf', mode: 'document' },
+    { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'empty text layer' },
+    { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'page image' },
+  ]
+  for (const { model, sample, mode, expectedText } of pdfCases) {
+    const popplerError = mode === 'page image' ? spawnSync('pdftoppm', ['-v']).error as NodeJS.ErrnoException | undefined : undefined
+    it.skipIf(popplerError?.code === 'ENOENT')(`reads referenced PDF as ${mode} for ${model}`, async () => {
+      const workspace = makeTempDir('loom-pdf-mention-')
+      const pdf = readFileSync(new URL(`../../examples/electron/tests/fixtures/${sample}`, import.meta.url))
+      const filename = 'sample document.PDF'
+      const filePath = join(workspace, filename)
+      writeFileSync(filePath, pdf)
+
+      const requests: Record<string, unknown>[] = []
+      const routes: string[] = []
+      const server = createServer(async (req, res) => {
+        routes.push(req.url ?? '')
+        requests.push(await readJsonBody(req))
+        if (model === 'deepseek-flash' && JSON.stringify(requests.at(-1)?.messages).includes('"type":"document"')) {
+          res.writeHead(400).end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Only file and text document sources are supported.' } }))
+        } else if (requests.length === 1) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_pdf', name: 'Read', input: { file_path: filePath } }])
+        } else if (mode === 'page image' && requests.length === 2) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_page', name: 'Read', input: { file_path: filePath, pages: '2', pdf_mode: 'image' } }])
+        } else {
+          sendAnthropicSseText(res, '已读取。')
+        }
+      })
+      let session: AgentSession | undefined
+      try {
+        await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+        session = await SessionOwner.create({
+          workspaceRoot: workspace, persistence: 'disabled',
+          model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+            model, apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048 },
+          onEvent: () => {},
+        }, { homeDir: makeTempDir('loom-pdf-home-'), runtimePath: HOST_RUNTIME })
+        const result = await session.run({ text: `请阅读 @"${filename}"` })
+        expect(result.status).toBe('completed')
+        expect(requests).toHaveLength(mode === 'page image' ? 3 : 2)
+        expect(routes.every(route => route.split('?')[0] === '/anthropic/v1/messages')).toBe(true)
+        const first = JSON.stringify(requests[0]!.messages)
+        expect(first).toContain('Referenced PDF:')
+        expect(first).toContain('Use Read')
+        expect(first).not.toContain('PDF file read:')
+        if (expectedText) expect(first).not.toContain(expectedText)
+        expect(first).not.toMatch(/"type":"(?:document|image)"/)
+        expect(first).not.toContain(pdf.toString('base64'))
+        if (model === 'deepseek-flash') {
+          const readMessages = JSON.stringify(requests[1]!.messages)
+          expect(readMessages).not.toContain(pdf.toString('base64'))
+          if (expectedText) {
+            expect(readMessages).toContain(expectedText)
+          } else {
+            expect(readMessages).toContain('[Page 1/2]')
+            expect(readMessages).toContain('[Page 2/2]')
+            expect(readMessages.match(/No extractable text/g)).toHaveLength(2)
+            expect(readMessages).toContain('visual inspection')
+            expect(readMessages).not.toContain('"type":"image"')
+            if (mode === 'page image') {
+              // Render the requested page independently with the locally installed Poppler.
+              const expected = execFileSync('pdftoppm', ['-f', '2', '-l', '2', '-singlefile', '-jpeg', '-r', '100', filePath])
+              const turns = requests[2]!.messages as { role: string; content: { type: string }[] }[]
+              const images = turns.filter(turn => turn.role === 'user').flatMap(turn => turn.content).filter(b => b.type === 'image')
+              expect(images).toMatchObject([{ type: 'image', source: {
+                type: 'base64', media_type: 'image/jpeg', data: expected.toString('base64'),
+              } }])
+            }
+          }
+          return
+        }
+        expect(requests[1]!.messages).toEqual(expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: expect.arrayContaining([
+            expect.objectContaining({ type: 'document', source: {
+              type: 'base64', media_type: 'application/pdf', data: pdf.toString('base64'),
+            } }),
+          ]) }),
+        ]))
+      } finally {
+        await session?.dispose()
+        server.close()
+      }
+    })
+  }
+
   it.each([
     ['assistant', '常驻助手'],
     ['drawing', '业务项目绘图'],

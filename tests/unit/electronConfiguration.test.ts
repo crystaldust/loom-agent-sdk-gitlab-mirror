@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
@@ -19,6 +19,8 @@ import * as hostCatalog from '../../examples/electron/host-catalog.js'
 import * as platformKnowledge from '../../examples/electron/platform-knowledge.js'
 import * as projectNavigationMock from '../../examples/electron/project-navigation-mock.js'
 import { accountDirectoryName } from '../../examples/electron/result-history.js'
+import * as dockerPdf from '../../examples/electron/docker-pdf.js'
+import * as pdfAttachments from '../../examples/electron/pdf-attachment.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
@@ -171,6 +173,7 @@ async function fixture(
           },
         }
       : name === './settings' ? settings
+      : name === './pdf-smoke' ? { checkPdfUpload: async () => {}, pdfSmokeReply: () => undefined }
       : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
       : name === './app-design' ? appDesign
       : name === './project-design' ? projectDesign
@@ -193,6 +196,8 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
+      : name === './docker-pdf' ? { pinDockerTarget: async (target: object) => ({ ...target, containerId: 'b'.repeat(64) }) }
+      : name === './pdf-attachment' ? pdfAttachments
       : name === './docker-profile' ? { hardwareWorkspaceBinding, readDockerProfile }
       : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
@@ -250,6 +255,85 @@ async function fixture(
     cleanup,
   }
 }
+
+it('submits only the PDF picked for the active session and retains the draft on rejection', async () => {
+  const send = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ runId: 'pdf-run' })
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+    send, dispose: async () => {},
+  }))
+  try {
+    await f.configure('fixture')
+    const source = join(f.dir, '采购 合同.pdf')
+    const bytes = readFileSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'))
+    writeFileSync(source, bytes)
+    const choose = f.handlers.get('agent:selectPdf')!
+    const submit = (id: string) => f.handlers.get('agent:send')!(f.trustedEvent, { text: '核对条款' }, id)
+    await expect(choose(f.trustedEvent, 'another instance')).rejects.toThrow('会话已变化')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [source] })
+    const draft = await choose(f.trustedEvent, 'instance')
+    expect(Object.keys(draft).sort()).toEqual(['id', 'name'])
+    expect(draft.name).toBe('采购 合同.pdf')
+    await expect(submit(source)).rejects.toThrow('附件已失效')
+    await expect(submit(draft.id)).rejects.toThrow('busy')
+    await expect(submit(draft.id)).resolves.toEqual({ runId: 'pdf-run' })
+    const mention = send.mock.lastCall![0].text.match(/@"([^"]+)"/)[1]
+    expect(readFileSync(join(f.dir, 'workspace', mention))).toEqual(bytes)
+    await expect(submit(draft.id)).rejects.toThrow('附件已失效')
+  } finally {
+    f.cleanup()
+  }
+})
+
+it.each(['invalid header', 'modified after selection'])('rejects a PDF with %s before copying it', async scenario => {
+  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-invalid-'))
+  try {
+    const workspace = join(root, 'workspace')
+    const source = join(root, '附件.pdf')
+    mkdirSync(workspace)
+    if (scenario === 'invalid header') writeFileSync(source, 'plain text')
+    else cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), source)
+    const selection = await pdfAttachments.selectPdf(source)
+    if (scenario === 'modified after selection') writeFileSync(source, '%PDF-replaced')
+    await expect(pdfAttachments.preparePdfReference(selection, workspace)).rejects.toThrow(
+      scenario === 'invalid header' ? 'PDF 标识' : '文件已变化',
+    )
+    expect(readdirSync(workspace)).toEqual([])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('references Docker PDFs by container path and copies external PDFs into distinct locations', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pdf-mount-'))
+  const discard = vi.fn(async () => {})
+  const copy = vi.fn(async () => discard)
+  const readable = vi.fn(async () => true)
+  const docker = vi.spyOn(dockerPdf, 'dockerPdfWorkspace').mockReturnValue({ readable, copy })
+  try {
+    const mounts = [{ hostPath: dir, containerPath: '/robot', readOnly: false }]
+    const workspace = join(dir, 'workspace')
+    mkdirSync(workspace)
+    for (const source of [join(workspace, '图纸.pdf'), join(dir, '图纸.pdf')]) {
+      cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), source)
+    }
+    const prepare = async (source: string) => pdfAttachments.preparePdfReference(await pdfAttachments.selectPdf(source), '/robot/workspace', { kind: 'docker', containerId: 'a'.repeat(64), mounts })
+    expect(await prepare(join(workspace, '图纸.pdf'))).toEqual({ mention: '@"/robot/workspace/图纸.pdf"', discard: undefined })
+    const first = await prepare(join(dir, '图纸.pdf'))
+    const second = await prepare(join(dir, '图纸.pdf'))
+    expect(first.mention).toContain('@"/robot/workspace/pdf-attachment-')
+    expect(first.mention).not.toBe(second.mention)
+    expect(copy).toHaveBeenCalledTimes(2)
+    expect(readable).toHaveBeenCalledWith('/robot/workspace/图纸.pdf')
+    readable.mockResolvedValue(false)
+    expect((await prepare(join(workspace, '图纸.pdf'))).mention).toContain('/pdf-attachment-')
+    await first.discard?.()
+    expect(discard).toHaveBeenCalledOnce()
+  } finally {
+    docker.mockRestore()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 describe('Electron Docker startup failure', () => {
   it.each([
@@ -319,11 +403,11 @@ it.each([
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',
     })
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'b'.repeat(64) }),
       domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs,
     }))
     expect(f.listSkills).toHaveBeenCalledWith(expect.objectContaining({
-      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: expect.objectContaining({ containerId: 'tb3-demo' }),
+      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: expect.objectContaining({ containerId: 'b'.repeat(64) }),
     }))
   } finally {
     create.mockRestore()
@@ -1122,7 +1206,7 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
       workspaceRoot: '/ros2_ws',
       outputDir: '/ros2_ws/delivery',
-      executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'b'.repeat(64) }),
       instructions: expect.stringContaining('当前场景为开发模组技能'),
       model: expect.objectContaining({ requestTimeoutMs: 120_000 }),
     }))

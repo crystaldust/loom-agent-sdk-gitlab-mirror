@@ -1,4 +1,4 @@
-# Loom Agent SDK 0.4.13 开发与对接文档
+# Loom Agent SDK 0.4.16 开发与对接文档
 
 `@loom/agent-sdk` 面向 Electron 主进程与 Node.js（>= 20.0.0）宿主。宿主通过公开 API 持有会话，Runtime 可运行在宿主或已启动的本机 Linux Docker 容器内。SDK 支持 Anthropic Messages 兼容端点、受控工具与按需启用的只读技能、历史查询和多账户隔离。
 
@@ -61,12 +61,12 @@ flowchart LR
 
 | 交付文件 | 用途 |
 |---|---|
-| loom-agent-sdk-0.4.13.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
+| loom-agent-sdk-0.4.16.tgz | 自包含 npm 包，含 ESM/CJS 入口、公开类型声明、三平台 Runtime 和 ripgrep，以及 Linux x64 Bridge |
 | INTEGRATION.md | 本入口文档（对应源码仓 docs/integration.md） |
 | integration/ | 12 份按模块拆分的完整专题文档目录 |
 | SHA256SUMS | 当前 tgz 的 SHA-256 校验摘要 |
 
-1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.13.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
+1. 校验并本地安装：`sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`），确认后执行 `npm install ./loom-agent-sdk-0.4.16.tgz`。三平台明细、Windows PowerShell 校验与完整打包规则见 [01 架构、平台与交付打包](integration/01-overview-and-architecture.md#3-交付物与平台矩阵)。
 2. 导入公开 API：
 
 ```ts

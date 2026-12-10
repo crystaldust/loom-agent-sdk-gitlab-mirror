@@ -212,7 +212,6 @@ import { jsonStringify } from './slowOperations.js'
 import { isPDFExtension } from './pdfUtils.js'
 import { getLocalISODate } from '../constants/common.js'
 import { getPDFPageCount } from './pdf.js'
-import { PDF_AT_MENTION_INLINE_THRESHOLD } from '../constants/apiLimits.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
 import { findRelevantMemories } from '../memdir/findRelevantMemories.js'
 import { memoryAge, memoryFreshnessText } from '../memdir/memoryAge.js'
@@ -300,7 +299,7 @@ export type CompactFileReferenceAttachment = {
 export type PDFReferenceAttachment = {
   type: 'pdf_reference'
   filename: string
-  pageCount: number
+  pageCount: number | null
   fileSize: number
   /** Path relative to CWD at creation time, for stable display */
   displayPath: string
@@ -2918,45 +2917,6 @@ export async function* getAttachmentMessages(
  * @param options Optional configuration for file reading
  * @returns A new_file attachment or null if the file couldn't be read
  */
-/**
- * Check if a PDF file should be represented as a lightweight reference
- * instead of being inlined. Returns a PDFReferenceAttachment for large PDFs
- * (more than PDF_AT_MENTION_INLINE_THRESHOLD pages), or null otherwise.
- */
-export async function tryGetPDFReference(
-  filename: string,
-): Promise<PDFReferenceAttachment | null> {
-  const ext = parse(filename).ext.toLowerCase()
-  if (!isPDFExtension(ext)) {
-    return null
-  }
-  try {
-    const [stats, pageCount] = await Promise.all([
-      getFsImplementation().stat(filename),
-      getPDFPageCount(filename),
-    ])
-    // Use page count if available, otherwise fall back to size heuristic (~100KB per page)
-    const effectivePageCount = pageCount ?? Math.ceil(stats.size / (100 * 1024))
-    if (effectivePageCount > PDF_AT_MENTION_INLINE_THRESHOLD) {
-      logEvent('tengu_pdf_reference_attachment', {
-        pageCount: effectivePageCount,
-        fileSize: stats.size,
-        hadPdfinfo: pageCount !== null,
-      } as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
-      return {
-        type: 'pdf_reference',
-        filename,
-        pageCount: effectivePageCount,
-        fileSize: stats.size,
-        displayPath: relative(getCwd(), filename),
-      }
-    }
-  } catch {
-    // If we can't stat the file, return null to proceed with normal reading
-  }
-  return null
-}
-
 export async function generateFileAttachment(
   filename: string,
   toolUseContext: ToolUseContext,
@@ -2982,16 +2942,21 @@ export async function generateFileAttachment(
     return null
   }
 
-  // Check file size before attempting to read (skip for PDFs — they have their own size/page handling below)
-  if (
-    mode === 'at-mention' &&
-    !isFileWithinReadSizeLimit(
-      filename,
-      getDefaultFileReadingLimits().maxSizeBytes,
-    )
-  ) {
-    const ext = parse(filename).ext.toLowerCase()
-    if (!isPDFExtension(ext)) {
+  if (mode === 'at-mention') {
+    // Let the normal Read tool deliver the document or the requested page images.
+    if (isPDFExtension(parse(filename).ext)) {
+      const stats = await getFsImplementation().stat(filename).catch(() => null)
+      if (!stats?.isFile()) return null
+      return {
+        type: 'pdf_reference',
+        filename,
+        pageCount: await getPDFPageCount(filename),
+        fileSize: stats.size,
+        displayPath: relative(getCwd(), filename),
+      }
+    }
+
+    if (!isFileWithinReadSizeLimit(filename, getDefaultFileReadingLimits().maxSizeBytes)) {
       try {
         const stats = await getFsImplementation().stat(filename)
         logEvent('tengu_attachment_file_too_large', {
@@ -3002,14 +2967,6 @@ export async function generateFileAttachment(
       } catch {
         // If we can't stat the file, proceed with normal reading (will fail later if file doesn't exist)
       }
-    }
-  }
-
-  // For large PDFs on @ mention, return a lightweight reference instead of inlining
-  if (mode === 'at-mention') {
-    const pdfRef = await tryGetPDFReference(filename)
-    if (pdfRef) {
-      return pdfRef
     }
   }
 

@@ -1,0 +1,58 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, it } from 'vitest'
+import { dockerPdfWorkspace, pinDockerTarget } from '../../examples/electron/docker-pdf.js'
+import { preparePdfReference, selectPdf } from '../../examples/electron/pdf-attachment.js'
+
+// Opt in with an already-local Linux image containing sh and coreutils (no pull).
+const image = process.env.LOOM_TEST_PDF_DOCKER_IMAGE
+it.skipIf(!image)('lets only the intended container user read an external PDF copy across UIDs', async () => {
+  const root = realpathSync(mkdtempSync(join(process.cwd(), 'dist', 'pdf-uid-')))
+  const workspace = join(root, 'workspace')
+  mkdirSync(workspace)
+  chmodSync(workspace, 0o777)
+  const docker = (...args: string[]) => execFileSync('docker', args)
+  let id: string | undefined
+  try {
+    id = docker('run', '-d', '--pull=never', '--network=none', '--cap-drop=ALL', '--user', '31001:31001',
+      '--tmpfs', '/native:mode=1777', '--mount', 'type=bind,source=' + workspace + ',target=/workspace', '--', image!, 'sleep', '120').toString().trim()
+    const file = join(process.cwd(), 'examples/electron/tests/fixtures/文字 样本.pdf')
+    const mounts = [{ hostPath: workspace, containerPath: '/workspace', readOnly: false }]
+    const user = '31002:31002'
+    const target = await pinDockerTarget({ kind: 'docker', mounts, containerId: id.slice(0, 12), user })
+    expect(target.containerId).toBe(id)
+    const run = (...args: string[]) => docker('exec', '--user', user, '--', id!, ...args)
+    // Container-native tmpfs avoids any UID translation by the desktop VM.
+    // Same private modes as the former host writer, same two numeric UIDs.
+    docker('exec', '--', id, 'sh', '-ec', 'umask 077; mkdir /native/control; printf content > /native/control/other.pdf; mkdir /native/shared; chmod 2777 /native/shared')
+    expect(() => run('cat', '/native/control/other.pdf')).toThrow(/Permission denied/)
+    const fd = await open(file, 'r')
+    try {
+      const discard = await dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-native', 'same.pdf', fd)
+      expect(run('cat', '/native/shared/pdf-attachment-native/same.pdf')).toEqual(readFileSync(file))
+      docker('exec', '--', id, 'test', '!', '-r', '/native/shared/pdf-attachment-native/same.pdf')
+      expect(run('stat', '-c', '%a', '/native/shared/pdf-attachment-native').toString().trim()).toBe('700')
+      await discard()
+      // A create error after mkdir (Linux NAME_MAX) must not leave an empty directory.
+      await expect(dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-failed', 'a'.repeat(256), fd)).rejects.toThrow()
+      run('test', '!', '-e', '/native/shared/pdf-attachment-failed')
+    } finally {
+      await fd.close()
+    }
+    // Exercise the real external selection + bind-mount handoff as well.
+    const prepared = await preparePdfReference(await selectPdf(file), '/workspace', target)
+    const path = prepared.mention.slice(2, -1)
+    const directory = path.slice(0, path.lastIndexOf('/'))
+    expect(run('cat', path)).toEqual(readFileSync(file))
+    expect(run('stat', '-c', '%u:%a', path).toString().trim()).toBe('31002:600')
+    expect(run('stat', '-c', '%u:%a', directory).toString().trim()).toBe('31002:700')
+    docker('exec', '--', id, 'test', '!', '-r', path)
+    await prepared.discard?.()
+    run('test', '!', '-e', directory)
+  } finally {
+    if (id) docker('rm', '-f', id)
+    rmSync(root, { recursive: true, force: true })
+  }
+})

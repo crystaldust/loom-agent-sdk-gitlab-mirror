@@ -29,7 +29,9 @@ contextBridge.exposeInMainWorld('agentChat', {
   configure: (config: SessionStartInput): Promise<ConfiguredSessionState> =>
     ipcRenderer.invoke('agent:configure', config),
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
-  send: (input: string | RunInput): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
+  selectPdf: (instanceId: string): Promise<{ id: string; name: string } | null> => ipcRenderer.invoke('agent:selectPdf', instanceId),
+  removePdf: (id: string): Promise<void> => ipcRenderer.invoke('agent:removePdf', id),
+  send: (input: string | RunInput, pdfId?: string): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input, pdfId),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
   resolveProject: (locator: ProjectLocator, userId?: string): Promise<ProjectResolution> =>
     ipcRenderer.invoke('demo:resolveProject', locator, userId),
