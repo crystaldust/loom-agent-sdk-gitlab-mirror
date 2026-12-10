@@ -715,6 +715,27 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     return node?.querySelector('.msg-text') ?? node
   }
 
+  function enableMarkdownLink(link, url) {
+    const status = document.createElement('span')
+    status.setAttribute('role', 'status')
+    link.after(status)
+
+    let opening = false
+    link.addEventListener('click', async event => {
+      event.preventDefault()
+      if (opening) return
+      opening = true
+      status.textContent = ''
+      try {
+        await window.agentChat.openMarkdownLink(url)
+      } catch {
+        if (status.isConnected) status.textContent = '（无法打开链接）'
+      } finally {
+        opening = false
+      }
+    })
+  }
+
   function setMessageText(node, text, completed) {
     rawMessageText.set(node, text)
     const body = messageTextNode(node)
@@ -743,7 +764,11 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
               continue
             }
           }
-          if (!/^https?:\/\//i.test(url)) link.removeAttribute('href')
+          if (!/^https?:\/\//i.test(url)) {
+            link.removeAttribute('href')
+            continue
+          }
+          enableMarkdownLink(link, url)
         }
         body.replaceChildren(template.content)
         body.classList.add('markdown')

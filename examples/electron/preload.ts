@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('agentChat', {
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
   send: (input: string | RunInput): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
+  openMarkdownLink: (href: string): Promise<void> => ipcRenderer.invoke('agent:openMarkdownLink', href),
   resolveProject: (locator: ProjectLocator, userId?: string): Promise<ProjectResolution> =>
     ipcRenderer.invoke('demo:resolveProject', locator, userId),
   previewHostAction: (action: DialogAction, userId?: string): Promise<HostActionPreview> =>

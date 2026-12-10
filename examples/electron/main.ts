@@ -1,11 +1,11 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, URL } from 'node:url'
 import {
   createSessionManager,
   deletePersistedSession,
@@ -137,7 +137,9 @@ const diagramSmokeMode = process.argv.includes('--smoke-diagram')
 const smokeMode = diagramSmokeMode || process.argv.includes('--smoke') || process.env.LOOM_ELECTRON_SMOKE === '1'
 const smokeReloadPrompt = 'Reload an active Electron turn'
 const smokePartialText = '## Reload check\n\nThe assistant is **stream'
-const smokeFullText = smokePartialText + 'ing before reload.**\n\n| Status |\n| --- |\n| Ready |\n\nSee the note.[^reply]\n\n[^reply]: The original text is copyable.'
+const smokeMarkdownLink = 'https://example.invalid/reference?section=1#details'
+const smokeFullText = smokePartialText + 'ing before reload.**\n\n| Status |\n| --- |\n| Ready |\n\n'
+  + `See the [reference](${smokeMarkdownLink}) and the note.[^reply]\n\n[^reply]: The original text is copyable.`
 const smokeThinkingPrompt = '读取工作区文件并验证模型思考。'
 const smokeThinkingPartial = '我先读取工作区文件。'
 const smokeThinkingFull = smokeThinkingPartial + '然后核对返回内容。'
@@ -1287,6 +1289,15 @@ function registerIpc(): void {
     clipboard.writeText(text)
   })
 
+  ipcMain.handle('agent:openMarkdownLink', async (evt, href: unknown) => {
+    assertTrustedIpcSender(evt)
+    const invalidLink = '仅支持不含凭据的 HTTP 或 HTTPS 链接'
+    if (typeof href !== 'string' || !/^https?:\/\//i.test(href) || !URL.canParse(href)) throw new Error(invalidLink)
+    const url = new URL(href)
+    if (url.username || url.password) throw new Error(invalidLink)
+    await shell.openExternal(url.href)
+  })
+
   ipcMain.handle('agent:saveDiagramPng', async (evt, view: unknown, bytes: unknown) => {
     assertTrustedIpcSender(evt)
     if (view !== 'workflow' && view !== 'systemDesign') throw new Error('无效的图类型')
@@ -1484,6 +1495,64 @@ async function waitForSmokeUi(window: BrowserWindow, condition: string, label: s
   `)
 }
 
+async function checkMarkdownNavigation(window: BrowserWindow): Promise<void> {
+  const openExternal = shell.openExternal
+  const openedLinks: string[] = []
+  shell.openExternal = async (url) => {
+    openedLinks.push(url)
+    if (openedLinks.length === 1) throw new Error('Smoke browser launch failed')
+  }
+  try {
+    const { footnoteFocused, ipcAvailable } = await window.webContents.executeJavaScript(`
+      (async () => {
+        const messages = document.getElementById('messages');
+        const body = messages.querySelector('.msg.assistant .msg-text.markdown');
+        const footnote = body?.querySelector('[data-footnote-ref]');
+        const link = body?.querySelector(${JSON.stringify(`a[href="${smokeMarkdownLink}"]`)});
+        if (!footnote || !link) throw new Error('Markdown footnote or link was not rendered');
+        footnote.click();
+        const footnoteFocused = document.activeElement?.id === footnote.hash.slice(1);
+        // Leave scrollable content below the reply to simulate reading an older message.
+        const spacer = document.createElement('div');
+        spacer.style.height = messages.clientHeight + 'px';
+        messages.append(spacer);
+        try {
+          link.focus({ preventScroll: true });
+          link.scrollIntoView({ block: 'center' });
+          const scrollBefore = messages.scrollTop;
+          const errorText = '无法打开链接';
+          link.click();
+          const deadline = Date.now() + 5000;
+          while (!messages.textContent.includes(errorText) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          if (messages.scrollTop !== scrollBefore) throw new Error('Markdown link failure scrolled the transcript');
+          const status = link.nextElementSibling;
+          if (!status?.matches('[role="status"]') || !status.textContent.includes(errorText)) {
+            throw new Error('Markdown link failure was not shown next to the link');
+          }
+          link.click();
+          const ipcAvailable = Boolean(await window.agentChat.getState());
+          if (messages.textContent.includes(errorText) || messages.scrollTop !== scrollBefore) {
+            throw new Error('Markdown link retry left stale feedback or moved the transcript');
+          }
+          return { footnoteFocused, ipcAvailable };
+        } finally {
+          spacer.remove();
+        }
+      })()
+    `)
+    if (!footnoteFocused || !ipcAvailable || window.webContents.getURL() !== trustedUiUrl) {
+      throw new Error('Markdown navigation did not preserve the chat page and its footnote')
+    }
+    if (openedLinks.length !== 2 || openedLinks.some(url => url !== smokeMarkdownLink)) {
+      throw new Error('Markdown link did not request exactly one browser launch per attempt')
+    }
+  } finally {
+    shell.openExternal = openExternal
+  }
+}
+
 async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string, baseUrl: string): Promise<void> {
   const options: SessionStartInput = {
     baseUrl, workspaceRoot,
@@ -1564,18 +1633,7 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
         && /[0-9]/.test(node.querySelector('.tool-duration')?.textContent)).length === 2`
     await waitForSmokeUi(window, [singleUser, fullAssistant, messageTimesVisible, twoCompletedTools, '!document.getElementById("sendBtn").disabled'].join(' && '), 'completed history and tool timings visible after reload')
 
-    const footnoteNavigation = await window.webContents.executeJavaScript(`
-      (async () => {
-        const footnote = document.querySelector('.msg.assistant [data-footnote-ref]');
-        if (!footnote) throw new Error('Markdown footnote was not rendered');
-        footnote.click();
-        await new Promise(resolve => setTimeout(resolve, 25));
-        return { hasFragment: Boolean(location.hash), ipcAvailable: Boolean(await window.agentChat.getState()) };
-      })()
-    `)
-    if (footnoteNavigation.hasFragment || !footnoteNavigation.ipcAvailable) {
-      throw new Error('Markdown navigation changed the chat page identity')
-    }
+    await checkMarkdownNavigation(window)
 
     const writeClipboard = clipboard.writeText
     let copiedReply: string | undefined

@@ -63,6 +63,7 @@ async function fixture(
   const encryptedKeys = new Map<string, string>()
   const exitCodes: number[] = []
   const copiedTexts: string[] = []
+  const openExternal = vi.fn(async (_url: string) => {})
   const sentEvents: { channel: string; event: unknown }[] = []
   let historyReads = 0
   const historyCalls: { method: string; options: unknown }[] = []
@@ -113,6 +114,7 @@ async function fixture(
     clipboard: {
       writeText: (text: string) => { copiedTexts.push(text) },
     },
+    shell: { openExternal },
     dialog: {
       showOpenDialog: showProjectDialog,
       showMessageBox: showProfileDialog,
@@ -237,7 +239,7 @@ async function fixture(
     baseUrl: 'http://127.0.0.1', model, apiKey: 'next-fixture-key', workspaceRoot: workspace, ...options,
   })
   return {
-    dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, sentEvents, create,
+    dir, configure, handlers, trustedEvent, mainFrame, appEvents, exitCodes, logError, copiedTexts, openExternal, sentEvents, create,
     prepareHardwareDocker, showProjectDialog, showProfileDialog, importHardwareProject, listSkills, saved: () => settings.loadSettings(settingsPath),
     hardwareProject, restoreHardwareProject, restart: launch,
     getWindowOptions: () => capturedWindowOptions,
@@ -701,6 +703,26 @@ describe('Electron configuration persistence', () => {
         { id: 'm-1', role: 'user', text: 'hello history', runId: 'r-prev', timestamp: 1 },
       ])
       expect(f.getHistoryReads()).toBe(1)
+    } finally {
+      f.cleanup()
+    }
+  })
+
+  it('opens web links from the trusted Markdown view only', async () => {
+    const f = await fixture(async () => { throw new Error('Unexpected session') })
+    try {
+      const openLink = f.handlers.get('agent:openMarkdownLink')
+      expect(openLink).toBeTypeOf('function')
+      const https = 'https://example.invalid/reference?section=1#details'
+      const http = 'http://example.invalid/reference'
+      await expect(openLink!(f.trustedEvent, https)).resolves.toBeUndefined()
+      await expect(openLink!(f.trustedEvent, http)).resolves.toBeUndefined()
+      await expect(openLink!({ ...f.trustedEvent, senderFrame: { ...f.mainFrame } }, https))
+        .rejects.toThrow('Untrusted IPC sender frame')
+      for (const value of [null, 'https://', '/reference', 'file:///tmp/reference.txt', 'https://user@example.invalid/']) {
+        await expect(openLink!(f.trustedEvent, value)).rejects.toThrow('仅支持不含凭据的 HTTP 或 HTTPS 链接')
+      }
+      expect(f.openExternal.mock.calls).toEqual([[https], [http]])
     } finally {
       f.cleanup()
     }
