@@ -21,7 +21,7 @@
     "test:hardware": "npm run build:ts && node --test tests/hardware-project.test.cjs"
   },
   "dependencies": {
-    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.17.tgz",
+    "@loom/agent-sdk": "file:../../dist/delivery/loom-agent-sdk-0.4.13.tgz",
     "@xyflow/react": "^13.0.0",
     "elkjs": "^0.12.1",
     "html-to-image": "1.11.11",

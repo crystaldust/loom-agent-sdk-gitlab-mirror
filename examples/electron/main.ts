@@ -26,7 +26,7 @@ import {
   type SkillsStatus,
 } from '@loom/agent-sdk'
 import { isContextTokenLimit, isSkillDirectoryList, loadSettings, saveSettingsFile, writePrivateJsonFile, type SavedSettings } from './settings'
-import { checkPdfUpload, pdfSmokeReply } from './pdf-smoke'
+import { checkDocumentUpload, documentSmokeReply } from './document-smoke'
 import { checkSkillsDemo } from './skills-smoke'
 import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
@@ -43,8 +43,8 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
-import { pinDockerTarget } from './docker-pdf'
-import { discardPdfOnFailure, preparePdfReference, selectPdf, type SelectedPdf } from './pdf-attachment'
+import { pinDockerTarget } from './docker-attachment'
+import { discardDocumentOnFailure, prepareDocumentReference, selectDocument, type SelectedDocument } from './document-attachment'
 import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
 import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
@@ -115,8 +115,9 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   session: AgentSession
   sessionInstanceId: string
   workspaceRoot: string
-  pdfTarget?: DockerExecutionTarget
-  selectedPdf?: SelectedPdf
+  attachmentTarget?: DockerExecutionTarget
+  selectedDocument?: SelectedDocument
+  documentPreparation?: AbortController
   history: Map<string, ChatRecord>
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
@@ -385,14 +386,14 @@ async function ensureMockSseServer(): Promise<string> {
             usage: { input_tokens: 42, output_tokens: 1 },
           },
         })
-        const pdfReply = smokeDirectory && pdfSmokeReply(messages)
-        if (pdfReply) {
-          if (pdfReply.input) {
-            sendToolUse(0, pdfReply.id, 'Read', pdfReply.input)
+        const attachmentReply = smokeDirectory && documentSmokeReply(messages)
+        if (attachmentReply) {
+          if (attachmentReply.input) {
+            sendToolUse(0, attachmentReply.id, 'Read', attachmentReply.input)
             finish('tool_use')
           } else {
             sendEvt('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
-            sendTextDelta(pdfReply.text)
+            sendTextDelta(attachmentReply.text)
             sendEvt('content_block_stop', { index: 0 })
             finish('end_turn')
           }
@@ -808,6 +809,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
     if (drawingRun?.runId === event.runId) finishDrawingRun(liveChat)
   } else if (event.type === 'session.state' && event.state === 'closed') {
+    liveChat.documentPreparation?.abort()
     stopRunBudget(liveChat)
     finishDrawingRun(liveChat)
     disposeDrawingWorkspace(liveChat.drawingWorkspace ?? liveChat.assistantDraft)
@@ -1076,7 +1078,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
-      workspaceRoot: designPath ? realpathSync(workspaceRoot) : workspaceRoot, pdfTarget: pinnedTarget,
+      workspaceRoot: designPath ? realpathSync(workspaceRoot) : workspaceRoot, attachmentTarget: pinnedTarget,
       allowedHostActions: knowledge.allowedHostActions, designPath, assistantDraft, projectDesign, drawingWorkspace,
       knowledgeDir: !dockerProfile ? domainKnowledgeDir : undefined,
       streamingTimestamps: new Map(),
@@ -1399,40 +1401,51 @@ function registerIpc(): void {
     return previewDemoAction(action.data, userId)
   })
 
-  ipcMain.handle('agent:selectPdf', async (evt, instanceId: unknown) => {
+  ipcMain.handle('agent:selectDocument', async (evt, instanceId: unknown) => {
     assertTrustedIpcSender(evt)
     const chat = liveChat
     if (!chat || instanceId !== chat.sessionInstanceId) throw new Error('会话已变化')
     const result = await dialog.showOpenDialog(mainWindow!, {
-      title: '选择 PDF 附件', filters: [{ name: 'PDF 文档', extensions: ['pdf'] }], properties: ['openFile'],
+      title: '选择文档附件', filters: [{ name: 'PDF 和 Word 文档', extensions: ['pdf', 'docx'] }], properties: ['openFile'],
     })
     if (result.canceled || !result.filePaths.length) return null
-    const pdf = await selectPdf(result.filePaths[0])
+    const attachment = await selectDocument(result.filePaths[0])
     if (liveChat !== chat || manager.getSession() !== chat.session) throw new Error('会话已变化')
-    chat.selectedPdf = pdf
-    return { id: pdf.id, name: pdf.name }
+    chat.selectedDocument = attachment
+    return { id: attachment.id, name: attachment.name }
   })
 
-  ipcMain.handle('agent:removePdf', (evt, id: unknown) => {
+  ipcMain.handle('agent:removeDocument', (evt, id: unknown) => {
     assertTrustedIpcSender(evt)
-    if (liveChat?.selectedPdf && liveChat.selectedPdf.id === id) delete liveChat.selectedPdf
+    if (liveChat?.selectedDocument && liveChat.selectedDocument.id === id) delete liveChat.selectedDocument
   })
 
-  ipcMain.handle('agent:send', async (evt, input: unknown, pdfId?: unknown) => {
+  ipcMain.handle('agent:send', async (evt, input: unknown, attachmentId?: unknown) => {
     assertTrustedIpcSender(evt)
     const run = readRunInput(input)
-    if (pdfId === undefined) return runWithBudget(run, (session, runInput) => session.send(runInput))
+    if (attachmentId === undefined) return runWithBudget(run, (session, runInput) => session.send(runInput))
     const chat = liveChat
-    const pdf = chat?.selectedPdf
-    if (!chat || !pdf || pdf.id !== pdfId) throw new Error('附件已失效，请重新选择')
-    const prepared = await preparePdfReference(pdf, chat.workspaceRoot, chat.pdfTarget, startupShutdown.signal)
+    const attachment = chat?.selectedDocument
+    if (!chat || !attachment || attachment.id !== attachmentId) throw new Error('附件已失效，请重新选择')
+    if (chat.documentPreparation) throw new Error('正在准备文档附件')
+    const preparation = new AbortController()
+    const signal = AbortSignal.any([startupShutdown.signal, preparation.signal])
+    chat.documentPreparation = preparation
+    let discard: (() => Promise<void>) | undefined
     try {
-      if (liveChat !== chat || chat.selectedPdf !== pdf || manager.getSession() !== chat.session) throw new Error('附件或会话已变化')
+      const prepared = await prepareDocumentReference(attachment, chat.workspaceRoot, chat.attachmentTarget, signal)
+      discard = prepared.discard
+      signal.throwIfAborted()
+      // From this point cancellation belongs to the SDK run. No await before submission.
+      delete chat.documentPreparation
+      if (liveChat !== chat || chat.selectedDocument !== attachment || manager.getSession() !== chat.session) throw new Error('附件或会话已变化')
       const result = await runWithBudget({ ...run, text: run.text + '\n' + prepared.mention }, (session, runInput) => session.send(runInput))
-      if (chat.selectedPdf === pdf) delete chat.selectedPdf
+      if (chat.selectedDocument === attachment) delete chat.selectedDocument
       return result
     } catch (error) {
-      return discardPdfOnFailure(error, prepared.discard)
+      return discardDocumentOnFailure(error, discard)
+    } finally {
+      if (chat.documentPreparation === preparation) delete chat.documentPreparation
     }
   })
 
@@ -1457,7 +1470,13 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:cancel', async (evt) => {
     assertTrustedIpcSender(evt)
-    return manager.getSession()?.cancel() ?? { confirmed: true }
+    const session = manager.getSession()
+    const pending = liveChat?.session === session && liveChat?.documentPreparation
+    if (pending) {
+      pending.abort(new Error('已取消文档发送'))
+      if (!session?.getState().activeRun) return { confirmed: true }
+    }
+    return session?.cancel() ?? { confirmed: true }
   })
 
   ipcMain.handle('agent:getState', async (evt) => {
@@ -2155,7 +2174,7 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     await checkProjectNavigation(mainWindow, () => manager.closeSession())
     await manager.closeSession()
     await mainWindow.loadFile(join(__dirname, 'index.html'))
-    await checkPdfUpload(mainWindow, (condition, label) => waitForSmokeUi(mainWindow!, condition, label))
+    await checkDocumentUpload(mainWindow, (condition, label) => waitForSmokeUi(mainWindow!, condition, label))
   }
   app.quit()
 }

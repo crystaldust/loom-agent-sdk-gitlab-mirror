@@ -79,6 +79,7 @@ export const PDF_EXTRACT_SIZE_THRESHOLD = 3 * 1024 * 1024 // 3 MB
  * this are rejected to avoid processing extremely large files.
  */
 export const PDF_MAX_EXTRACT_SIZE = 100 * 1024 * 1024 // 100 MB
+export const DOCX_MAX_FILE_SIZE = 100 * 1024 * 1024
 
 /**
  * Max pages the Read tool will extract in a single call with the pages parameter.

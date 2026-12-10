@@ -305,6 +305,14 @@ export type PDFReferenceAttachment = {
   displayPath: string
 }
 
+export type DocxReferenceAttachment = {
+  type: 'docx_reference'
+  range?: { offset: number; limit: number }
+  filename: string
+  fileSize: number
+  displayPath: string
+}
+
 export type AlreadyReadFileAttachment = {
   type: 'already_read_file'
   filename: string
@@ -429,6 +437,7 @@ export type Attachment =
   | FileAttachment
   | CompactFileReferenceAttachment
   | PDFReferenceAttachment
+  | DocxReferenceAttachment
   | AlreadyReadFileAttachment
   /**
    * An at-mentioned file was edited
@@ -1875,9 +1884,8 @@ async function processAtMentionedFiles(
 
   const appState = toolUseContext.getAppState()
   const results = await Promise.all(
-    files.map(async file => {
+    files.map(async ({ filename, lineStart, lineEnd }) => {
       try {
-        const { filename, lineStart, lineEnd } = parseAtMentionedFileLines(file)
         const absoluteFilename = expandPath(filename)
 
         if (
@@ -1886,6 +1894,10 @@ async function processAtMentionedFiles(
           return null
         }
 
+        if (parse(absoluteFilename).ext.toLowerCase() === '.docx') {
+          const access = await FileReadTool.checkPermissions({ file_path: absoluteFilename }, toolUseContext)
+          if (access.behavior !== 'allow') return null
+        }
         // Check if it's a directory
         try {
           const stats = await stat(absoluteFilename)
@@ -2729,51 +2741,31 @@ async function getSkillListingAttachments(
 // getTurnZeroSkillDiscovery — keeps the 'skill_discovery' string literal inside
 // a feature-gated module so it doesn't leak into external builds.
 
-export function extractAtMentionedFiles(content: string): string[] {
-  // Extract filenames mentioned with @ symbol, including line range syntax: @file.txt#L10-20
-  // Also supports quoted paths for files with spaces: @"my/file with spaces.txt"
-  // Example: "foo bar @baz moo" would extract "baz"
-  // Example: 'check @"my file.txt" please' would extract "my file.txt"
+// Consume the entire quoted path before scanning for other mentions. Characters
+// inside the quotes belong to the filename; only a suffix outside names lines.
+const quotedFileMention = /(^|\s)@"((?:\\"|[^"])+)"(?:#L(\d+)(?:-(\d+))?)?/g
 
-  // Two patterns: quoted paths and regular paths.
-  // Quoted paths support backslash-escaped quotes (@"foo \"bar\".md") so filenames
-  // containing `"` stay parseable; a backslash NOT followed by `"` is a literal
-  // backslash, so legacy hand-typed Windows paths (@"C:\Users\me\my file.txt",
-  // trailing-backslash dirs included via regex backtracking) parse unchanged.
-  const quotedAtMentionRegex = /(^|\s)@"((?:\\"|[^"])+)"/g
-  const regularAtMentionRegex = /(^|\s)@([^\s]+)\b/g
-
-  const quotedMatches: string[] = []
-  const regularMatches: string[] = []
-
-  // Extract quoted mentions first (skip agent mentions like @"code-reviewer (agent)")
-  let match
-  while ((match = quotedAtMentionRegex.exec(content)) !== null) {
-    const inner = match[2]?.replace(/\\"/g, '"') // unescape \" → "
-    if (inner && !inner.endsWith(' (agent)')) {
-      quotedMatches.push(inner) // The content inside quotes
+export function extractAtMentionedFiles(content: string): AtMentionedFileLines[] {
+  const refs: AtMentionedFileLines[] = []
+  const remaining = content.replace(quotedFileMention, (_match, space: string, path: string, start?: string, end?: string) => {
+    const filename = path.replace(/\\"/g, '"')
+    if (!filename.endsWith(' (agent)')) {
+      const lineStart = start === undefined ? undefined : Number(start)
+      refs.push({ filename, lineStart, lineEnd: end === undefined ? lineStart : Number(end) })
     }
-  }
-
-  // Extract regular mentions
-  const regularMatchArray = content.match(regularAtMentionRegex) || []
-  regularMatchArray.forEach(match => {
-    const filename = match.slice(match.indexOf('@') + 1)
-    // Don't include if it starts with a quote (already handled as quoted)
-    if (!filename.startsWith('"')) {
-      regularMatches.push(filename)
-    }
+    return space + '_' // Keep a non-whitespace boundary for adjacent text.
   })
-
-  // Combine and deduplicate
-  return uniq([...quotedMatches, ...regularMatches])
+  for (const match of remaining.matchAll(/(?:^|\s)@([^\s]+)\b/g)) {
+    if (!match[1]!.startsWith('"')) refs.push(parseAtMentionedFileLines(match[1]!))
+  }
+  return uniqBy(refs, ref => JSON.stringify([ref.filename, ref.lineStart, ref.lineEnd]))
 }
 
 export function extractMcpResourceMentions(content: string): string[] {
   // Extract MCP resources mentioned with @ symbol in format @server:uri
   // Example: "@server1:resource/path" would extract "server1:resource/path"
   const atMentionRegex = /(^|\s)@([^\s]+:[^\s]+)\b/g
-  const matches = content.match(atMentionRegex) || []
+  const matches = content.replace(quotedFileMention, '$1_').match(atMentionRegex) || []
 
   // Remove the prefix (everything before @) from each match
   return uniq(matches.map(match => match.slice(match.indexOf('@') + 1)))
@@ -2799,7 +2791,7 @@ export function extractAgentMentions(content: string): string[] {
 
   // Match unquoted format: @agent-<type>
   const unquotedAgentRegex = /(^|\s)@(agent-[\w:.@-]+)/g
-  const unquotedMatches = content.match(unquotedAgentRegex) || []
+  const unquotedMatches = content.replace(quotedFileMention, '$1_').match(unquotedAgentRegex) || []
   for (const m of unquotedMatches) {
     results.push(m.slice(m.indexOf('@') + 1))
   }
@@ -2931,6 +2923,7 @@ export async function generateFileAttachment(
   | FileAttachment
   | CompactFileReferenceAttachment
   | PDFReferenceAttachment
+  | DocxReferenceAttachment
   | AlreadyReadFileAttachment
   | null
 > {
@@ -2944,9 +2937,15 @@ export async function generateFileAttachment(
 
   if (mode === 'at-mention') {
     // Let the normal Read tool deliver the document or the requested page images.
-    if (isPDFExtension(parse(filename).ext)) {
+    const ext = parse(filename).ext.toLowerCase()
+    if (ext === '.docx' || isPDFExtension(ext)) {
       const stats = await getFsImplementation().stat(filename).catch(() => null)
       if (!stats?.isFile()) return null
+      if (ext === '.docx') {
+        const range = offset !== undefined && limit !== undefined && Number.isSafeInteger(offset) &&
+          Number.isSafeInteger(limit) && offset > 0 && limit > 0 ? { offset, limit } : undefined
+        return { type: 'docx_reference', filename, fileSize: stats.size, range, displayPath: relative(getCwd(), filename) }
+      }
       return {
         type: 'pdf_reference',
         filename,

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate'
 import { afterEach, describe, expect, it } from 'vitest'
 import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { readDiagramSkillRestrictions } from '../../examples/electron/diagram-availability.js'
@@ -249,6 +250,162 @@ afterEach(() => {
 })
 
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
+  const docxSample = readFileSync(new URL('../../examples/electron/tests/fixtures/到货 验收.docx', import.meta.url))
+  const signedSample = readFileSync(new URL('../../examples/electron/tests/fixtures/到货验收（签章样本）.docx', import.meta.url))
+  function docxWithParagraphs(paragraphs: string[]) {
+    const parts = unzipSync(docxSample)
+    const body = paragraphs.map(s => '<w:p><w:r><w:t>' + s + '</w:t></w:r></w:p>').join('')
+    parts['word/document.xml'] = strToU8(strFromU8(parts['word/document.xml']!).replace(/<w:body>[\s\S]*?<\/w:body>/, '<w:body>' + body + '</w:body>'))
+    return Buffer.from(zipSync(parts))
+  }
+
+  async function runDocxRead(bytes: Buffer, prompt: (filename: string, path: string) => string, input: { offset?: number; limit?: number; docx_image?: number } = {}, readImage = false, filename = '到货 验收.DOCX') {
+    const workspace = makeTempDir('loom-docx-')
+    const filePath = join(workspace, filename)
+    writeFileSync(filePath, bytes)
+    const requests: Record<string, unknown>[] = []
+    const routes: string[] = []
+    const server = createServer(async (req, res) => {
+      routes.push(req.url?.split('?')[0] ?? '')
+      requests.push(await readJsonBody(req))
+      if (requests.length === 1) sendAnthropicSseToolUse(res, [{ id: 'read_docx', name: 'Read', input: { file_path: filePath, ...input } }])
+      else if (readImage && requests.length === 2) {
+        const block = JSON.stringify(requests[1]!.messages).match(/未读取：docx_image=(\d+)/)
+        if (block) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_seal', name: 'Read', input: { file_path: filePath, docx_image: Number(block[1]) } }])
+          return
+        }
+        sendAnthropicSseText(res, '未找到图片标记。')
+      } else sendAnthropicSseText(res, '已核对。')
+    })
+    let session: AgentSession | undefined
+    try {
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+      session = await SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled', onEvent: () => {},
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-flash', apiKey: 'sk-test-docx', maxContextTokens: 64000, maxOutputTokens: 2048 },
+      }, { homeDir: makeTempDir('loom-docx-home-'), runtimePath: HOST_RUNTIME })
+      const result = await session.run({ text: prompt(filename, filePath) })
+      expect(result.status).toBe('completed')
+      expect(routes).toEqual(Array(readImage ? 3 : 2).fill('/anthropic/v1/messages'))
+      for (const [index, request] of requests.entries()) {
+        const messages = JSON.stringify(request.messages)
+        expect(messages).not.toMatch(/"type":"document"|"file_id":/)
+        if (index < 2) expect(messages).not.toContain('"type":"image"')
+        expect(messages).not.toContain(bytes.toString('base64'))
+      }
+      const first = JSON.stringify(requests[0]!.messages)
+      const turns = requests[1]!.messages as { content: { tool_use_id?: string; content?: unknown; is_error?: boolean }[] }[]
+      const toolResult = turns.flatMap(turn => turn.content).find(block => block.tool_use_id === 'read_docx')
+      expect(toolResult).toBeDefined()
+      const text = typeof toolResult?.content === 'string' ? toolResult.content :
+        (toolResult?.content as { text?: string }[]).map(block => block.text).join('\n')
+      return { first, text, isError: toolResult?.is_error === true, requests }
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  }
+
+  it.each(['direct', 'mention'])('returns local DOCX paragraphs and table rows through %s Read', async mode => {
+    const { first, text, isError } = await runDocxRead(docxSample, (name, path) => mode === 'mention' ? `请阅读 @"${name}"` : '请读取 ' + path)
+    expect(isError).toBe(false)
+    expect(first.includes('Referenced DOCX:')).toBe(mode === 'mention')
+    if (mode === 'mention') expect(first).toContain('Use Read')
+    expect(first).not.toMatch(/青松仓库|十七件/)
+    expect(text).toMatch(/本次验收地点为青松仓库。[\s\S]*物料\t到货数量[\s\S]*蓝色阀门\t十七件[\s\S]*铜制接头\t三十二件[\s\S]*验收人已完成数量复核。/)
+  })
+
+  it.each(['表格里的蓝色阀门到货多少件？', '验收印章上写了什么？'])('sends only the requested DOCX evidence for %s', async question => {
+    const visual = question.includes('印章')
+    const { first, text, isError, requests } = await runDocxRead(signedSample, name => question + ' @"' + name + '"', {}, visual)
+    expect(first).toContain('Referenced DOCX:')
+    expect(first).not.toMatch(/十七件|松岚验收专用章|docx_image=1/)
+    expect(isError).toBe(false)
+    expect(text).toContain('蓝色阀门\t十七件')
+    expect(text).toContain('验收签章：[内嵌图片，未读取：docx_image=1]')
+    expect(text).not.toContain('松岚验收专用章')
+    if (visual) {
+      const turns = requests[2]!.messages as { content: { tool_use_id?: string; content?: unknown }[] }[]
+      const result = turns.flatMap(turn => turn.content).find(block => block.tool_use_id === 'read_seal')
+      const png = unzipSync(signedSample)['word/media/image1.png']!
+      expect(result?.content).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from(png).toString('base64') } }])
+      expect(JSON.stringify(turns).match(/"type":"image"/g)).toHaveLength(1)
+    }
+  })
+
+  it('sends an embedded DOCX JPEG as image/jpeg', async () => {
+    const jpeg = readFileSync(new URL('../fixtures/embedded-image.jpg', import.meta.url))
+    const parts = unzipSync(signedSample)
+    delete parts['word/media/image1.png']
+    parts['word/media/image1.jpeg'] = jpeg
+    const rels = 'word/_rels/document.xml.rels'
+    parts[rels] = strToU8(strFromU8(parts[rels]!).replace('media/image1.png', 'media/image1.jpeg'))
+    parts['[Content_Types].xml'] = strToU8(strFromU8(parts['[Content_Types].xml']!).replace('</Types>', '<Override PartName="/word/media/image1.jpeg" ContentType="image/jpeg"/></Types>'))
+    const { requests } = await runDocxRead(Buffer.from(zipSync(parts)), name => '查看图片 @"' + name + '"', {}, true)
+    expect(JSON.stringify(requests[2]!.messages)).toContain('"media_type":"image/jpeg"')
+    expect(JSON.stringify(requests[2]!.messages)).toContain(jpeg.toString('base64'))
+  })
+
+  it('returns a local Read error instead of sending a truncated DOCX image', async () => {
+    const parts = unzipSync(signedSample)
+    const part = 'word/media/image1.png'
+    parts[part] = parts[part]!.subarray(0, -12)
+    const { isError, text } = await runDocxRead(Buffer.from(zipSync(parts)), name => '请核对验收印章：' + name, { docx_image: 1 })
+    expect(isError).toBe(true)
+    expect(text).toContain('incomplete embedded DOCX image')
+  })
+
+  it('rejects DOCX image selection combined with line selection', async () => {
+    const { isError, text } = await runDocxRead(signedSample, name => '查看图片 ' + name, { offset: 1, docx_image: 1 })
+    expect(isError).toBe(true)
+    expect(text).toContain('without line or page options')
+  })
+
+  it('returns a numbered blank DOCX paragraph', async () => {
+    const { text, isError } = await runDocxRead(docxWithParagraphs(['', '第二段']), name => '请读取 ' + name, { offset: 1, limit: 1 })
+    expect(isError).toBe(false)
+    expect(text).toBe('1\t')
+  })
+
+  it('retains the requested DOCX line range in the reference sent to the model', async () => {
+    const { first, text } = await runDocxRead(docxSample, name => `请阅读 @"${name}"#L4-5`, { offset: 4, limit: 2 })
+    expect(first).toContain('Use Read with offset 4 and limit 2')
+    expect(first).not.toMatch(/青松仓库|十七件/)
+    expect(text).toContain('4\t蓝色阀门\t十七件')
+    expect(text).not.toContain('青松仓库')
+  })
+
+  it('keeps the quoted DOCX filename literal and attaches only the selected document', async () => {
+    const { first } = await runDocxRead(docxSample, (name, path) => {
+      for (const other of ['清单', '备忘.txt', 'notes.txt']) writeFileSync(join(path, '..', other), 'unrelated attachment text')
+      return '请阅读 @"' + name + '"#L4-5@notes.txt'
+    }, { offset: 4, limit: 2 }, false, '清单#1 @备忘.txt 附件.docx')
+    expect(first).not.toContain('unrelated attachment text')
+    expect(first).toContain('Referenced DOCX:')
+    expect(first).toContain('清单#1 @备忘.txt 附件.docx')
+    expect(first).toContain('Use Read with offset 4 and limit 2')
+  })
+
+  it('enforces the DOCX token budget on the numbered tool result', async () => {
+    // The 2,000 raw lines fit within the local 25,000-token estimate. After
+    // numbering them, the string returned to the model exceeds that same budget.
+    const row = 'Inventory item checked in the receiving warehouse'
+    const { text, isError } = await runDocxRead(docxWithParagraphs(Array(2000).fill(row)), name => '请读取 ' + name)
+    expect(isError).toBe(true)
+    expect(text).toContain('exceeds maximum allowed tokens')
+    expect(text).not.toContain(row)
+  })
+
+  it('shows the continuation offset for a DOCX beyond the default line range', async () => {
+    const { text, isError } = await runDocxRead(docxWithParagraphs([...Array(2000).fill('库存'), '最后一行']), name => '请读取 ' + name)
+    expect(isError).toBe(false)
+    expect(text).toContain('2000\t库存')
+    expect(text).not.toContain('最后一行')
+    expect(text).toContain('offset 2001')
+  })
+
   const pdfCases = [
     { model: 'deepseek-flash', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
     { model: 'deepseek-flash', sample: '中文 CID 字体.pdf', mode: 'CJK text', expectedText: '采购合同审批' },

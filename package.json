@@ -1,6 +1,6 @@
 {
   "name": "@loom/agent-sdk",
-  "version": "0.4.17",
+  "version": "0.4.13",
   "private": true,
   "description": "Lean local Agent SDK for Electron and Node.js hosts",
   "type": "module",
@@ -46,6 +46,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "fflate": "0.8.2",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0",
     "zod": "^3.25.76"

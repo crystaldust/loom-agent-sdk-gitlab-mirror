@@ -3618,6 +3618,15 @@ Read the team config to discover your teammates' names. Check the task list peri
         }),
       ])
     }
+    case 'docx_reference': {
+      const range = attachment.range
+      const instruction = range ? `Use ${FILE_READ_TOOL_NAME} with offset ${range.offset} and limit ${range.limit} to read the referenced lines.`
+        : `Use ${FILE_READ_TOOL_NAME} to read its paragraphs and tables.`
+      return wrapMessagesInSystemReminder([createUserMessage({
+        content: `Referenced DOCX: ${attachment.filename} (${formatFileSize(attachment.fileSize)}). ${instruction}`,
+        isMeta: true,
+      })])
+    }
     case 'pdf_reference': {
       const { filename, pageCount, fileSize } = attachment
       const pages = pageCount == null ? '' : `${pageCount} pages, `

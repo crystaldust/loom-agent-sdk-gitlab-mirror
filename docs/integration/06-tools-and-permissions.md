@@ -67,7 +67,7 @@
 
 > 宿主通过 `tool.started.input` 或审批事件取得工具完整入参，通过 `tool.completed.outputPreview` 展示最长 1000 字符的输出预览。Bash 的 `tool.completed.execution` 可提供结构化退出信息。工具内部对象如 `Edit.structuredPatch` 和 `Write.originalFile` 仅供 Runtime 使用，前端可基于工具入参生成 diff 预览。
 
-### 4.1 `Read` — 读取文件、图像、PDF 与 Notebook
+### 4.1 `Read` — 读取文件、图像、PDF、Word 与 Notebook
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -76,14 +76,45 @@
 | limit | number | 否 | 读取行数（> 0 的整数），配合 offset 使用 |
 | pages | string | 否 | 仅对 PDF 生效的页码范围（例如 "1-5"、"3"、"10-20"） |
 | pdf_mode | string | 否 | text 在本地提取文字层，image 将 pages 指定的页面渲染为图像 |
+| docx_image | number | 否 | DOCX 正文中从 1 开始的图片编号，每次读取一张，不与行号或 PDF 参数混用 |
 
 在问题中用 `@报告.pdf` 引用本机文件，路径含空格时写成 `@"项目 报告.pdf"`。模型先收到文件引用，随后可按问题调用 Read。DeepSeek 官方端点或模型名包含 deepseek 时，整份读取默认在 Runtime 内提取文字。其他端点默认发送 PDF 文档块，也可以显式选择 text。传 pages 时可用 text 分页提取文字，省略 pdf_mode 或选择 image 则需要 pdftoppm 和支持图像的端点。
+
+**Word 文档**可直接调用 `Read`，也可在用户问题中写 `@"到货 验收.docx"`。可读的工作区文件在首轮只附带路径、大小和读取提示，模型调用 `Read` 后才收到正文。普通段落按顺序返回，表格每行占一个逻辑行，单元格用制表符分开。可用 `offset` 和 `limit` 选取逻辑行，例如从第 4 行开始读 2 行。也可写成 `@"到货 验收.docx"#L4-5`，让首轮引用提示带上这段范围。引号内的井号和 @ 字符属于文件名。正文中可读取的 PNG/JPEG 按出现顺序标为 `[内嵌图片，未读取：docx_image=1]` 等。读取正文不会解压或发送图片。需要查看某张图时，模型可对同一 `file_path` 再调用 `Read`，单独传入 `docx_image: 1`，得到一张图片块。识图需要支持图片输入的模型端点。图片来自文档包内的原图。Word 的裁剪和遮挡不会删除底层像素；如需隐去敏感内容，请先将图片本身脱敏。标记表示正文中的引用位置，不能据此判断印章覆盖了页面上的哪个位置。
+
+仅支持未加密的 DOCX 正文。不会读取外链图片、旧版 DOC、页眉页脚或批注。无需安装 Word 或访问 Files API。
+
+Word 文件最大 100 MiB，正文 XML 解压后最大 8 MiB。省略 `limit` 时最多返回 2000 行，有后文时会提示下次读取的起始行。所选文字默认最多 256 KiB，最终工具结果（含行号和提示）另有 token 上限。超过文字预算时可缩小行范围，超过解压上限则需要拆分文档。
 
 PDF 本地文字提取支持最大 100 MiB 的文件。单次提取默认有 256 KiB 的 UTF-8 文本预算，另有 25,000 tokens 的返回上限。Runtime 在页内分块提取文字，超过字节预算或收到取消时会停止读取当前页。超限时本次调用不返回部分正文，可以指定较小的 `pages` 范围重试。
 
 - **普通文本文件的默认读取上限**为 256 KiB 和 25,000 tokens。显式传入 `limit` 分段读取时跳过整体文件大小检查，仍校验单次返回的 token 数。
 - **典型 `tool.started.input`**：`{ "file_path": "/workspace/src/main.ts", "offset": 1, "limit": 120 }`
 - **Runtime 内部结构（不透出事件流）**：内部区分 `text`、`image`、`notebook`、`pdf`、`parts` 与 `file_unchanged`；宿主在 `tool.completed.outputPreview` 只会收到截取的纯文本预览。
+
+#### 上传文档后，模型何时收到内容
+
+下图中的上传按钮由宿主提供。用户直接输入工作区内的文件引用也可以从“首轮只发送引用”开始。是否调用 Read 取决于模型。两种文档均无需 Files API。
+
+```mermaid
+flowchart TD
+    U["用户选择 PDF 或 DOCX"] --> H["宿主检查文件类型和大小"]
+    H --> W["直接引用工作区内可读的文件，或创建工作区私有副本"]
+    W --> A["首轮只发送引用、文件信息和 Read 提示"]
+    A -->|"模型决定读取"| R["Read 检查参数和文件访问权限"]
+    D["模型直接调用 Read"] --> R
+    R -->|"DOCX"| T["段落、表格与图片编号，按逻辑行读取"]
+    R -->|"PDF"| P{"读取方式"}
+    P -->|"文字模式，或 DeepSeek 默认整份读取"| PT["本地提取文字层"]
+    P -->|"按页查看图像"| PI["本地渲染指定页为 JPEG"]
+    P -->|"支持原生 PDF 的模型整份读取"| PD["生成 PDF 文档块"]
+    T -->|模型按需用原路径和图片编号再次 Read| I["检查权限并读取单张内嵌 PNG/JPEG"]
+    I --> M
+    T --> M["模型收到读取结果"]
+    PT --> M
+    PI --> M
+    PD --> M
+```
 
 ### 4.2 `Glob` — 按文件名通配符检索文件
 

@@ -56,12 +56,12 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const messagesEl = document.getElementById('messages')
   const promptInput = document.getElementById('promptInput')
   const cancelBtn = document.getElementById('cancelBtn')
-  const attachPdfBtn = document.getElementById('attachPdfBtn')
-  const removePdfBtn = document.getElementById('removePdfBtn')
-  const pdfDraft = document.getElementById('pdfDraft')
-  const pdfName = document.getElementById('pdfName')
-  let selectedPdf = null
-  let selectingPdf = false
+  const attachDocumentBtn = document.getElementById('attachDocumentBtn')
+  const removeDocumentBtn = document.getElementById('removeDocumentBtn')
+  const attachmentDraft = document.getElementById('attachmentDraft')
+  const attachmentName = document.getElementById('attachmentName')
+  let selectedDocument = null
+  let selectingDocument = false
   const sendBtn = document.getElementById('sendBtn')
   const skillControls = document.getElementById('skillControls')
   const skillSelect = document.getElementById('skillSelect')
@@ -623,7 +623,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) {
-      selectedPdf = null
+      selectedDocument = null
       window.appDiagram?.close()
     }
     activeThinkingEnabled = thinkingEnabled === true
@@ -1378,10 +1378,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const drawingActive = sceneVisible && activeScene === 'drawing'
     const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
     sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
-    sendBtn.disabled ||= selectingPdf
-    attachPdfBtn.disabled = removePdfBtn.disabled = sendBtn.disabled
-    pdfDraft.hidden = !selectedPdf || !sceneVisible
-    pdfName.textContent = pdfDraft.hidden ? '' : selectedPdf.name
+    sendBtn.disabled ||= selectingDocument
+    attachDocumentBtn.disabled = removeDocumentBtn.disabled = sendBtn.disabled
+    attachmentDraft.hidden = !selectedDocument || !sceneVisible
+    attachmentName.textContent = attachmentDraft.hidden ? '' : selectedDocument.name
     drawingModeBadge.hidden = !drawingActive && !developmentActive
     drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
@@ -2049,10 +2049,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     running = true
     updateControls()
     try {
-      const pdf = selectedPdf
-      await window.agentChat.send({ text, skill }, pdf?.id)
-      if (instanceId === activeSessionInstanceId && selectedPdf === pdf) {
-        selectedPdf = null
+      const attachment = selectedDocument
+      await window.agentChat.send({ text, skill }, attachment?.id)
+      if (instanceId === activeSessionInstanceId && selectedDocument === attachment) {
+        selectedDocument = null
         updateControls()
       }
       if (skill && instanceId === activeSessionInstanceId) {
@@ -2068,26 +2068,26 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     }
   }
 
-  attachPdfBtn.onclick = async () => {
+  attachDocumentBtn.onclick = async () => {
     const instanceId = activeSessionInstanceId
-    selectingPdf = true
+    selectingDocument = true
     updateControls()
     try {
-      const pdf = await window.agentChat.selectPdf(instanceId)
-      if (pdf && instanceId === activeSessionInstanceId) selectedPdf = pdf
+      const attachment = await window.agentChat.selectDocument(instanceId)
+      if (attachment && instanceId === activeSessionInstanceId) selectedDocument = attachment
     } catch (error) {
       if (instanceId === activeSessionInstanceId) setStatus(error.message || '选择附件失败', 'error')
     } finally {
-      selectingPdf = false
+      selectingDocument = false
       updateControls()
     }
   }
-  removePdfBtn.onclick = async () => {
-    const pdf = selectedPdf
-    if (!pdf) return
+  removeDocumentBtn.onclick = async () => {
+    const attachment = selectedDocument
+    if (!attachment) return
     try {
-      await window.agentChat.removePdf(pdf.id)
-      if (selectedPdf === pdf) selectedPdf = null
+      await window.agentChat.removeDocument(attachment.id)
+      if (selectedDocument === attachment) selectedDocument = null
     } catch (error) {
       setStatus(error.message || '移除附件失败', 'error')
     }
