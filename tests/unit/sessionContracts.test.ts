@@ -28,6 +28,7 @@ rl.on('line', line => {
  const msg=JSON.parse(line), ack=value=>send({id:msg.id,result:value});
  if(msg.method==='initialize') {
   const caps = mode==='no-thread-capability' ? [] : mode==='no-journal-capability' ? ['thread-api'] : ['thread-api','session-journal-v1'];
+  if(mode==='old-document-contract') caps.push('sdk-document-provider-scope-v1');
   return ack({protocolVersion:'v1',serverInfo:{name:'fake',version:'0.1.0'},capabilities:caps});
  }
  if(msg.method==='thread/start') {
@@ -44,6 +45,12 @@ rl.on('line', line => {
   if(mode==='null-frame') {process.stdout.write('null\\n');return;}
   if(mode==='rpc-error') return send({id:msg.id,error:{code:'model_auth_error',message:'Authentication rejected'}});
   if(mode==='quick-terminal') {result();return ack({ok:true});}
+  if(mode==='old-document-contract') {
+   if(['documentFileIds','documentFileExpirations','clearHistoricalDocuments'].some(key=>Object.hasOwn(msg.params,key))) {
+    return send({id:msg.id,error:{code:'invalid_params',message:'Unknown document fields'}});
+   }
+   result();return ack({ok:true});
+  }
   if(mode==='pre-admission-rejected') return send({id:msg.id,error:{code:'session_persistence_failed',message:'Admission rejected'}});
   if(mode==='pre-admission-missing') return ack({ok:true});
   if(mode==='pre-admission-exit') return process.exit(42);
@@ -114,6 +121,18 @@ afterEach(async () => {
 })
 
 describe('session boundary regressions', () => {
+  it('rejects document requests before admission when Runtime lacks document support', async () => {
+    const { session, events } = await fixture('old-document-contract')
+    await expect(session.send({ text: 'Read the file', documentFileIds: ['file-api-fixture'] }))
+      .rejects.toMatchObject({ code: 'protocol_mismatch' })
+    await expect(session.send({ text: 'Continue without old files', clearHistoricalDocuments: true }))
+      .rejects.toMatchObject({ code: 'protocol_mismatch' })
+    await expect(session.send({ text: 'Invalid option', clearHistoricalDocuments: 'true' } as never))
+      .rejects.toMatchObject({ code: 'invalid_config' })
+    expect(events.some(event => event.type === 'run.state' || event.type === 'run.completed')).toBe(false)
+    await expect(session.run({ text: 'Text only', clearHistoricalDocuments: false, documentFileExpirations: {} }))
+      .resolves.toMatchObject({ status: 'completed' })
+  })
   it('rejects a runtime that cannot confirm the thread capability or journal capability', async () => {
     await expect(fixture('no-thread-capability')).rejects.toMatchObject({ code: 'protocol_mismatch' })
     await expect(fixture('no-journal-capability')).rejects.toMatchObject({ code: 'protocol_mismatch' })

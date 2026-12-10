@@ -1,5 +1,5 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
-import { createFileDocumentBlock } from '../services/api/fileDocumentReferences.js'
+import { clearHistoricalFileDocumentReferences, createFileDocumentBlock } from '../services/api/fileDocumentReferences.js'
 import { ask } from '../QueryEngine.js'
 import type { SessionChangesService } from '../services/sessionChanges/types.js'
 import { resizeInboundImages } from './inboundImageResize.js'
@@ -1701,8 +1701,10 @@ export function createProductionTurnRunner(
     const session = getSession(params.threadId)
     const useWorkingCopy = isDirectProviderMode()
     if (useWorkingCopy) {
+      const messages = structuredClone(session.mutableMessages)
+      if (params.clearHistoricalDocuments) clearHistoricalFileDocumentReferences(messages)
       session.activeWorking = {
-        messages: structuredClone(session.mutableMessages),
+        messages,
         readFileState: cloneFileStateCache(session.readFileState),
       }
     }

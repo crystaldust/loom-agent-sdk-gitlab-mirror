@@ -103,6 +103,12 @@ import {
   PROMPT_TOO_LONG_ERROR_MESSAGE,
   startsWithApiErrorPrefix,
 } from '../api/errors.js'
+import {
+  collectCompactedFileDocumentReferences,
+  fileDocumentUsageFingerprint,
+  HISTORICAL_DOCUMENT_OVERFLOW_NOTICE,
+  prepareFileDocumentReferences,
+} from '../api/fileDocumentReferences.js'
 import { notifyCompaction } from '../api/promptCacheBreakDetection.js'
 import { getRetryDelay } from '../api/withRetry.js'
 import { logPermissionContextForAnts } from '../internalLogging.js'
@@ -348,7 +354,7 @@ export function buildPostCompactMessages(result: CompactionResult): Message[] {
 }
 
 /** Keeps the active document prompt and any tool exchanges after it available for generation. */
-export function preserveActiveDocumentTurn(
+function preserveActiveDocumentTurn(
   result: CompactionResult,
   messages: readonly Message[],
   documentPromptUuid?: string,
@@ -365,6 +371,57 @@ export function preserveActiveDocumentTurn(
     ...result,
     boundaryMarker: annotateBoundaryWithPreservedSegment(result.boundaryMarker, anchor, messagesToKeep),
     messagesToKeep,
+  }
+}
+
+export function preserveDocumentsAfterCompact(
+  result: CompactionResult,
+  messages: readonly Message[],
+  documentPromptUuid?: string,
+): { compacted: CompactionResult; withoutHistoricalDocuments?: () => CompactionResult } {
+  const compacted = preserveActiveDocumentTurn(result, messages, documentPromptUuid)
+  const providerScope = getDirectProviderThreadState(currentThreadId())?.documentProviderScope
+  const summary = compacted.summaryMessages.at(-1)
+  if (!providerScope || !summary) return { compacted }
+
+  const documents = collectCompactedFileDocumentReferences(messages, compacted.messagesToKeep ?? [], providerScope)
+  if (!documents.length && compacted === result) return { compacted }
+
+  const summaryContent = summary.message.content
+  const content = typeof summaryContent === 'string' ? [{ type: 'text', text: summaryContent }] : summaryContent
+  const withDocumentContext = (documentContext: typeof documents): CompactionResult => {
+    const summaryMessages = documentContext.length
+      ? [
+          ...compacted.summaryMessages.slice(0, -1),
+          { ...summary, message: { ...summary.message, content: [...content, ...documentContext] } },
+        ]
+      : compacted.summaryMessages
+
+    // The host reads the boundary before the summary and retained turns are emitted.
+    const prepared = prepareFileDocumentReferences(buildPostCompactMessages({ ...compacted, summaryMessages }), providerScope)
+    const postTokens = roughTokenCountEstimationForMessages(prepared)
+    const documentFingerprint = fileDocumentUsageFingerprint(prepared)
+    return {
+      ...compacted,
+      summaryMessages,
+      truePostCompactTokenCount: postTokens,
+      boundaryMarker: {
+        ...compacted.boundaryMarker,
+        compactMetadata: {
+          ...compacted.boundaryMarker.compactMetadata,
+          postTokens,
+          ...(documentFingerprint && { documentFingerprint }),
+        },
+      },
+    }
+  }
+  return {
+    compacted: withDocumentContext(documents),
+    ...(documents.length && {
+      withoutHistoricalDocuments: () => withDocumentContext([
+        { type: 'text', text: HISTORICAL_DOCUMENT_OVERFLOW_NOTICE },
+      ]),
+    }),
   }
 }
 
@@ -1224,7 +1281,6 @@ async function streamCompactSummary({
         context.setSDKStatus,
       )
     : undefined
-
   try {
     if (promptCacheSharingEnabled) {
       try {

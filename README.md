@@ -12,10 +12,10 @@ SDK 可在已经运行的本机 Linux x64 Docker 容器内执行工具。容器�
 # Linux / macOS 分别校验摘要后本地安装
 sha256sum -c SHA256SUMS        # Linux
 shasum -a 256 -c SHA256SUMS     # macOS
-npm install ./loom-agent-sdk-0.4.13.tgz
+npm install ./loom-agent-sdk-0.5.0.tgz
 ```
 
-Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.4.13.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.4.13.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
+Windows PowerShell 用 `Get-FileHash .\loom-agent-sdk-0.5.0.tgz -Algorithm SHA256` 核对 `SHA256SUMS` 后执行 `npm install .\loom-agent-sdk-0.5.0.tgz`。完整交付清单、三平台差异及源码构建见 [01. 架构、平台与交付打包](docs/integration/01-overview-and-architecture.md)。
 
 ## 快速开始
 

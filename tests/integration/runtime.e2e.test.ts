@@ -25,7 +25,7 @@ function writeSseEvent(res: ServerResponse, event: string, data: unknown): void 
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
-function sendAnthropicSseText(res: ServerResponse, text: string): void {
+function sendAnthropicSseText(res: ServerResponse, text: string, inputTokens = 100): void {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
   writeSseEvent(res, 'message_start', {
     type: 'message_start',
@@ -37,7 +37,7 @@ function sendAnthropicSseText(res: ServerResponse, text: string): void {
       model: 'deepseek-chat',
       stop_reason: null,
       stop_sequence: null,
-      usage: { input_tokens: 100, output_tokens: 1 },
+      usage: { input_tokens: inputTokens, output_tokens: 1 },
     },
   })
   writeSseEvent(res, 'content_block_start', {
@@ -292,7 +292,7 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
       expect(requests[0]?.beta ?? '').not.toContain('files-api-2025-04-14')
       for (const request of requests.slice(1)) {
         expect(request.beta?.split(',')).toContain('files-api-2025-04-14')
-        expect(JSON.stringify(request.messages)).not.toMatch(/loomExpiresAt|loomDocumentProviderScope/)
+        expect(JSON.stringify(request.messages)).not.toMatch(/loomExpiresAt|loomDocumentProviderScope|loomFileDocumentUsageFingerprint/)
         expect(request.messages).toContainEqual(expect.objectContaining({
           role: 'user',
           content: expect.arrayContaining(ids.map(file_id => expect.objectContaining({
@@ -338,8 +338,8 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
       const compactEvents: AgentEvent[] = []
       session = await SessionOwner.create({
         ...options,
+        sessionId: 'document-compaction-test',
         onEvent: event => compactEvents.push(event),
-        persistence: 'resume_only',
         model: { ...options.model, maxContextTokens: 64_000 },
       }, dependencies)
       const activeFiles = newIds.map(id => id + '_current')
@@ -356,6 +356,597 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
+
+  it('continues the same session after clearing unavailable historical documents', async () => {
+    const root = realpathSync(makeTempDir('e2e-clear-historical-documents-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const original = 'file-api-original_document'
+    const replacement = 'file-api-replacement_document'
+    const requests: string[] = []
+    let originalAvailable = true
+    let nextRequestFails = false
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req)
+      const messages = JSON.stringify(body.messages)
+      requests.push(messages)
+      if (nextRequestFails || (!originalAvailable && messages.includes(original))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Fixture cannot answer' } }))
+      } else {
+        sendAnthropicSseText(res, 'Document reply')
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const options = {
+      workspaceRoot,
+      sessionId: 'clear-historical-documents',
+      onEvent: () => {},
+      persistence: 'create_or_resume' as const,
+      model: {
+        protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+        baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 1_024_000, maxOutputTokens: 8192,
+      },
+    }
+    const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create(options, dependencies)
+      expect(await session.run({ text: 'Original conversation text', documentFileIds: [original] }))
+        .toMatchObject({ status: 'completed' })
+      originalAvailable = false
+      expect(await session.run({ text: 'Blocked by stale document' })).toMatchObject({ status: 'failed' })
+
+      nextRequestFails = true
+      expect(await session.run({ text: 'Clear attempt fails', clearHistoricalDocuments: true }))
+        .toMatchObject({ status: 'failed' })
+      expect(requests.at(-1)).not.toContain(original)
+      nextRequestFails = false
+      expect(await session.run({ text: 'Stale document was not yet cleared' })).toMatchObject({ status: 'failed' })
+
+      expect(await session.run({
+        text: 'Continue with replacement', clearHistoricalDocuments: true, documentFileIds: [replacement],
+      })).toMatchObject({ status: 'completed' })
+      expect(requests.at(-1)).not.toContain(original)
+      expect(requests.at(-1)).toContain(replacement)
+      expect(requests.at(-1)).toContain('Original conversation text')
+      expect(requests.at(-1)).toContain('历史附件引用已清除')
+
+      await session.dispose()
+      session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+      expect(await session.run({ text: 'Continue after reopening' })).toMatchObject({ status: 'completed' })
+      expect(requests.at(-1)).not.toContain(original)
+      expect(requests.at(-1)).toContain(replacement)
+      expect(requests.at(-1)).toContain('Original conversation text')
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('does not compact the initial prompt because of expired document references', async () => {
+    const root = realpathSync(makeTempDir('e2e-expired-documents-compaction-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const events: AgentEvent[] = []
+    const requests: Array<{ beta: string | undefined; messages: unknown }> = []
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req)
+      requests.push({ beta: req.headers['anthropic-beta'] as string | undefined, messages: body.messages })
+      sendAnthropicSseText(res, 'Document reply')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const ids = Array.from({ length: 20 }, (_, index) => `file-api-expired_${index}`)
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot, sessionId: 'expired-documents-compaction', persistence: 'disabled',
+        onEvent: event => events.push(event),
+        model: {
+          protocol: 'anthropic-messages', model: 'deepseek-flash', apiKey: 'fixture-key',
+          baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 64_000, maxOutputTokens: 8192,
+        },
+      }, { homeDir, runtimePath: HOST_RUNTIME })
+      expect(await session.run({
+        text: 'Short prompt with expired attachments', documentFileIds: ids,
+        documentFileExpirations: Object.fromEntries(ids.map(id => [id, Date.now() - 1_000])),
+      })).toMatchObject({ status: 'completed' })
+      expect(requests).toHaveLength(1)
+      expect(events).not.toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'started' }))
+      expect(requests[0]?.beta ?? '').not.toContain('files-api-2025-04-14')
+      const messages = JSON.stringify(requests[0]?.messages)
+      expect(messages).toContain('附件已过期')
+      for (const id of ids) expect(messages).not.toContain(id)
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it.each(['expiry', 'partial expiry', 'clear', 'credentials'] as const)(
+    'estimates context usage when historical documents change through %s',
+    async (change) => {
+      const root = realpathSync(makeTempDir('e2e-stale-document-usage-'))
+      const workspaceRoot = join(root, 'workspace')
+      const homeDir = join(root, 'home')
+      mkdirSync(workspaceRoot)
+      mkdirSync(homeDir)
+      const fileId = 'file-api-historical_usage_fixture'
+      const retainedFileId = 'file-api-historical_large_fixture'
+      const partialExpiry = change === 'partial expiry'
+      const expires = change === 'expiry' || partialExpiry
+      const priorInputTokens = 52_000
+      const events: AgentEvent[] = []
+      const requests: string[] = []
+      const server = createServer(async (req, res) => {
+        const body = await readJsonBody(req)
+        const messages = JSON.stringify(body.messages)
+        requests.push(messages)
+        const hasDocument = messages.includes(fileId) || messages.includes(retainedFileId)
+        sendAnthropicSseText(res, 'Document reply', hasDocument ? priorInputTokens : 1_500)
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as { port: number }
+      const options = {
+        workspaceRoot, sessionId: 'stale-document-usage',
+        persistence: 'create_or_resume' as const, onEvent: (event: AgentEvent) => events.push(event),
+        model: {
+          protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+          baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: partialExpiry ? 1_024_000 : 64_000, maxOutputTokens: 8192,
+        },
+      }
+      const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+      let session: AgentSession | undefined
+      try {
+        session = await SessionOwner.create(options, dependencies)
+        const expiresAt = Date.now() + 5_000
+        expect(await session.run({
+          text: 'First prompt with a valid attachment', documentFileIds: partialExpiry ? [fileId, retainedFileId] : [fileId],
+          ...(expires && { documentFileExpirations: { [fileId]: expiresAt } }),
+        })).toMatchObject({ status: 'completed' })
+        expect(requests).toHaveLength(1)
+        expect(requests[0]).toContain(fileId)
+
+        if (expires) await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now())))
+        if (change === 'credentials') {
+          await session.dispose()
+          session = await SessionOwner.create({
+            ...options, persistence: 'resume_only', model: { ...options.model, apiKey: 'changed-key' },
+          }, dependencies)
+        }
+        events.length = 0
+        expect(await session.run({
+          text: 'Short follow-up', ...(change === 'clear' && { clearHistoricalDocuments: true }),
+        })).toMatchObject({ status: 'completed' })
+        expect(events).not.toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'started' }))
+        expect(requests).toHaveLength(2)
+        expect(requests[1]).not.toContain(fileId)
+        expect(requests[1]).toContain('First prompt with a valid attachment')
+        if (partialExpiry) {
+          expect(requests[0]).toContain(retainedFileId)
+          expect(requests[1]).toContain(retainedFileId)
+          const usage = events.find(event => event.type === 'usage.updated' && event.phase === 'pre_call')
+          expect(usage?.type === 'usage.updated' ? usage.estimatedContextTokens : 0)
+            .toBeGreaterThanOrEqual(priorInputTokens)
+        }
+
+        events.length = 0
+        expect(await session.run({ text: 'Another short follow-up' })).toMatchObject({ status: 'completed' })
+        const usage = events.find(event => event.type === 'usage.updated' && event.phase === 'pre_call')
+        expect(usage).toMatchObject({ type: 'usage.updated' })
+        if (usage?.type === 'usage.updated') expect(usage.estimatedContextTokens).toBeGreaterThanOrEqual(1_500)
+      } finally {
+        await session?.dispose()
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      }
+    },
+  )
+
+  it('allows a 64k follow-up after a large historical attachment expires with automatic compaction disabled', async () => {
+    const root = realpathSync(makeTempDir('e2e-document-blocking-limit-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const longDocument = 'file-api-blocking_long_document'
+    const shortDocument = 'file-api-blocking_short_document'
+    const requests: string[] = []
+    const server = createServer(async (req, res) => {
+      const { messages } = await readJsonBody(req)
+      const serialized = JSON.stringify(messages)
+      requests.push(serialized)
+      sendAnthropicSseText(res, 'Document reply', serialized.includes(longDocument) ? 54_000 : 3_500)
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot, sessionId: 'historical-document-blocking-limit', persistence: 'disabled', onEvent: () => {},
+        model: {
+          protocol: 'anthropic-messages', model: 'deepseek-flash', apiKey: 'fixture-key',
+          baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 64_000, maxOutputTokens: 8192,
+        },
+      }, { homeDir, runtimePath: HOST_RUNTIME, baseEnv: { ...process.env, DISABLE_AUTO_COMPACT: '1' } })
+      const expiresAt = Date.now() + 5_000
+      expect(await session.run({
+        text: 'Read both documents', documentFileIds: [longDocument, shortDocument],
+        documentFileExpirations: { [longDocument]: expiresAt },
+      })).toMatchObject({ status: 'completed' })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toContain(longDocument)
+      expect(requests[0]).toContain(shortDocument)
+
+      expect(await session.run({ text: 'Follow up while both attachments are still valid' }))
+        .toMatchObject({ status: 'failed', error: { code: 'context_length_exceeded' } })
+      expect(requests).toHaveLength(1)
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now())))
+
+      expect(await session.run({ text: 'Continue with the remaining document' })).toMatchObject({ status: 'completed' })
+      expect(requests).toHaveLength(2)
+      expect(requests[1]).toContain(shortDocument)
+      expect(requests[1]).not.toContain(longDocument)
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it.each(['partial expiry', 'unchanged attachments', 'baseline one token below threshold'] as const)(
+    'keeps valid historical documents in the final 64k generation request after automatic compaction: %s',
+    async (scenario) => {
+      const root = realpathSync(makeTempDir('e2e-document-compaction-'))
+      const workspaceRoot = join(root, 'workspace')
+      const homeDir = join(root, 'home')
+      mkdirSync(workspaceRoot)
+      mkdirSync(homeDir)
+      const longDocument = 'file-api-compaction_long_document'
+      const shortDocument = 'file-api-compaction_short_document'
+      const partialExpiry = scenario === 'partial expiry'
+      const events: AgentEvent[] = []
+      const requests: Array<{ beta: string; messages: unknown }> = []
+      let rejectNextRequest = false
+      let longDocumentInputTokens = 52_000
+      const server = createServer(async (req, res) => {
+        const { messages } = await readJsonBody(req)
+        requests.push({ beta: String(req.headers['anthropic-beta'] ?? ''), messages })
+        if (rejectNextRequest) {
+          rejectNextRequest = false
+          res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            type: 'error', error: { type: 'invalid_request_error', message: 'Fixture refuses the clear attempt' },
+          }))
+          return
+        }
+        const serialized = JSON.stringify(messages)
+        const inputTokens = serialized.includes(longDocument) ? longDocumentInputTokens : serialized.includes(shortDocument) ? 3_500 : 1_500
+        sendAnthropicSseText(res, 'Document reply', inputTokens)
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as { port: number }
+      const options = {
+        workspaceRoot, sessionId: 'historical-document-compaction', persistence: 'create_or_resume' as const,
+        onEvent: (event: AgentEvent) => events.push(event),
+        model: {
+          protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+          baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 64_000, maxOutputTokens: 8192,
+        },
+      }
+      const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+      let session: AgentSession | undefined
+      try {
+        session = await SessionOwner.create(options, dependencies)
+        const expiresAt = Date.now() + 5_000
+        expect(await session.run({
+          text: 'Compare these two documents', documentFileIds: [longDocument, shortDocument],
+          ...(partialExpiry && { documentFileExpirations: { [longDocument]: expiresAt } }),
+        })).toMatchObject({ status: 'completed' })
+        expect(requests).toHaveLength(1)
+        expect(JSON.stringify(requests[0]?.messages)).toContain(longDocument)
+        expect(JSON.stringify(requests[0]?.messages)).toContain(shortDocument)
+        if (partialExpiry) await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt - Date.now())))
+
+        // The fixture adds 12 output tokens, so the first compacted reply totals 42,807.
+        if (scenario === 'baseline one token below threshold') longDocumentInputTokens = 42_795
+        events.length = 0
+        expect(await session.run({ text: 'Continue analyzing the documents' })).toMatchObject({ status: 'completed' })
+        expect(events).toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'completed', trigger: 'auto' }))
+        expect(requests).toHaveLength(3)
+        const expectedIds = partialExpiry ? [shortDocument] : [longDocument, shortDocument]
+        const final = requests.at(-1)!
+        expect(final.messages).toContainEqual(expect.objectContaining({
+          role: 'user',
+          content: expect.arrayContaining(expectedIds.map(file_id => expect.objectContaining({
+            type: 'document', source: { type: 'file', file_id },
+          }))),
+        }))
+        expect(final.beta.split(',')).toContain('files-api-2025-04-14')
+        expect(JSON.stringify(final.messages)).not.toContain('documentFingerprint')
+        const postCompact = events.find(event => event.type === 'usage.updated' && event.phase === 'post_compact')
+        expect(postCompact).toMatchObject({ type: 'usage.updated', phase: 'post_compact' })
+        if (postCompact?.type === 'usage.updated') {
+          expect(postCompact.estimatedContextTokens).toBeGreaterThanOrEqual(2_000 * expectedIds.length)
+        }
+        if (partialExpiry) {
+          expect(JSON.stringify(final.messages)).not.toContain(longDocument)
+          await session.dispose()
+          session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+          expect(await session.run({ text: 'Continue after reopening' })).toMatchObject({ status: 'completed' })
+          expect(JSON.stringify(requests.at(-1)?.messages)).toContain(shortDocument)
+
+          rejectNextRequest = true
+          expect(await session.run({ text: 'Clear attempt fails', clearHistoricalDocuments: true }))
+            .toMatchObject({ status: 'failed' })
+          expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain(shortDocument)
+          await session.dispose()
+          session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+          expect(await session.run({ text: 'Continue after failed clear' })).toMatchObject({ status: 'completed' })
+          expect(JSON.stringify(requests.at(-1)?.messages)).toContain(shortDocument)
+
+          expect(await session.run({ text: 'Continue without documents', clearHistoricalDocuments: true }))
+            .toMatchObject({ status: 'completed' })
+          expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain(shortDocument)
+          await session.dispose()
+          session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+          expect(await session.run({ text: 'Continue after successful clear' })).toMatchObject({ status: 'completed' })
+          const afterClear = requests.at(-1)!
+          expect(JSON.stringify(afterClear.messages)).not.toContain(shortDocument)
+          expect(JSON.stringify(afterClear.messages)).toContain('历史附件引用已清除')
+          expect(afterClear.beta.split(',')).not.toContain('files-api-2025-04-14')
+        } else {
+          for (const { text, reopen } of [
+            { text: 'First short follow-up' },
+            { text: 'Second short follow-up' },
+            { text: 'Short follow-up after reopening', reopen: true },
+          ]) {
+            if (reopen) {
+              await session.dispose()
+              session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+            }
+            events.length = 0
+            const requestCount = requests.length
+            expect(await session.run({ text })).toMatchObject({ status: 'completed' })
+            if (scenario === 'baseline one token below threshold') {
+              const preCall = events.find(event => event.type === 'usage.updated' && event.phase === 'pre_call')
+              expect(preCall).toMatchObject({ autoCompactThresholdTokens: 42_808 })
+              if (preCall?.type === 'usage.updated') expect(preCall.estimatedContextTokens).toBeGreaterThanOrEqual(42_808)
+            }
+            expect(events).not.toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'started' }))
+            expect(requests).toHaveLength(requestCount + 1)
+            const messages = JSON.stringify(requests.at(-1)?.messages)
+            expect(messages).toContain(longDocument)
+            expect(messages).toContain(shortDocument)
+          }
+
+          // Cross the hard blocking limit using the measured context size.
+          longDocumentInputTokens = 53_000
+          expect(await session.run({ text: 'Measure context after it grows' })).toMatchObject({ status: 'completed' })
+          events.length = 0
+          expect(await session.run({ text: 'Continue at the blocking limit' }))
+            .toMatchObject({ status: 'completed' })
+          expect(events).toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'completed' }))
+        }
+      } finally {
+        await session?.dispose()
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      }
+    },
+  )
+
+  it.each([
+    { scenario: 'summary only', status: 400, currentDocument: false, summaryOnly: true },
+    { scenario: 'summary and generation, 400', status: 400, currentDocument: false, summaryOnly: false },
+    { scenario: 'summary and generation, 413', status: 413, currentDocument: true, summaryOnly: false },
+  ])('handles 64k historical attachment overflow and reopening: $scenario', async ({
+    status, currentDocument, summaryOnly,
+  }) => {
+    const root = realpathSync(makeTempDir('e2e-document-compaction-overflow-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const documentId = 'file-api-overflow_history'
+    const newDocumentId = 'file-api-current_document'
+    const events: AgentEvent[] = []
+    const requests: { messages: string; summary: boolean; hasHistoricalDocument: boolean; hasCurrentDocument: boolean; beta: string }[] = []
+    const beforeGeneration: Array<{ phase?: string; usage?: number; postTokens?: number; postCompact?: number }> = []
+    let rejectDocument = false
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req)
+      const messages = JSON.stringify(body.messages)
+      const summary = messages.includes('Your task is to create a detailed summary')
+      const hasHistoricalDocument = messages.includes(documentId)
+      const hasCurrentDocument = messages.includes(newDocumentId)
+      requests.push({ messages, summary, hasHistoricalDocument, hasCurrentDocument, beta: String(req.headers['anthropic-beta'] ?? '') })
+      if (rejectDocument && !summary) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        const state = session?.getState()
+        const latestPostCompact = events.findLast(event => event.type === 'usage.updated' && event.phase === 'post_compact')
+        beforeGeneration.push({
+          phase: state?.activeRun?.phase,
+          usage: state?.usage?.estimatedContextTokens,
+          postTokens: state?.lastCompaction?.postTokens,
+          postCompact: latestPostCompact?.type === 'usage.updated' ? latestPostCompact.estimatedContextTokens : undefined,
+        })
+      }
+      if (rejectDocument && hasHistoricalDocument && (!summaryOnly || summary)) {
+        res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          type: 'error', error: { type: 'invalid_request_error', message: 'Prompt is too long: 66000 tokens > 64000 maximum' },
+        }))
+        return
+      }
+      sendAnthropicSseText(res, 'Document reply', hasHistoricalDocument ? 52_000 : 1_500)
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const options = {
+      workspaceRoot, sessionId: 'historical-document-overflow', persistence: 'create_or_resume' as const,
+      onEvent: (event: AgentEvent) => events.push(event),
+      model: {
+        protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+        baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 64_000, maxOutputTokens: 8192,
+      },
+    }
+    const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create(options, dependencies)
+      expect(await session.run({ text: 'Read the historical document', documentFileIds: [documentId] }))
+        .toMatchObject({ status: 'completed' })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ hasHistoricalDocument: true })
+
+      rejectDocument = true
+      const continuation = await session.run({
+        text: 'Continue the conversation',
+        ...(currentDocument && { documentFileIds: [newDocumentId] }),
+      })
+      const completed = events.filter(event => event.type === 'context.compaction' && event.phase === 'completed')
+      expect(completed).toHaveLength(1)
+      const postCompact = events.flatMap(event => event.type === 'usage.updated' && event.phase === 'post_compact'
+        ? [event.estimatedContextTokens] : [])
+      expect(postCompact).toHaveLength(summaryOnly ? 1 : 2)
+      expect(completed[0]).toMatchObject({ postTokens: postCompact[0] })
+      expect(beforeGeneration).toEqual(postCompact.map(estimated => ({
+        phase: 'waiting_model', usage: estimated, postTokens: estimated, postCompact: estimated,
+      })))
+      if (!summaryOnly) expect(postCompact[1]).toBeLessThan(postCompact[0]!)
+      expect(session.getState().lastCompaction?.postTokens).toBe(postCompact.at(-1))
+      expect(requests[1]).toMatchObject({ hasHistoricalDocument: true, summary: true })
+      expect(continuation).toMatchObject({ status: 'completed' })
+      const generation = requests.slice(1).filter(request => !request.summary)
+      expect(generation.map(request => request.hasHistoricalDocument)).toEqual(summaryOnly ? [true] : [true, false])
+      expect(generation.at(-1)).toMatchObject({ hasHistoricalDocument: summaryOnly, hasCurrentDocument: currentDocument })
+      expect(generation.at(-1)?.messages.includes('历史附件因超出上下文预算已移除')).toBe(!summaryOnly)
+      expect(generation.at(-1)?.beta.split(',').includes('files-api-2025-04-14')).toBe(summaryOnly || currentDocument)
+
+      await session.dispose()
+      session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+      const requestCount = requests.length
+      expect(await session.run({ text: 'Continue after reopening' })).toMatchObject({ status: 'completed' })
+      expect(requests.slice(requestCount)).toEqual([
+        expect.objectContaining({ summary: false, hasHistoricalDocument: summaryOnly, hasCurrentDocument: currentDocument }),
+      ])
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it.each(['deferred compaction', 'HTTP error code', 'HTTP error text', 'SSE empty block', 'SSE visible output'] as const)(
+    'handles 64k generation overflow without replaying output: %s', async (scenario) => {
+      const root = realpathSync(makeTempDir('e2e-document-generation-overflow-'))
+      const workspaceRoot = join(root, 'workspace')
+      const homeDir = join(root, 'home')
+      mkdirSync(workspaceRoot)
+      mkdirSync(homeDir)
+      const documentId = 'file-api-overflow_generation_history'
+      const events: AgentEvent[] = []
+      const requests: Array<{ summary: boolean; document: boolean; omitted: boolean }> = []
+      let rejectDocument = false
+      let rejectReducedRequest = false
+      const server = createServer(async (req, res) => {
+        const { messages } = await readJsonBody(req)
+        const serialized = JSON.stringify(messages)
+        const summary = serialized.includes('Your task is to create a detailed summary')
+        const document = serialized.includes(documentId)
+        requests.push({ summary, document, omitted: serialized.includes('历史附件因超出上下文预算已移除') })
+        if (summary || !(document ? rejectDocument : rejectReducedRequest)) {
+          sendAnthropicSseText(res, 'Document reply', document ? 52_000 : 1_500)
+          return
+        }
+
+        const overflow = { type: 'invalid_request_error', message: 'Prompt is too long: 66000 tokens > 64000 maximum' }
+        if (scenario === 'SSE empty block' || scenario === 'SSE visible output') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+          writeSseEvent(res, 'message_start', { type: 'message_start', message: {
+            id: 'msg_overflow', type: 'message', role: 'assistant', model: 'deepseek-flash', content: [],
+            stop_reason: null, stop_sequence: null, usage: { input_tokens: 52_000, output_tokens: 0 },
+          } })
+          writeSseEvent(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+          if (scenario === 'SSE visible output') {
+            writeSseEvent(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Already visible' } })
+          }
+          writeSseEvent(res, 'error', { type: 'error', error: overflow })
+          res.end()
+          return
+        }
+        const error = scenario === 'HTTP error code'
+          ? { ...overflow, code: 'context_length_exceeded', message: 'Model token budget exceeded' }
+          : scenario === 'HTTP error text'
+            ? { ...overflow, message: 'This model has a maximum context length of 64000 tokens' }
+            : overflow
+        res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ type: 'error', error }))
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as { port: number }
+      const options = {
+        workspaceRoot, sessionId: 'historical-document-generation-overflow', persistence: 'create_or_resume' as const,
+        onEvent: (event: AgentEvent) => events.push(event),
+        model: {
+          protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+          baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 64_000, maxOutputTokens: 8192,
+        },
+      }
+      const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+      let session: AgentSession | undefined
+      try {
+        session = await SessionOwner.create(options, dependencies)
+        expect(await session.run({ text: 'Read the document', documentFileIds: [documentId] })).toMatchObject({ status: 'completed' })
+        if (scenario === 'deferred compaction') {
+          expect(await session.run({ text: 'Continue and compact first' })).toMatchObject({ status: 'completed' })
+          expect(events).toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'completed' }))
+          rejectDocument = true
+          rejectReducedRequest = true
+          const beforeFailure = requests.length
+          expect(await session.run({ text: 'Continue while both requests fail' }))
+            .toMatchObject({ status: 'failed', error: { code: 'context_length_exceeded' } })
+          expect(requests.slice(beforeFailure)).toEqual([
+            { summary: false, document: true, omitted: false }, { summary: false, document: false, omitted: true },
+          ])
+          await session.dispose()
+          session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+          rejectReducedRequest = false
+        }
+
+        events.length = 0
+        const requestCount = requests.length
+        rejectDocument = true
+        const result = await session.run({ text: 'Short follow-up' })
+        const followUp = requests.slice(requestCount)
+        if (scenario === 'deferred compaction') expect(followUp.every(request => !request.summary)).toBe(true)
+        if (scenario === 'SSE visible output') {
+          expect(result).toMatchObject({ status: 'failed', error: { code: 'context_length_exceeded' } })
+          expect(followUp.filter(request => !request.summary)).toEqual([{ summary: false, document: true, omitted: false }])
+          return
+        }
+        expect(result).toMatchObject({ status: 'completed' })
+        expect(followUp.filter(request => !request.summary)).toEqual([
+          { summary: false, document: true, omitted: false }, { summary: false, document: false, omitted: true },
+        ])
+
+        await session.dispose()
+        session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+        expect(await session.run({ text: 'Continue after reopening' })).toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)).toEqual({ summary: false, document: false, omitted: true })
+      } finally {
+        await session?.dispose()
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      }
+    },
+  )
 
   it.each([
     ['assistant', '常驻助手'],

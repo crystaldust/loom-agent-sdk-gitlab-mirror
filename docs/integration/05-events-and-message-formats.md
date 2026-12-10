@@ -619,6 +619,7 @@ type CompactionEvent = EventBase & {
 }
 ```
 > 自动压缩成功后，Runtime 会紧随其后立即推送一条 `phase: 'post_compact'` 的 `usage.updated`，便于进度条瞬间回落；若自动压缩连续失败达到熔断上限（3 次），`failed` 事件会标记 `circuitBroken: true`，后续跳过时发出 `phase: 'skipped'` 与 `reason: 'circuit_breaker_open'`；压缩中途被取消时发出 `phase: 'skipped'` 与 `reason: 'cancelled'`（不附带 `error`）。非 `started` 终态摘要同步保存在 `SessionState.lastCompaction`。
+> 如果压缩后的首次生成超窗，Runtime 移除历史附件并重试时会补发 `post_compact` 来修正用量，并同步更新 `SessionState.lastCompaction.postTokens`。
 
 #### `model.retry`
 ```ts

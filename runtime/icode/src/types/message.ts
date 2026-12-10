@@ -33,6 +33,7 @@ export type UserMessage = MessageBase & {
 
 export type AssistantMessage = MessageBase & {
   type: 'assistant'
+  loomFileDocumentUsageFingerprint?: string | null
   message?: {
     content?: unknown
     [key: string]: unknown

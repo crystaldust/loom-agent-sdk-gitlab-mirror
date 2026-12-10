@@ -4,7 +4,7 @@ import { ArtifactVerifyCandidateFileSchema, DocumentProviderScopeSchema, ModelCo
 import { MAX_SKILLS_DIRS } from '../skillsStore.js'
 
 export const BRIDGE_PROTOCOL_VERSION = 'v1' as const
-export const BRIDGE_CAPABILITY_DOCUMENT_SCOPE = 'document-provider-scope-v1' as const
+export const BRIDGE_CAPABILITY_DOCUMENT_ATTACHMENTS = 'document-attachments-v1' as const
 export const MAX_BRIDGE_FRAME_BYTES = 64 * 1024 * 1024
 export const MAX_LLM_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 export const MAX_CONCURRENT_LLM_REQUESTS = 4

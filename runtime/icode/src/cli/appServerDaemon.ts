@@ -55,7 +55,7 @@ import {
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SKILLS,
   SDK_SERVER_CAPABILITY_THINKING,
-  SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE,
+  SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
 } from '../../../../src/protocol/v1.js'
 
@@ -117,6 +117,7 @@ export type TurnRunner = (input: {
   images?: { mediaType: string; data: string }[]
   documentFileIds?: string[]
   documentFileExpirations?: Record<string, number>
+  clearHistoricalDocuments?: boolean
   skill?: string
   skillArgs?: string
   abortController: AbortController
@@ -335,7 +336,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_SKILLS,
                   SDK_SERVER_CAPABILITY_OBSERVABILITY,
                   SDK_SERVER_CAPABILITY_THINKING,
-                  SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE,
+                  SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS,
                   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
@@ -872,9 +873,10 @@ export async function runAppServerDispatch(
             break
           }
           const directMode = isDirectProviderMode()
-          // The direct-provider RPC schema has already validated both document fields.
+          // The direct-provider RPC schema has already validated the document fields.
           const documentFileIds = directMode ? req.params?.documentFileIds as string[] | undefined : undefined
           const documentFileExpirations = directMode ? req.params?.documentFileExpirations as Record<string, number> | undefined : undefined
+          const clearHistoricalDocuments = directMode && req.params?.clearHistoricalDocuments === true
           const isDirectPersisted = directMode && !rt.disablePersistence
           const messageId = typeof req.params?.messageId === 'string' ? req.params.messageId : undefined
           const runId = messageId ?? randomUUID()
@@ -1010,7 +1012,7 @@ export async function runAppServerDispatch(
               }
               rt.normalizer.resetForNewTurn(runId)
               for await (const ev of runTurn({
-                threadId, text, images, documentFileIds, documentFileExpirations,
+                threadId, text, images, documentFileIds, documentFileExpirations, clearHistoricalDocuments,
                 messageId, skill, skillArgs, abortController: rt.abortController,
                 interruptedTurnContext: rt.interruptedRequests && formatInterruptedRequests(rt.interruptedRequests),
               })) {

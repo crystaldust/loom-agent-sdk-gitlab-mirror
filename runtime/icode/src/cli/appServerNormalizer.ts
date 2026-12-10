@@ -22,6 +22,7 @@
  * - 未识别帧：不 emit（与 SDK normalizer 一致）。绝不 throw。
  */
 
+import { matchContextLengthMessage } from '../../../../src/errors.js'
 import { validateServerEvent, validateModeFromEnv, type ValidateMode } from './appServerEventValidation.js'
 import { isDaemonHiddenSlashCommand } from './daemonCommandPolicy.js'
 import { SubagentFolder, type SubagentTimelineEntry, type SubagentTimelineUpdate } from './appServerSubagentFolder.js'
@@ -1009,7 +1010,10 @@ export class AppServerNormalizer {
       return [normalizeSessionStatus(raw), ...this.flushPending()]
     }
 
-    if (t === 'system' && raw.subtype === 'compact_boundary' && this.perBlockTextIds) {
+    if (t === 'system' && raw.subtype === 'compact_boundary' && raw.completion_reported === true) {
+      return this.flushPending()
+    }
+    if (t === 'system' && (raw.subtype === 'compact_boundary' || raw.subtype === 'compact_ready') && this.perBlockTextIds) {
       return [normalizeCompactBoundary(raw), ...this.flushPending()]
     }
 
@@ -1586,12 +1590,7 @@ function normalizeApiErrorAssistant(
     rawApiError === 'blocking_limit' ||
     rawApiError === 'context_limit_blocking' ||
     rawApiError === 'prompt_too_long' ||
-    lower.includes('prompt is too long') ||
-    lower.includes('blocking limit') ||
-    lower.includes('conversation too long') ||
-    lower.includes('context_length_exceeded') ||
-    lower.includes('maximum context length') ||
-    /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*413\b/.test(lower)
+    matchContextLengthMessage(lower)
   ) {
     code = 'context_length_exceeded'
   } else if (

@@ -191,6 +191,8 @@ export interface RunInput {
   documentFileIds?: readonly string[]
   /** Known expiration times for file IDs in this input, in Unix milliseconds. */
   documentFileExpirations?: Readonly<Record<string, number>>
+  /** Replace prior document references with placeholders. The change is kept after a successful turn. */
+  clearHistoricalDocuments?: boolean
 }
 
 export interface RunOptions {

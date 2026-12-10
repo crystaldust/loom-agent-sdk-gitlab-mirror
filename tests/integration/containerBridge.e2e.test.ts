@@ -285,6 +285,18 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
         expect(await session.run({ text: 'Resume under another credential' })).toMatchObject({ status: 'completed' })
         expect(requests.at(-1)?.documents).toEqual([])
         expect(requests.at(-1)?.beta).not.toContain('files-api-2025-04-14')
+        await session.dispose()
+        session = (await ContainerSessionProxy.resume(options, dependencies)).session
+        expect(await session.run({ text: 'Resume under the original credential' })).toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)?.documents).toEqual(initial.documents)
+        expect(await session.run({ text: 'Clear historical documents', clearHistoricalDocuments: true }))
+          .toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)?.documents).toEqual([])
+        expect(requests.at(-1)?.beta).not.toContain('files-api-2025-04-14')
+        await session.dispose()
+        session = (await ContainerSessionProxy.resume(options, dependencies)).session
+        expect(await session.run({ text: 'Resume without historical documents' })).toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)?.documents).toEqual([])
       } else if (mode === 'disconnect' || mode === 'dispose') {
         expect(result).toMatchObject({
           status: 'interrupted',

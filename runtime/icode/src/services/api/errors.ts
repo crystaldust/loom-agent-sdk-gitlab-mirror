@@ -4,6 +4,7 @@ import {
   APIError,
 } from '@anthropic-ai/sdk'
 import { CONTENT_FILTER_MESSAGE } from './errorNotice.js'
+import { matchContextLengthMessage } from '../../../../../src/errors.js'
 import type {
   BetaMessage,
   BetaStopReason,
@@ -90,6 +91,7 @@ export function isPromptTooLongMessage(msg: AssistantMessage): boolean {
   if (!msg.isApiErrorMessage) {
     return false
   }
+  if (msg.apiError === 'context_length_exceeded') return true
   const content = msg.message.content
   if (!Array.isArray(content)) {
     return false
@@ -761,11 +763,19 @@ export function getAssistantMessageFromError(
     })
   }
 
-  // Handle prompt too long errors (Vertex returns 413, direct API returns 400)
-  // Use case-insensitive check since Vertex returns "Prompt is too long" (capitalized)
+  // Direct Messages providers can return overflow in a structured HTTP or SSE error.
+  const providerError = error instanceof APIError && (error.status === 400 || error.status === undefined)
+    ? error.error as { code?: unknown; type?: unknown; error?: { code?: unknown; type?: unknown } } | undefined
+    : undefined
+  const directOverflow = isDirectProviderMode() && error instanceof APIError &&
+    (error.status === 400 || error.status === undefined) && (
+      matchContextLengthMessage(error.message) ||
+      [providerError?.code, providerError?.type, providerError?.error?.code, providerError?.error?.type]
+        .includes('context_length_exceeded')
+    )
   if (
     error instanceof Error &&
-    error.message.toLowerCase().includes('prompt is too long')
+    (directOverflow || error.message.toLowerCase().includes('prompt is too long'))
   ) {
     // Content stays generic (UI matches on exact string). The raw error with
     // token counts goes into errorDetails — reactive compact's retry loop
@@ -773,6 +783,7 @@ export function getAssistantMessageFromError(
     return createAssistantAPIErrorMessage({
       content: PROMPT_TOO_LONG_ERROR_MESSAGE,
       error: 'invalid_request',
+      ...(isDirectProviderMode() && { apiError: 'context_length_exceeded' }),
       errorDetails: error.message,
     })
   }

@@ -32,7 +32,9 @@ contextBridge.exposeInMainWorld('agentChat', {
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
   clearDocuments: (ids: string[]): Promise<void> => ipcRenderer.invoke('agent:clearDocuments', ids),
   chooseDocuments: (): Promise<DocumentSelection[] | undefined> => ipcRenderer.invoke('agent:chooseDocuments'),
-  send: (input: string | Pick<RunInput, 'text' | 'skill'> & { attachmentIds?: string[]; documentParsing?: DocumentParsing }):
+  setDocumentParsing: (ids: string[], parsing: DocumentParsing): Promise<void> =>
+    ipcRenderer.invoke('agent:setDocumentParsing', ids, parsing),
+  send: (input: string | Pick<RunInput, 'text' | 'skill' | 'clearHistoricalDocuments'> & { attachmentIds?: string[]; documentParsing?: DocumentParsing }):
     Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
   openMarkdownLink: (href: string): Promise<void> => ipcRenderer.invoke('agent:openMarkdownLink', href),

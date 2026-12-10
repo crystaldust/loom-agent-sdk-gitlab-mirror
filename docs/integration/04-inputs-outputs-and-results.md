@@ -17,6 +17,7 @@ export interface RunInput {
   skill?: string | SkillInvocationInput
   documentFileIds?: readonly string[]
   documentFileExpirations?: Readonly<Record<string, number>>
+  clearHistoricalDocuments?: boolean
 }
 
 export interface RunOptions {
@@ -34,6 +35,7 @@ export interface RunOptions {
 | 取消信号（仅 run 可选） | options.signal 须为合法 AbortSignal（否则 invalid_config）；预取消直接返回 status 为 cancelled 的空结果且不发事件；在途触发时按当前 runId 联动 session.cancel() 并在结束后自动解绑监听 |
 | 多轮上下文 | 同一 AgentSession 内连续调用 send() 或 run() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
 | 文档文件引用（可选） | documentFileIds 接受 1 至 20 个不同的 Files API 文件 ID，由宿主提前上传到会话使用的模型服务。documentFileExpirations 可提供本轮文件 ID 对应的 Unix 毫秒到期时间。格式无效时返回 invalid_config |
+| 清除历史附件引用（可选） | clearHistoricalDocuments 为 true 时将本会话先前的文件引用替换为文本占位，保留对话正文和本轮附件。变更随本轮成功完成而写入会话上下文 |
 | 本机文件输入 | 需要 Agent 读取本地文件时，在 text 中给出 workspaceRoot 或已配置目录内的文件路径 |
 | 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点写入 ~/.loom/projects/agent-sdk/；重开传入同一 sessionId（或使用 resume_only）即可接续模型上下文与历史正文，无需宿主拼接摘要；临时会话可传 disabled 关闭主存档 |
 
@@ -52,7 +54,9 @@ await session.send({
 })
 ```
 
-已有引用随模型上下文参与后续请求。Runtime 在请求时标注已知过期的附件，并仅保留至多 20 条最新的有效引用。宿主可以在原会话重新上传已知过期的附件。服务端主动删除等未知失效及解析后正文总量由模型服务校验。续聊时，旧引用随相同的模型端点、名称和 API Key 继续使用。配置变化或无法确认旧引用来源时，Runtime 以文本标注并提示重新上传。本轮提交的引用会保留到自动压缩后的生成请求。Docker 宿主代理模式下，宿主上传文件，容器只接收文件 ID。
+已有引用随模型上下文参与后续请求。Runtime 将已知过期、配置不匹配和超额的引用标注为文本，占用相应文本的上下文预算。每次请求至多发送 20 条最新的有效引用。续聊时，旧引用随相同的模型端点、名称和 API Key 继续使用。自动压缩后的生成请求继续携带当前及历史中符合这些条件的引用。Docker 宿主代理模式下，宿主上传文件，容器只接收文件 ID。
+
+服务端主动删除等未知失效及解析后正文总量由模型服务校验。历史文件引用导致请求失败时，可在原会话使用 `clearHistoricalDocuments: true` 发送下一轮，也可以随该轮传入重新上传的文件 ID。本轮成功后，会话上下文中的旧文件引用以文本占位继续保存。DeepSeek 按上传时设置的保留期限管理云端文件。旧版 Runtime 或容器 Bridge 缺少附件能力时，附件操作在轮次接纳前返回 `protocol_mismatch`。
 
 ## 2. 成果输出双通道与 `RunResult` 契约
 

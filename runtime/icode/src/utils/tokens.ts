@@ -1,4 +1,7 @@
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { currentThreadId } from '../bootstrap/threadContext.js'
+import { getDirectProviderThreadState, isDirectProviderMode } from '../cli/directProviderState.js'
+import { fileDocumentUsageFingerprint, prepareFileDocumentReferences } from '../services/api/fileDocumentReferences.js'
 import { roughTokenCountEstimationForMessages } from '../services/tokenEstimation.js'
 import type { AssistantMessage, Message } from '../types/message.js'
 import { SYNTHETIC_MESSAGES, SYNTHETIC_MODEL } from './messages.js'
@@ -280,12 +283,21 @@ export function getAssistantMessageContentLength(
  * bearing record we walk back to the FIRST sibling with the same message.id
  * so every interleaved tool_result is included in the rough estimate.
  */
-export function tokenCountWithEstimation(messages: readonly Message[]): number {
+export function tokenCountWithEstimation(
+  messages: readonly Message[],
+  { forBlockingLimit = false }: { forBlockingLimit?: boolean } = {},
+): number {
   const lastBoundaryIdx = messages.findLastIndex(
     m => m?.type === 'system' && m.subtype === 'compact_boundary',
   )
-  const activeMessages =
+  const history =
     lastBoundaryIdx >= 0 ? messages.slice(lastBoundaryIdx + 1) : messages
+  // Estimate the same file references and placeholders that will be sent to the
+  // provider, leaving the working history available for persistence and resume.
+  const directProvider = isDirectProviderMode()
+  const activeMessages = directProvider
+    ? prepareFileDocumentReferences(history, getDirectProviderThreadState(currentThreadId())?.documentProviderScope)
+    : history
   let i = activeMessages.length - 1
   while (i >= 0) {
     const message = activeMessages[i]
@@ -329,10 +341,19 @@ export function tokenCountWithEstimation(messages: readonly Message[]): number {
           j--
         }
       }
-      return (
-        totalFromUsage +
-        roughTokenCountEstimationForMessages(activeMessages.slice(i + 1))
-      )
+      const estimatedFromUsage = totalFromUsage + roughTokenCountEstimationForMessages(activeMessages.slice(i + 1))
+      if (directProvider && message.type === 'assistant') {
+        const previousFiles = message.loomFileDocumentUsageFingerprint ?? fileDocumentUsageFingerprint(history, i)
+        const currentFiles = fileDocumentUsageFingerprint(activeMessages, i)
+        if (message.loomFileDocumentUsageFingerprint === null || previousFiles !== currentFiles) {
+          const roughEstimate = roughTokenCountEstimationForMessages(activeMessages)
+          // Provider usage includes parsed file contents. While the prefix still
+          // has documents, their remaining cost cannot be inferred from file IDs.
+          // Stale usage is a conservative estimate, but cannot by itself reject a request.
+          return currentFiles && !forBlockingLimit ? Math.max(estimatedFromUsage, roughEstimate) : roughEstimate
+        }
+      }
+      return estimatedFromUsage
     }
     i--
   }

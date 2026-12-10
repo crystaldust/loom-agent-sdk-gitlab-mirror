@@ -231,7 +231,8 @@ const HTTP_413_RE = /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s
 const HTTP_429_RE = /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*429\b/i
 const HTTP_5XX_RE = /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*(?:500|502|503|504)\b/i
 
-function matchContextLengthMessage(msg: string): boolean {
+export function matchContextLengthMessage(message: string): boolean {
+  const msg = message.toLowerCase()
   return (
     msg.includes('prompt is too long') ||
     msg.includes('blocking limit') ||

@@ -12,7 +12,7 @@
 
 ## 构建与验证命令
 
-交付包须在 macOS 或 Linux 上构建以保留 Unix 可执行权限。构建依赖 Node.js、npm、Bun 与 tar（macOS 使用系统 `codesign`，从 Linux 构建 macOS 制品使用 `rcodesign`）。首次拉仓须先在仓库根目录执行 `npm install`，并按 [runtime/icode/README.md](runtime/icode/README.md) 安装 Bun 依赖与内部软链接；在干净工作区或执行 `npm run clean` 后，应**先运行 `npm run pack:delivery`**（当前版本交付包已存在时，本地同版本调试传 `--allow-same-version`，新交付传 `--bump`）再跑全量 `npm test`（交付门禁与品牌门禁依赖已构建的 `dist/`、`bin/` 与 `dist/delivery/`）：
+交付包须在 macOS 或 Linux 上构建以保留 Unix 可执行权限。构建依赖 Node.js、npm、Bun 1.3.11 与 tar（macOS 使用系统 `codesign`，从 Linux 构建 macOS 制品使用 `rcodesign`）。首次拉仓须先在仓库根目录执行 `npm install`，并按 [runtime/icode/README.md](runtime/icode/README.md) 安装 Bun 依赖与内部软链接。在干净工作区或执行 `npm run clean` 后，应**先运行 `npm run pack:delivery`**再跑全量 `npm test`。交付和品牌门禁依赖 `dist/`、`bin/` 与 `dist/delivery/` 中的产物。本地同版本调试使用 `--allow-same-version`，新交付使用 `--bump`。
 
 ```bash
 npm run clean                   # 清理 dist/esm、dist/cjs、dist/delivery 与 bin/

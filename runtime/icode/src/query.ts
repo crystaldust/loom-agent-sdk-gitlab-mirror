@@ -11,7 +11,8 @@ import {
   isAutoCompactEnabled,
   type AutoCompactTrackingState,
 } from './services/compact/autoCompact.js'
-import { buildPostCompactMessages, preserveActiveDocumentTurn } from './services/compact/compact.js'
+import { buildPostCompactMessages, preserveDocumentsAfterCompact } from './services/compact/compact.js'
+import { planCompactedHistoryWithoutDocuments } from './services/api/fileDocumentReferences.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -306,9 +307,29 @@ function isWithheldStreamRepetition(
   return msg?.type === 'assistant' && isStreamRepetitionMessage(msg)
 }
 
+function isModelOutputBlock(value: unknown): boolean {
+  const block = value as { type?: string; text?: string; thinking?: string; partial_json?: string } | undefined
+  switch (block?.type) {
+    case 'text':
+    case 'text_delta':
+      return Boolean(block.text)
+    case 'thinking':
+    case 'thinking_delta':
+      return Boolean(block.thinking)
+    case 'input_json_delta':
+      return Boolean(block.partial_json)
+    case 'signature_delta':
+    case undefined:
+      return false
+    default:
+      return true
+  }
+}
+
 export type QueryParams = {
   messages: Message[]
   activeDocumentPromptUuid?: string
+  onHistoricalDocumentsOmitted?: (replacements: ReadonlyMap<string, UserMessage>) => void
   systemPrompt: SystemPrompt
   userContext: { [k: string]: string }
   turnUserContext?: { [k: string]: string }
@@ -392,6 +413,7 @@ async function* queryLoop(
     skipCacheWrite,
   } = params
   const deps = params.deps ?? productionDeps()
+  const reportDocumentCompactionReady = querySource === 'sdk' && isDirectProviderMode()
 
   // Mutable cross-iteration state. The loop body destructures this at the top
   // of each iteration so reads stay bare-name (`messages`, `toolUseContext`).
@@ -423,6 +445,7 @@ async function* queryLoop(
   let taskBudgetRemaining: number | undefined = undefined
   // Direct-provider empty-response recovery tracking (loop-local, bounded across the whole run).
   let emptyResponseRecoveryCount = 0
+  let attemptedHistoricalDocumentRetry = false
   let lastToolBatchSubmittedValidResult = false
   let executedToolsInRun = false
 
@@ -667,20 +690,25 @@ async function* queryLoop(
     )
     queryCheckpoint('query_autocompact_end')
 
+    let pendingDocumentCompaction: { retry?: () => Message[] } | undefined
     if (compactionResult) {
+      const { compacted, withoutHistoricalDocuments } = preserveDocumentsAfterCompact(
+        compactionResult, messagesForQuery, params.activeDocumentPromptUuid,
+      )
       const {
         preCompactTokenCount,
         postCompactTokenCount,
         truePostCompactTokenCount,
         compactionUsage,
-      } = compactionResult
+      } = compacted
 
       logEvent('tengu_auto_compact_succeeded', {
         originalMessageCount: messages.length,
         compactedMessageCount:
-          compactionResult.summaryMessages.length +
-          compactionResult.attachments.length +
-          compactionResult.hookResults.length,
+          compacted.summaryMessages.length +
+          (compacted.messagesToKeep?.length ?? 0) +
+          compacted.attachments.length +
+          compacted.hookResults.length,
         preCompactTokenCount,
         postCompactTokenCount,
         truePostCompactTokenCount,
@@ -725,12 +753,16 @@ async function* queryLoop(
         consecutiveFailures: 0,
       }
 
-      const postCompactMessages = buildPostCompactMessages(
-        preserveActiveDocumentTurn(compactionResult, messagesForQuery, params.activeDocumentPromptUuid),
-      )
+      const postCompactMessages = buildPostCompactMessages(compacted)
 
-      for (const message of postCompactMessages) {
-        yield message
+      if (withoutHistoricalDocuments) {
+        // Announce completion now and publish only the context used for generation.
+        if (reportDocumentCompactionReady) {
+          yield { ...compacted.boundaryMarker, subtype: 'compact_ready' }
+        }
+        pendingDocumentCompaction = { retry: () => buildPostCompactMessages(withoutHistoricalDocuments()) }
+      } else {
+        yield* postCompactMessages
       }
 
       // Continue on with the current query call using the post compact messages
@@ -840,7 +872,7 @@ async function* queryLoop(
       !collapseOwnsIt
     ) {
       const { isAtBlockingLimit } = calculateTokenWarningState(
-        tokenCountWithEstimation(messagesForQuery) - snipTokensFreed,
+        tokenCountWithEstimation(messagesForQuery, { forBlockingLimit: true }) - snipTokensFreed,
         toolUseContext.options.mainLoopModel,
       )
       if (isAtBlockingLimit) {
@@ -865,6 +897,7 @@ async function* queryLoop(
         try {
           let streamingFallbackOccured = false
           let hasEmittedSemanticOutput = false
+          let hasDocumentRetryOutput = false
           let activeStreamUpstreamId: string | undefined
           const hasRawImagesInAttempt = messagesForQuery.some(
             messageHasRawImageBlocks,
@@ -935,6 +968,47 @@ async function* queryLoop(
               )
             : deps.callModel(callModelParams)
           for await (const message of modelStream) {
+            const responseFrame = message.type === 'stream_event' ? message.event as {
+              type?: string; content_block?: unknown; delta?: unknown
+            } | undefined : undefined
+            const modelOutput = isModelOutputBlock(responseFrame?.content_block) || isModelOutputBlock(responseFrame?.delta) ||
+              (message.type === 'assistant' && !message.isApiErrorMessage &&
+                Array.isArray(message.message.content) && message.message.content.some(isModelOutputBlock))
+            hasDocumentRetryOutput ||= modelOutput
+            const overflow = message.type === 'assistant' && isPromptTooLongMessage(message)
+            if (overflow && !attemptedHistoricalDocumentRetry && !hasDocumentRetryOutput &&
+                !toolUseContext.abortController.signal.aborted) {
+              const onOmitted = params.onHistoricalDocumentsOmitted
+              const providerScope = onOmitted ? getDirectProviderThreadState(currentThreadId())?.documentProviderScope : undefined
+              const replacements = !pendingDocumentCompaction && providerScope
+                ? planCompactedHistoryWithoutDocuments(messagesForQuery, providerScope, params.activeDocumentPromptUuid)
+                : undefined
+              const retry = pendingDocumentCompaction?.retry
+              if (retry || replacements) {
+                if (retry) {
+                  messagesForQuery = retry()
+                  const boundary = messagesForQuery[0]
+                  if (reportDocumentCompactionReady && boundary?.type === 'system' && boundary.subtype === 'compact_boundary') {
+                    yield { ...boundary, subtype: 'compact_ready' }
+                  }
+                } else if (replacements) {
+                  messagesForQuery = messagesForQuery.map(item => (item.uuid && replacements.get(item.uuid)) || item)
+                  onOmitted?.(replacements)
+                }
+                attemptedHistoricalDocumentRetry = true
+                for (const empty of assistantMessages) yield { type: 'tombstone', message: empty }
+                assistantMessages.length = 0
+                toolUseContext = { ...toolUseContext, messages: messagesForQuery }
+                attemptWithFallback = true
+                break
+              }
+            }
+            if (pendingDocumentCompaction && (
+              modelOutput || responseFrame?.type === 'message_stop' || (message.type === 'assistant' && message.isApiErrorMessage)
+            )) {
+              yield* messagesForQuery
+              pendingDocumentCompaction = undefined
+            }
             // We won't use the tool_calls from the first attempt
             // We could.. but then we'd have to merge assistant messages
             // with different ids and double up on full the tool_results
@@ -1199,6 +1273,7 @@ async function* queryLoop(
             }
           }
           queryCheckpoint('query_api_streaming_end')
+          if (attemptWithFallback) continue
 
           // Yield deferred microcompact boundary message using actual API-reported
           // token deletion count instead of client-side estimates.
@@ -1290,6 +1365,7 @@ async function* queryLoop(
         }
       }
     } catch (error) {
+      if (pendingDocumentCompaction) yield* messagesForQuery
       logError(error)
       const errorMessage =
         error instanceof Error ? error.message : String(error)
@@ -1332,6 +1408,7 @@ async function* queryLoop(
       logAntError('Query error', error)
       return { reason: 'model_error', error }
     }
+    if (pendingDocumentCompaction) yield* messagesForQuery
 
     // Execute post-sampling hooks after model response is complete
     if (assistantMessages.length > 0 && !withheldMultimodalBaseFallback) {
@@ -1513,7 +1590,7 @@ async function* queryLoop(
           }
 
           const postCompactMessages = buildPostCompactMessages(
-            preserveActiveDocumentTurn(compacted, messagesForQuery, params.activeDocumentPromptUuid),
+            preserveDocumentsAfterCompact(compacted, messagesForQuery, params.activeDocumentPromptUuid).compacted,
           )
           for (const msg of postCompactMessages) {
             yield msg

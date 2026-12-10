@@ -29,7 +29,7 @@ import {
   ModelConfigSchema,
   SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
-  SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE,
+  SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
   SessionRuntimeTimeoutsSchema,
@@ -806,7 +806,7 @@ export class SessionOwner implements AgentSession {
         sessionId: owner.sessionId,
         model: normalizedModel.model,
         modelConfig: normalizedModel,
-        ...(internalDeps?.documentProviderScope && client.capabilities.includes(SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE)
+        ...(internalDeps?.documentProviderScope && client.capabilities.includes(SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS)
           ? { documentProviderScope: internalDeps.documentProviderScope }
           : {}),
         permissionMode,
@@ -950,7 +950,7 @@ export class SessionOwner implements AgentSession {
   private validateRunPreconditions(input: RunInput): {
     text: string
     skillInvocation: ReturnType<typeof validateSkillInvocationInput>
-    documents: Pick<TurnSendParams, 'documentFileIds' | 'documentFileExpirations'>
+    documents: Pick<TurnSendParams, 'documentFileIds' | 'documentFileExpirations' | 'clearHistoricalDocuments'>
   } {
     if (this.lifecycle === 'closed' || this.lifecycle === 'closing') {
       throw new AgentSdkError('session_closed', this.lifecycle === 'closing' ? 'Session is closing' : 'Session is closed')
@@ -980,7 +980,11 @@ export class SessionOwner implements AgentSession {
     }
     const documents = DocumentInputSchema.safeParse(input)
     if (!documents.success) {
-      throw new AgentSdkError('invalid_config', 'Invalid RunInput document IDs or expiration times')
+      throw new AgentSdkError('invalid_config', 'Invalid RunInput document options')
+    }
+    if ((documents.data.documentFileIds || documents.data.clearHistoricalDocuments) &&
+        !this.client.capabilities.includes(SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS)) {
+      throw new AgentSdkError('protocol_mismatch', 'Runtime does not support document attachments')
     }
     return { text, skillInvocation, documents: documents.data }
   }
@@ -2390,6 +2394,9 @@ export class SessionOwner implements AgentSession {
           rawPhase === 'pre_call' || rawPhase === 'message_stop' || rawPhase === 'post_compact' || rawPhase === 'turn_end'
             ? rawPhase
             : undefined
+        if (phase === 'post_compact' && this.lastCompaction?.phase === 'completed') {
+          this.lastCompaction = { ...this.lastCompaction, postTokens: current }
+        }
         this.emitUsageUpdated(run, phase)
         break
       }

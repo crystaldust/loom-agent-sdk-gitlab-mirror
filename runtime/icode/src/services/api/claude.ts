@@ -250,7 +250,7 @@ import { isLlmTunnelInternalApiError } from '../llmTunnel/internalError.js'
 import { isTruncatedStreamApiError } from '../llmTunnel/truncation.js'
 import { applyMultimodalImagePolicy } from '../multimodal/outboundGuard.js'
 import { isMediaBlock as isMediaBlockShared } from '../../utils/mediaBlocks.js'
-import { prepareFileDocumentReferences } from './fileDocumentReferences.js'
+import { fileDocumentUsageFingerprint, prepareFileDocumentReferences } from './fileDocumentReferences.js'
 import { CLIENT_REQUEST_ID_HEADER, getAnthropicClient } from './client.js'
 import {
   DirectProviderRequestTiming,
@@ -1530,6 +1530,11 @@ async function* queryModel(
   // microcompact / 子代理 / 标题生成都经过），且与相邻的 stripExcessMediaItems 同为纯函数变换。
   messagesForAPI = applyMultimodalImagePolicy(messagesForAPI)
 
+  if (directProvider) {
+    const providerScope = getDirectProviderThreadState(currentThreadId())?.documentProviderScope
+    messagesForAPI = prepareFileDocumentReferences(messagesForAPI, providerScope)
+  }
+
   // Strip excess media items before making the API call.
   // The API rejects requests with >100 media items but returns a confusing error.
   // Rather than erroring (which is hard to recover from in Cowork/CCD), we
@@ -1539,11 +1544,9 @@ async function* queryModel(
     API_MAX_MEDIA_PER_REQUEST,
   )
 
-  if (directProvider) {
-    const providerScope = getDirectProviderThreadState(currentThreadId())?.documentProviderScope
-    const documents = prepareFileDocumentReferences(messagesForAPI, providerScope)
-    messagesForAPI = documents.messages
-    if (documents.hasReferences) betas.push('files-api-2025-04-14')
+  const loomFileDocumentUsageFingerprint = directProvider ? fileDocumentUsageFingerprint(messagesForAPI) : undefined
+  if (loomFileDocumentUsageFingerprint) {
+    betas.push('files-api-2025-04-14')
   }
 
   // Instrumentation: Track message count after normalization
@@ -2641,6 +2644,7 @@ async function* queryModel(
               // verdict 配对键（blacklistVerdict.ts registryKey 读取侧）依赖此非空
               requestId: streamRequestId ?? clientRequestId ?? undefined,
               type: 'assistant',
+              ...(loomFileDocumentUsageFingerprint !== undefined && { loomFileDocumentUsageFingerprint }),
               // 思考开始时就分配原生消息 UUID，使流式展示和随后的 tombstone 使用同一标识。
               uuid: thinkingBlockIds?.get(part.index) ?? randomUUID(),
               timestamp: new Date().toISOString(),
@@ -3252,6 +3256,7 @@ async function* queryModel(
         // LOOM PATCH（2026-08-04）clientRequestId 兜底（同 2414 处注释）
         requestId: streamRequestId ?? clientRequestId ?? undefined,
         type: 'assistant',
+        ...(loomFileDocumentUsageFingerprint !== undefined && { loomFileDocumentUsageFingerprint }),
         uuid: randomUUID(),
         timestamp: new Date().toISOString(),
         ...(process.env.USER_TYPE === 'ant' &&
@@ -3362,6 +3367,7 @@ async function* queryModel(
           // LOOM PATCH（2026-08-04）clientRequestId 兜底（同 2414 处注释）
           requestId: streamRequestId ?? clientRequestId ?? undefined,
           type: 'assistant',
+          ...(loomFileDocumentUsageFingerprint !== undefined && { loomFileDocumentUsageFingerprint }),
           uuid: randomUUID(),
           timestamp: new Date().toISOString(),
           ...(process.env.USER_TYPE === 'ant' &&

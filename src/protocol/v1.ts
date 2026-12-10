@@ -20,7 +20,7 @@ export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
 export const SDK_SERVER_CAPABILITY_THINKING = 'sdk-thinking-v1' as const
-export const SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE = 'sdk-document-provider-scope-v1' as const
+export const SDK_SERVER_CAPABILITY_DOCUMENT_ATTACHMENTS = 'sdk-document-attachments-v1' as const
 export const SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION = 'sdk-submission-validation-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
@@ -221,7 +221,9 @@ const documentFileId = z.string().regex(/^file-api-[A-Za-z0-9_-]{1,128}$/)
 const documentInputFields = {
   documentFileIds: z.array(documentFileId).min(1).max(MAX_DOCUMENT_FILE_REFERENCES)
     .refine(ids => new Set(ids).size === ids.length, 'Duplicate document file IDs').optional(),
-  documentFileExpirations: z.record(documentFileId, z.number().int().positive().safe()).optional(),
+  documentFileExpirations: z.record(documentFileId, z.number().int().positive().safe()).optional()
+    .transform(expirations => expirations && Object.keys(expirations).length > 0 ? expirations : undefined),
+  clearHistoricalDocuments: z.boolean().optional().transform(value => value || undefined),
 }
 function validateDocumentFileExpirations(
   input: { documentFileIds?: readonly string[]; documentFileExpirations?: Readonly<Record<string, number>> },

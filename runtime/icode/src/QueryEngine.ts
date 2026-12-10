@@ -730,9 +730,21 @@ export class QueryEngine {
     const activeDocumentPromptUuid = messagesFromUserInput.find(message =>
       message.type === 'user' && Array.isArray(message.message.content) && message.message.content.some(isFileDocumentBlock),
     )?.uuid
+    let announcedCompaction: { uuid: Message['uuid']; postTokens?: number } | undefined
     for await (const message of query({
       messages,
       activeDocumentPromptUuid,
+      ...(isDirectProviderMode() && {
+        onHistoricalDocumentsOmitted: replacements => {
+          // The SDK turn owns a working copy. Failed or cancelled turns discard it.
+          for (const history of [messages, this.mutableMessages]) {
+            for (const [index, item] of history.entries()) {
+              const replacement = item.uuid && replacements.get(item.uuid)
+              if (replacement) history[index] = replacement
+            }
+          }
+        },
+      }),
       systemPrompt,
       userContext,
       turnUserContext: this.config.interruptedTurnContext
@@ -1047,6 +1059,29 @@ export class QueryEngine {
           // Don't yield stream request start messages
           break
         case 'system': {
+          if (message.subtype === 'compact_ready' && message.compactMetadata) {
+            const sameBoundary = announcedCompaction !== undefined && announcedCompaction.uuid === message.uuid
+            const estimate = message.compactMetadata.postTokens
+            const postTokens = typeof estimate === 'number' && estimate > 0 ? estimate : undefined
+            if (!sameBoundary) {
+              yield {
+                type: 'system',
+                subtype: 'compact_ready',
+                session_id: getSessionId(),
+                compact_metadata: {
+                  ...toSDKCompactMetadata(message.compactMetadata),
+                  post_tokens: postTokens,
+                  ptl_truncated_attempts: message.compactMetadata.ptlTruncatedAttempts,
+                  compaction_usage: message.compactMetadata.compactionUsage,
+                },
+              } as unknown as SDKMessage
+            }
+            if (postTokens !== undefined && (!sameBoundary || announcedCompaction?.postTokens !== postTokens)) {
+              yield buildPostCompactTokenUsageFrame(postTokens, mainLoopModel, getSessionId()) as unknown as SDKMessage
+            }
+            announcedCompaction = { uuid: message.uuid, postTokens }
+            break
+          }
           // Snip boundary: replay on our store to remove zombie messages and
           // stale markers. The yielded boundary is a signal, not data to push —
           // the replay produces its own equivalent boundary. Without this,
@@ -1097,20 +1132,24 @@ export class QueryEngine {
                 : {}),
             }
 
+            const completionReported = announcedCompaction !== undefined && announcedCompaction.uuid === message.uuid
             yield {
               type: 'system',
               subtype: 'compact_boundary' as const,
               session_id: getSessionId(),
               uuid: message.uuid,
               compact_metadata: compactMeta,
+              ...(completionReported && { completion_reported: true }),
             }
             if (isDirectProviderMode()) {
               const postTokens = message.compactMetadata.postTokens
-              yield (
-                typeof postTokens === 'number' && postTokens > 0
-                  ? buildPostCompactTokenUsageFrame(postTokens, mainLoopModel, getSessionId())
-                  : buildTokenUsageFrame(this.mutableMessages, mainLoopModel, getSessionId(), 'post_compact')
-              ) as unknown as SDKMessage
+              if (!completionReported || announcedCompaction?.postTokens === undefined || announcedCompaction.postTokens !== postTokens) {
+                yield (
+                  typeof postTokens === 'number' && postTokens > 0
+                    ? buildPostCompactTokenUsageFrame(postTokens, mainLoopModel, getSessionId())
+                    : buildTokenUsageFrame(this.mutableMessages, mainLoopModel, getSessionId(), 'post_compact')
+                ) as unknown as SDKMessage
+              }
             }
           }
           if (message.subtype === 'api_error') {

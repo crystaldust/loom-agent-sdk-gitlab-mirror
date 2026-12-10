@@ -810,6 +810,108 @@ it('keeps uploaded document references when preparing a drawing turn', async () 
   }
 })
 
+it.each(['failed', 'cancelled'] as const)('reuses document uploads after a %s run and clears them on success', async (firstStatus) => {
+  const fileId = 'file-api-retry_fixture'
+  const documentRequest = vi.fn<typeof fetch>(async () => Response.json({ id: fileId }))
+  let count = 0
+  const f = await fixture(async (raw) => {
+    const { onEvent } = raw as SessionOptions
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionInstanceId: 'document-retry', persistence: { mode: 'disabled' } }),
+      async send(input: RunInput) {
+        expect(input.documentFileIds).toEqual([fileId])
+        const runId = `run-${++count}`
+        const base = { sessionId: 'document-retry', sessionInstanceId: 'document-retry', runId, timestamp: Date.now() }
+        onEvent({
+          ...base, type: 'run.state', sequence: count * 2 - 1, status: 'started',
+          userMessage: { messageId: runId, text: input.text },
+        })
+        // A fast run can finish before the renderer receives send's acknowledgement.
+        onEvent({
+          ...base, type: 'run.completed', sequence: count * 2,
+          result: { runId, status: count === 1 ? firstStatus : 'completed', text: '', files: [], referenceFiles: [], invokedSkills: [] },
+        })
+        return { runId }
+      },
+      dispose: async () => {},
+    }
+  }, { documentRequest })
+  try {
+    const path = join(f.dir, 'manual.pdf')
+    writeFileSync(path, 'document fixture')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path] })
+    await f.configure('deepseek-flash', { baseUrl: 'https://api.deepseek.com/anthropic', persistence: 'disabled' })
+    const [document] = await f.handlers.get('agent:chooseDocuments')!(f.trustedEvent)
+    const send = f.handlers.get('agent:send')!
+    const input = { text: '请阅读附件', attachmentIds: [document.id], documentParsing: 'rich_layout_recognition' }
+    await expect(send(f.trustedEvent, input)).resolves.toEqual({ runId: 'run-1' })
+    await expect(f.bootstrap()).resolves.toEqual(expect.objectContaining({
+      documentSelection: [document], documentParsing: 'rich_layout_recognition',
+    }))
+    await expect(send(f.trustedEvent, input)).resolves.toEqual({ runId: 'run-2' })
+    expect(documentRequest).toHaveBeenCalledTimes(1)
+    await expect(send(f.trustedEvent, input)).rejects.toThrow('附件已失效，请重新选择')
+    expect(f.sentEvents.map(item => item.event)).toContainEqual(expect.objectContaining({
+      type: 'run.completed', runId: 'run-2', documentDraftCleared: true,
+    }))
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('exposes the unsent document parsing mode to a reloading renderer', async () => {
+  const documentRequest = vi.fn<typeof fetch>()
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionInstanceId: 'document-draft', persistence: { mode: 'disabled' } }),
+    dispose: async () => {},
+  }), { documentRequest })
+  try {
+    const path = join(f.dir, 'manual.pdf')
+    writeFileSync(path, 'document fixture')
+    await f.configure('deepseek-flash', { baseUrl: 'https://api.deepseek.com/anthropic', persistence: 'disabled' })
+    const choose = f.handlers.get('agent:chooseDocuments')!
+    const setParsing = f.handlers.get('agent:setDocumentParsing')!
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path] })
+    const [document] = await choose(f.trustedEvent)
+    expect(() => setParsing(f.trustedEvent, [document.id], 'unknown')).toThrow('请选择有效的文档解析模式')
+    setParsing(f.trustedEvent, [document.id], 'rich_layout_recognition')
+    await expect(f.bootstrap()).resolves.toMatchObject({
+      documentSelection: [document], documentParsing: 'rich_layout_recognition',
+    })
+
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path] })
+    const [replacement] = await choose(f.trustedEvent)
+    expect(() => setParsing(f.trustedEvent, [document.id], 'text_recognition')).toThrow('附件已失效')
+    await expect(f.bootstrap()).resolves.toMatchObject({
+      documentSelection: [replacement], documentParsing: 'rich_layout_recognition',
+    })
+    expect(documentRequest).not.toHaveBeenCalled()
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('forwards a history-clear request without uploading a document', async () => {
+  const send = vi.fn(async (_input: RunInput) => ({ runId: 'clear-history' }))
+  const documentRequest = vi.fn<typeof fetch>()
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionInstanceId: 'clear-history', persistence: { mode: 'disabled' } }),
+    send,
+    dispose: async () => {},
+  }), { documentRequest })
+  try {
+    await f.configure('deepseek-flash', { baseUrl: 'https://api.deepseek.com/anthropic', persistence: 'disabled' })
+    const sendIpc = f.handlers.get('agent:send')!
+    const input = { text: '请继续回答', clearHistoricalDocuments: true }
+    await expect(sendIpc(f.trustedEvent, { ...input, clearHistoricalDocuments: 'true' })).rejects.toThrow('Invalid run input')
+    await expect(sendIpc(f.trustedEvent, input)).resolves.toEqual({ runId: 'clear-history' })
+    expect(send).toHaveBeenCalledWith(expect.objectContaining(input))
+    expect(documentRequest).not.toHaveBeenCalled()
+  } finally {
+    f.cleanup()
+  }
+})
+
 it('keeps ordinary chat available when a damaged legacy drawing cannot be migrated', async () => {
   const send = vi.fn(async () => ({ runId: 'chat-run' }))
   const f = await fixture(async () => ({

@@ -1042,6 +1042,7 @@
       overflow-wrap: anywhere;
     }
     .document-draft label { margin-inline-end: 8px; }
+    #documentHistoryOptions { margin-bottom: 8px; }
     .composer-box:focus-within {
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
@@ -1232,6 +1233,13 @@
           </select>
           <button id="clearDocumentsBtn" class="btn-secondary btn-sm" type="button">移除附件</button>
           <p class="skill-feedback">发送时上传至 DeepSeek，文件保留 30 天。</p>
+        </div>
+        <div id="documentHistoryOptions" hidden>
+          <label class="checkbox-label">
+            <input id="clearHistoricalDocuments" type="checkbox" aria-describedby="documentHistoryHint" />
+            清除历史附件引用
+          </label>
+          <p id="documentHistoryHint" class="skill-feedback" hidden>本轮成功后移除本会话先前的附件引用，保留本轮附件和云端文件。</p>
         </div>
         <div class="composer-box">
           <textarea id="promptInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行..."></textarea>

@@ -14,7 +14,7 @@ import {
 } from '../internalDeps.js'
 import { hasExited, waitForExit } from '../processTree.js'
 import {
-  BRIDGE_CAPABILITY_DOCUMENT_SCOPE,
+  BRIDGE_CAPABILITY_DOCUMENT_ATTACHMENTS,
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
   BridgeContainerToHostFrameSchema,
@@ -303,6 +303,7 @@ export class ContainerSessionProxy implements AgentSession {
     private readonly writer: PriorityNdjsonWriter,
     private readonly llmProxy: HostLlmProxy | null,
     private readonly hostPlatform: NodeJS.Platform,
+    private readonly supportsDocuments: boolean,
   ) {
     this.sessionId = sessionId
     this.stateSnapshot = structuredClone(initialState)
@@ -618,7 +619,7 @@ export class ContainerSessionProxy implements AgentSession {
           ...(verifiedTarget.normalizedWorkingDirectory ? { workingDirectory: verifiedTarget.normalizedWorkingDirectory } : {}),
           ...(verifiedTarget.normalizedOutputDir ? { outputDir: verifiedTarget.normalizedOutputDir } : {}),
           model: modelForContainer,
-          ...(verifiedTarget.networkMode === 'host-proxy' && bridgeCapabilities.includes(BRIDGE_CAPABILITY_DOCUMENT_SCOPE) && {
+          ...(verifiedTarget.networkMode === 'host-proxy' && bridgeCapabilities.includes(BRIDGE_CAPABILITY_DOCUMENT_ATTACHMENTS) && {
             documentProviderScope: getDocumentProviderScope(validated.normalizedModel, effectiveSessionId),
           }),
           ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
@@ -658,6 +659,7 @@ export class ContainerSessionProxy implements AgentSession {
         writer,
         llmProxy,
         hostPlatform,
+        bridgeCapabilities.includes(BRIDGE_CAPABILITY_DOCUMENT_ATTACHMENTS),
       )
       proxy.nextRpcId = bootRpcSeq
       proxy.stderrTail = stderrTail
@@ -817,7 +819,10 @@ export class ContainerSessionProxy implements AgentSession {
     }
     const documents = DocumentInputSchema.safeParse(input)
     if (!documents.success) {
-      throw new AgentSdkError('invalid_config', 'Invalid RunInput document IDs or expiration times')
+      throw new AgentSdkError('invalid_config', 'Invalid RunInput document options')
+    }
+    if ((documents.data.documentFileIds || documents.data.clearHistoricalDocuments) && !this.supportsDocuments) {
+      throw new AgentSdkError('protocol_mismatch', 'Container bridge does not support document attachments')
     }
 
     let resolveAdmission!: InFlightHostRun['resolveAdmission']
@@ -1405,6 +1410,9 @@ export class ContainerSessionProxy implements AgentSession {
         }
         break
       case 'usage.updated': {
+        if (event.phase === 'post_compact' && this.stateSnapshot.lastCompaction?.phase === 'completed') {
+          this.stateSnapshot.lastCompaction = { ...this.stateSnapshot.lastCompaction, postTokens: event.estimatedContextTokens }
+        }
         const snap = {
           run: {
             inputTokens: event.inputTokens,

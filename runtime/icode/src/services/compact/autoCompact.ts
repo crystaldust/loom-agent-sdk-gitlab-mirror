@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle'
+import { matchContextLengthMessage } from '../../../../../src/errors.js'
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getSdkBetas } from '../../bootstrap/state.js'
 import { currentThreadId } from '../../bootstrap/threadContext.js'
@@ -14,14 +15,20 @@ import { enqueueSdkEvent } from '../../utils/sdkEventQueue.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
 import type { CacheSafeParams } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
+import { findLastCompactBoundaryIndex } from '../../utils/messages.js'
 import {
+  getInputTokenCountFromUsage,
+  getTokenCountFromUsage,
+  getTokenUsage,
   inputTokenCountFromLastAPIResponse,
   tokenCountWithEstimation,
 } from '../../utils/tokens.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { getMaxOutputTokensForModel } from '../api/claude.js'
+import { fileDocumentUsageFingerprint, prepareFileDocumentReferences } from '../api/fileDocumentReferences.js'
 import { notifyCompaction } from '../api/promptCacheBreakDetection.js'
 import { setLastSummarizedMessageId } from '../SessionMemory/sessionMemoryUtils.js'
+import { roughTokenCountEstimationForMessages } from '../tokenEstimation.js'
 import {
   type CompactionResult,
   compactConversation,
@@ -374,6 +381,37 @@ export function isAutoCompactEnabled(): boolean {
   return userConfig.autoCompactEnabled
 }
 
+function canDeferDocumentRecompaction(
+  messages: Message[],
+  model: string,
+  tokenCount: number,
+): boolean {
+  if (!isDirectProviderMode() || calculateTokenWarningState(tokenCount, model).isAtBlockingLimit) return false
+
+  const boundaryIndex = findLastCompactBoundaryIndex(messages)
+  const metadata = messages[boundaryIndex]?.compactMetadata as { documentFingerprint?: string } | undefined
+  const fingerprint = metadata?.documentFingerprint
+  const providerScope = getDirectProviderThreadState(currentThreadId())?.documentProviderScope
+  if (!fingerprint || !providerScope) return false
+
+  const history = prepareFileDocumentReferences(messages.slice(boundaryIndex + 1), providerScope)
+  if (fileDocumentUsageFingerprint(history) !== fingerprint) return false
+
+  for (const [index, message] of history.entries()) {
+    const usage = getTokenUsage(message)
+    if (!usage || getInputTokenCountFromUsage(usage) <= 0) continue
+    if (message.type !== 'assistant' || message.loomFileDocumentUsageFingerprint !== fingerprint) return false
+
+    const baselineTokens = getTokenCountFromUsage(usage)
+    // The first response measured the already compacted context with these
+    // files. Crossing the threshold by a few tokens still leaves little to compact.
+    const recentTokens = roughTokenCountEstimationForMessages(history.slice(index + 1))
+    const growth = Math.max(tokenCount - baselineTokens, recentTokens)
+    return growth < MANUAL_COMPACT_BUFFER_TOKENS
+  }
+  return false
+}
+
 export async function shouldAutoCompact(
   messages: Message[],
   model: string,
@@ -447,7 +485,7 @@ export async function shouldAutoCompact(
     `autocompact: tokens=${tokenCount} threshold=${threshold} effectiveWindow=${effectiveWindow}${snipTokensFreed > 0 ? ` snipFreed=${snipTokensFreed}` : ''}`,
   )
 
-  return tokenCount >= threshold
+  return tokenCount >= threshold && !canDeferDocumentRecompaction(messages, model, tokenCount)
 }
 
 export async function autoCompactIfNeeded(
@@ -595,9 +633,7 @@ export async function autoCompactIfNeeded(
       const errMsg = error instanceof Error ? error.message : String(error)
       const lower = errMsg.toLowerCase()
       const errorCode =
-        lower.includes('prompt is too long') ||
-        lower.includes('conversation too long') ||
-        /(?:api error:|http(?:\s+status)?|status(?:\s+code)?[:=]?)\s*413\b/.test(lower)
+        matchContextLengthMessage(lower)
           ? 'context_length_exceeded'
           : lower.includes('compaction interrupted') ||
               lower.includes('incomplete response') ||

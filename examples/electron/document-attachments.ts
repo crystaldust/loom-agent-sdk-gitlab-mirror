@@ -6,6 +6,10 @@ import { basename, extname } from 'node:path'
 export type DocumentParsing = 'text_recognition' | 'rich_layout_recognition'
 export type DocumentSelection = { id: string; name: string }
 
+export function isDocumentParsing(value: unknown): value is DocumentParsing {
+  return value === 'text_recognition' || value === 'rich_layout_recognition'
+}
+
 export const documentExtensions = ['pdf', 'doc', 'docx']
 const maxDocuments = 20
 const maxFileBytes = 100 * 1024 * 1024
@@ -114,11 +118,20 @@ export async function uploadDeepSeekDocument(
 export class DocumentDraft {
   private files: DraftFile[] = []
   private controller?: AbortController
+  private selectedParsing?: DocumentParsing
 
   constructor(private readonly apiKey: string, private readonly request: typeof fetch = fetch) {}
 
   get uploading(): boolean {
     return this.controller !== undefined
+  }
+
+  get selection(): DocumentSelection[] {
+    return this.files.map(({ id, name }) => ({ id, name }))
+  }
+
+  get parsingMode(): DocumentParsing | undefined {
+    return this.selectedParsing
   }
 
   async select(paths: string[]): Promise<DocumentSelection[]> {
@@ -137,23 +150,30 @@ export class DocumentDraft {
     }))
     if (this.uploading) throw new Error('正在上传文档')
     this.files = files
-    return this.files.map(({ id, name }) => ({ id, name }))
+    return this.selection
   }
 
-  clear(ids: string[]): void {
-    if (!this.uploading && this.matches(ids)) this.files = []
+  clear(ids: string[]): boolean {
+    if (this.uploading || !this.matches(ids)) return false
+    this.files = []
+    return true
   }
 
   private matches(ids: string[]): boolean {
     return ids.length === this.files.length && ids.every((id, index) => id === this.files[index]?.id)
   }
 
-  async upload(ids: string[], parsing: DocumentParsing): Promise<UploadedDocument[]> {
+  setParsingMode(ids: string[], parsing: DocumentParsing): void {
     if (this.uploading) throw new Error('正在上传文档')
-    const files = this.files
     if (!this.matches(ids)) {
       throw new Error('附件已失效，请重新选择')
     }
+    this.selectedParsing = parsing
+  }
+
+  async upload(ids: string[], parsing: DocumentParsing): Promise<UploadedDocument[]> {
+    this.setParsingMode(ids, parsing)
+    const files = this.files
     const controller = new AbortController()
     this.controller = controller
     try {

@@ -60,6 +60,9 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const documentDraft = document.getElementById('documentDraft')
   const documentNames = document.getElementById('documentNames')
   const documentParsing = document.getElementById('documentParsing')
+  const documentHistoryOptions = document.getElementById('documentHistoryOptions')
+  const clearHistoricalDocuments = document.getElementById('clearHistoricalDocuments')
+  const documentHistoryHint = document.getElementById('documentHistoryHint')
   let documentsEnabled = false
   let selectingDocuments = false
   let selectedDocuments = []
@@ -622,13 +625,20 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene, documentsEnabled: canAttach }, events, keepPreview = false) {
+  function restoreLiveSession({
+    sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene,
+    documentsEnabled: canAttach, documentSelection, documentParsing: savedParsing,
+  }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) window.appDiagram?.close()
     activeThinkingEnabled = thinkingEnabled === true
     if (instanceChanged && sessionState) thinkingCheckbox.checked = activeThinkingEnabled
     activeSessionId = sessionState?.sessionId ?? null
-    if (instanceChanged) selectedDocuments = []
+    if (instanceChanged) {
+      clearHistoricalDocuments.checked = false
+      documentParsing.value = savedParsing ?? 'text_recognition'
+    }
+    selectedDocuments = documentSelection ?? []
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     documentsEnabled = Boolean(canAttach)
     lastSequence = sessionState?.sequence ?? 0
@@ -1410,6 +1420,9 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     documentDraft.hidden = chooseDocumentsBtn.hidden || selectedDocuments.length === 0
     documentNames.textContent = selectedDocuments.map(file => file.name).join('、')
     documentParsing.disabled = clearDocumentsBtn.disabled = sendBtn.disabled
+    documentHistoryOptions.hidden = chooseDocumentsBtn.hidden
+    clearHistoricalDocuments.disabled = sendBtn.disabled
+    documentHistoryHint.hidden = !clearHistoricalDocuments.checked
     drawingModeBadge.hidden = !drawingActive && !developmentActive
     drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
@@ -1434,6 +1447,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   }
 
   sessionSceneInput.onchange = updateControls
+  clearHistoricalDocuments.onchange = updateControls
 
   function applyLiveEvent(ev) {
     if (ev.sessionInstanceId !== activeSessionInstanceId) {
@@ -1446,6 +1460,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     }
     if (ev.sequence <= lastSequence) return
     lastSequence = ev.sequence
+    if (ev.type === 'run.completed') {
+      if (ev.documentDraftCleared) selectedDocuments = []
+      if (ev.historicalDocumentsCleared) clearHistoricalDocuments.checked = false
+    }
     if (!isLiveAccountSelected()) {
       if (ev.type === 'session.state') {
         sessionReady = ev.state === 'ready'
@@ -2082,6 +2100,18 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       updateControls()
     }
   }
+  documentParsing.onchange = async () => {
+    const documents = selectedDocuments
+    const instanceId = activeSessionInstanceId
+    if (documentParsing.disabled || !documents.length) return
+    try {
+      await window.agentChat.setDocumentParsing(documents.map(file => file.id), documentParsing.value)
+    } catch (err) {
+      if (instanceId === activeSessionInstanceId && documents === selectedDocuments && !documentParsing.disabled) {
+        setStatus(err.message || String(err), 'error')
+      }
+    }
+  }
   clearDocumentsBtn.onclick = async () => {
     const documents = selectedDocuments
     selectedDocuments = []
@@ -2104,6 +2134,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const documentInput = attachments.length
       ? { attachmentIds: attachments.map(file => file.id), documentParsing: documentParsing.value }
       : {}
+    if (!documentHistoryOptions.hidden && clearHistoricalDocuments.checked) documentInput.clearHistoricalDocuments = true
     const instanceId = activeSessionInstanceId
     const skill = activeScene !== 'drawing' && skillSelect.value
       ? { name: skillSelect.value, args: skillArgsInput.value || undefined } : undefined
@@ -2113,10 +2144,6 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     updateControls()
     try {
       await window.agentChat.send({ text, skill, ...documentInput })
-      if (instanceId === activeSessionInstanceId && attachments === selectedDocuments && attachments.length) {
-        selectedDocuments = []
-        updateControls()
-      }
       if (skill && instanceId === activeSessionInstanceId) {
         skillSelect.value = ''
         updateSkillSelection()

@@ -42,7 +42,7 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
-import { DocumentDraft, documentExtensions, supportsDocumentAttachments } from './document-attachments'
+import { DocumentDraft, documentExtensions, isDocumentParsing, supportsDocumentAttachments, type DocumentParsing, type DocumentSelection } from './document-attachments'
 import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
 import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
@@ -53,6 +53,8 @@ export type DemoAgentEvent = AgentEvent & {
   diagramError?: string
   hostActions?: HostActionResult
   executionBudgetMessage?: string
+  documentDraftCleared?: true
+  historicalDocumentsCleared?: true
 }
 
 export type DemoStartupProgress = SessionStartupProgress & { requestId: string }
@@ -103,6 +105,8 @@ interface SessionView {
   initialSkills?: SkillsStatus
   scene?: ExampleScene
   documentsEnabled?: boolean
+  documentSelection?: DocumentSelection[]
+  documentParsing?: DocumentParsing
 }
 
 export type ConfiguredSessionState = SessionView & { sessionState: SessionState; workspaceRoot: string; savedApiKeyMask?: string }
@@ -128,6 +132,7 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   toolActivity: ToolActivityTracker
   runBudget?: RunBudget
   documents?: DocumentDraft
+  documentRun?: { attachmentIds?: string[]; clearHistory?: boolean; runId?: string }
 } | undefined
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
@@ -153,6 +158,8 @@ const smokeThinkingFile = 'thinking-smoke.txt'
 const smokeThinkingFileData = 'read-verified-by-electron'
 const smokeThinkingAnswer = '已读到文件内容。'
 const smokeDocumentQuestion = '请核对这两份附件。'
+const smokeDocumentFailure = '请先试读这两份附件。'
+const smokeDocumentClearHistory = '请继续对话并清除历史附件引用。'
 const smokeDocumentIds = ['file-api-smoke_pdf', 'file-api-smoke_word']
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
 const hardwareImportMode = process.argv.at(-1) === '--docker' && process.argv.indexOf('--docker') === process.argv.length - 1
@@ -352,6 +359,12 @@ async function ensureMockSseServer(): Promise<string> {
         const systemText = mockSystemText(body.system)
         const textPreview = modelInput.slice(legacyPrefix.length)
 
+        if (smokeDirectory && textPreview === smokeDocumentFailure) {
+          res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            type: 'error', error: { type: 'invalid_request_error', message: 'Document smoke provider failure' },
+          }))
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
         const sendEvt = (ev: string, data: object) =>
           res.write(`event: ${ev}\ndata: ${JSON.stringify({ type: ev, ...data })}\n\n`)
@@ -530,6 +543,12 @@ async function ensureMockSseServer(): Promise<string> {
             String(req.headers['anthropic-beta']).split(',').includes('files-api-2025-04-14')) {
             reply = '已收到 PDF 和 Word 的文档引用。'
           }
+        } else if (smokeDirectory && textPreview === smokeDocumentClearHistory) {
+          const history = JSON.stringify(messages.slice(0, -1))
+          if (history.includes(smokeDocumentQuestion) && smokeDocumentIds.every(id => !history.includes(id)) &&
+            !String(req.headers['anthropic-beta']).split(',').includes('files-api-2025-04-14')) {
+            reply = '已保留此前消息并清除历史附件引用。'
+          }
         } else if (diagramResult) {
           reply = diagramResult.is_error ? '应用设计提交失败。' : '已提交流程图和系统概要设计。'
         } else if (outlineResult) {
@@ -634,11 +653,18 @@ function disposeDrawingWorkspace(workspace: DrawingSessionWorkspace | AssistantD
   }
 }
 
-async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSession, input: RunInput) => Promise<Result>): Promise<Result> {
+async function runWithBudget<Result>(
+  input: RunInput,
+  submit: (session: AgentSession, input: RunInput) => Promise<Result>,
+  attachmentIds?: string[],
+): Promise<Result> {
   const session = requireSession()
   const chat = liveChat
   if (!chat || chat.session !== session) throw new Error('当前会话尚未就绪')
   if (chat.documents?.uploading) throw new Error('正在上传文档')
+  if (input.clearHistoricalDocuments && (!chat.documents || !isReadyToSendDocuments(chat))) {
+    throw new Error('当前会话无法清除历史附件引用')
+  }
   if (chat.runBudget || session.getState().activeRun) {
     if (chat.projectDesign) throw new Error('当前绘图仍在进行，请等待本轮结束')
     return submit(session, prepareDrawingInput(input, chat))
@@ -652,9 +678,14 @@ async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSes
     }).catch(() => console.warn('ELECTRON_RUN_BUDGET_CLEANUP_FAILED'))
   })
   chat.runBudget = budget
+  const documentRun = attachmentIds || prepared.clearHistoricalDocuments
+    ? { attachmentIds, clearHistory: prepared.clearHistoricalDocuments }
+    : undefined
+  if (documentRun) chat.documentRun = documentRun
   try {
     return await submit(session, prepared)
   } catch (error) {
+    if (documentRun && chat.documentRun === documentRun) chat.documentRun = undefined
     if (chat.runBudget === budget) {
       stopRunBudget(chat)
       finishDrawingRun(chat)
@@ -667,7 +698,10 @@ function forwardEventToRenderer(event: AgentEvent): void {
   if (!liveChat || event.sessionInstanceId !== liveChat.sessionInstanceId) return
   let uiSource: AgentEvent = event
   const { assistantDraft, projectDesign, drawingRun } = liveChat
-  if (drawingRun && event.type === 'run.state' && event.status === 'started') drawingRun.runId ??= event.runId
+  if (event.type === 'run.state' && event.status === 'started') {
+    if (drawingRun) drawingRun.runId ??= event.runId
+    if (liveChat.documentRun) liveChat.documentRun.runId ??= event.runId
+  }
   if (event.type === 'interaction.requested') {
     const { interaction } = event
     const protectedWrite = assistantDraft && interaction.kind === 'approval'
@@ -716,6 +750,8 @@ function forwardEventToRenderer(event: AgentEvent): void {
   let diagram: StoredDiagram | undefined
   let diagramError: string | undefined
   let hostActions: HostActionResult | undefined
+  let documentDraftCleared: boolean | undefined
+  let historicalDocumentsCleared: boolean | undefined
   for (const toolActivity of toolActivities ?? []) {
     liveChat.history.set(toolActivity.id, { id: toolActivity.id, role: 'system', text: '', runId: event.runId, toolActivity })
   }
@@ -768,6 +804,14 @@ function forwardEventToRenderer(event: AgentEvent): void {
     const legacySave = liveChat.designSave?.runId === event.runId ? liveChat.designSave : undefined
     if (legacySave) liveChat.designSave = undefined
     const { status, data, files } = event.result
+    if (liveChat.documentRun?.runId === event.runId) {
+      const { attachmentIds, clearHistory } = liveChat.documentRun
+      liveChat.documentRun = undefined
+      if (status === 'completed') {
+        documentDraftCleared = attachmentIds && liveChat.documents?.clear(attachmentIds)
+        historicalDocumentsCleared = clearHistory && !event.result.persistenceError
+      }
+    }
     if (status === 'completed' && (data !== undefined || files.length || legacySave)) {
       try {
         const state = liveChat.session.getState()
@@ -817,7 +861,13 @@ function forwardEventToRenderer(event: AgentEvent): void {
 
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === trustedUiUrl) {
     const uiEvent: DemoAgentEvent = toolActivities || diagram || diagramError || hostActions || executionBudgetMessage
-      ? { ...uiSource, toolActivities, diagram, diagramError, hostActions, ...(executionBudgetMessage && { executionBudgetMessage }) }
+      || documentDraftCleared || historicalDocumentsCleared
+      ? {
+          ...uiSource, toolActivities, diagram, diagramError, hostActions,
+          ...(executionBudgetMessage && { executionBudgetMessage }),
+          ...(documentDraftCleared && { documentDraftCleared: true }),
+          ...(historicalDocumentsCleared && { historicalDocumentsCleared: true }),
+        }
       : uiSource
     mainWindow.webContents.send('agent:event', uiEvent)
   }
@@ -849,6 +899,8 @@ function captureSessionView(): SessionView {
     initialSkills: liveChat.initialSkills,
     scene: liveChat.scene,
     documentsEnabled: Boolean(liveChat.documents),
+    documentSelection: liveChat.documents?.selection,
+    documentParsing: liveChat.documents?.parsingMode,
   }
 }
 
@@ -1193,20 +1245,22 @@ function readSkillsDirs(value: unknown): string[] | undefined {
 function readRunInput(value: unknown): RunInput {
   if (typeof value === 'string') return { text: value }
   const raw = assertPlainRecord(value, 'run input')
-  if (typeof raw.text !== 'string' || Object.keys(raw).some(key => key !== 'text' && key !== 'skill')) {
-    throw new Error('Invalid run input: expected text and optional skill')
+  if (typeof raw.text !== 'string' || (raw.clearHistoricalDocuments !== undefined && typeof raw.clearHistoricalDocuments !== 'boolean') ||
+    Object.keys(raw).some(key => key !== 'text' && key !== 'skill' && key !== 'clearHistoricalDocuments')) {
+    throw new Error('Invalid run input: expected text, optional skill, and an optional history-clear flag')
   }
-  if (raw.skill === undefined || typeof raw.skill === 'string') return { text: raw.text, skill: raw.skill }
+  const input = { text: raw.text, ...(raw.clearHistoricalDocuments === true && { clearHistoricalDocuments: true }) }
+  if (raw.skill === undefined || typeof raw.skill === 'string') return { ...input, skill: raw.skill }
   const skill = assertPlainRecord(raw.skill, 'skill invocation')
   assertOptionalStringFields(skill, ['args'])
   if (typeof skill.name !== 'string' || Object.keys(skill).some(key => key !== 'name' && key !== 'args')) {
     throw new Error('Invalid skill invocation: expected name and optional args')
   }
-  return { text: raw.text, skill: { name: skill.name, args: typeof skill.args === 'string' ? skill.args : undefined } }
+  return { ...input, skill: { name: skill.name, args: typeof skill.args === 'string' ? skill.args : undefined } }
 }
 
 function isReadyToSendDocuments(chat: NonNullable<typeof liveChat>): boolean {
-  if (quitting || liveChat !== chat || manager.getSession() !== chat.session || chat.runBudget) return false
+  if (quitting || liveChat !== chat || manager.getSession() !== chat.session || chat.runBudget || chat.documentRun) return false
   const state = chat.session.getState()
   return state.lifecycle === 'ready' && !state.persistence.locked && !state.activeRun
 }
@@ -1420,6 +1474,16 @@ function registerIpc(): void {
     liveChat?.documents?.clear(ids)
   })
 
+  ipcMain.handle('agent:setDocumentParsing', (evt, ids: unknown, parsing: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string') || !isDocumentParsing(parsing)) {
+      throw new Error('请选择有效的文档解析模式')
+    }
+    const chat = liveChat
+    if (!chat?.documents || !isReadyToSendDocuments(chat)) throw new Error('当前会话无法修改文档解析模式')
+    chat.documents.setParsingMode(ids, parsing)
+  })
+
   ipcMain.handle('agent:chooseDocuments', async (evt) => {
     assertTrustedIpcSender(evt)
     const chat = liveChat
@@ -1448,7 +1512,7 @@ function registerIpc(): void {
     const runInput = readRunInput(message)
     if (!runInput.text.trim() || !Array.isArray(attachmentIds) || !attachmentIds.length ||
       attachmentIds.some(id => typeof id !== 'string') ||
-      (documentParsing !== 'text_recognition' && documentParsing !== 'rich_layout_recognition')) {
+      !isDocumentParsing(documentParsing)) {
       throw new Error('请填写问题并选择有效的文档')
     }
     const chat = liveChat
@@ -1459,9 +1523,7 @@ function registerIpc(): void {
     if (!isReadyToSendDocuments(chat)) throw new Error('会话已变化，文档未发送')
     const documentFileIds = documents.map(({ fileId }) => fileId)
     const documentFileExpirations = Object.fromEntries(documents.map(({ fileId, expiresAt }) => [fileId, expiresAt]))
-    const result = await runWithBudget({ ...runInput, documentFileIds, documentFileExpirations }, send)
-    chat.documents.clear(attachmentIds)
-    return result
+    return runWithBudget({ ...runInput, documentFileIds, documentFileExpirations }, send, attachmentIds)
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
@@ -1821,16 +1883,49 @@ async function checkDocumentAttachments(window: BrowserWindow, workspaceRoot: st
     }
     await window.webContents.executeJavaScript(`${choose}.click()`)
     await waitForSmokeUi(window, 'document.getElementById("documentNames").textContent === "smoke.pdf、smoke.docx"', 'attachment filenames shown')
-    await window.webContents.executeJavaScript(`(() => {
-      document.getElementById('documentParsing').value = 'rich_layout_recognition';
-      document.getElementById('promptInput').value = ${JSON.stringify(smokeDocumentQuestion)};
+    await window.webContents.executeJavaScript(`(async () => {
+      const select = document.getElementById('documentParsing');
+      select.value = 'rich_layout_recognition';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await window.agentChat.bootstrap();
+    })()`)
+    await window.loadFile(join(__dirname, 'index.html'))
+    await waitForSmokeUi(window,
+      '!document.getElementById("sendBtn").disabled && !document.getElementById("documentDraft").hidden && ' +
+      'document.getElementById("documentNames").textContent === "smoke.pdf、smoke.docx" && ' +
+      'document.getElementById("documentParsing").value === "rich_layout_recognition"',
+      'unsent document draft and parse mode restored after reload')
+    if (uploaded !== 0) throw new Error('Reloading an unsent draft uploaded document bytes')
+    const sendPrompt = (prompt: string) => window.webContents.executeJavaScript(`(() => {
+      document.getElementById('promptInput').value = ${JSON.stringify(prompt)};
       document.getElementById('sendBtn').click();
     })()`)
+    await sendPrompt(smokeDocumentFailure)
     await waitForSmokeUi(window,
-      'document.getElementById("documentDraft").hidden && document.getElementById("messages").textContent.includes("已收到 PDF 和 Word 的文档引用。")',
+      '!document.getElementById("sendBtn").disabled && document.getElementById("messages").textContent.includes("执行未完成")',
+      'attachment run failure settled')
+    const retained = await window.webContents.executeJavaScript('!document.getElementById("documentDraft").hidden')
+    if (!retained || uploaded !== names.length) throw new Error('Document draft or upload cache was lost after run failure')
+    await window.loadFile(join(__dirname, 'index.html'))
+    await waitForSmokeUi(window,
+      '!document.getElementById("sendBtn").disabled && !document.getElementById("documentDraft").hidden && ' +
+      'document.getElementById("documentParsing").value === "rich_layout_recognition"',
+      'failed document draft and parse mode restored after reload')
+    await sendPrompt(smokeDocumentQuestion)
+    await waitForSmokeUi(window,
+      'document.getElementById("documentDraft").hidden && !document.getElementById("sendBtn").disabled && ' +
+      'document.getElementById("messages").textContent.includes("已收到 PDF 和 Word 的文档引用。")',
       'document references sent and draft cleared')
-    if (uploaded !== names.length) throw new Error('Unexpected number of document uploads')
-    console.log('ELECTRON_DOCUMENT_ATTACHMENTS_RESULT:', JSON.stringify({ files: uploaded, documentReferences: true }))
+    await window.webContents.executeJavaScript('document.getElementById("clearHistoricalDocuments").click()')
+    await sendPrompt(smokeDocumentClearHistory)
+    await waitForSmokeUi(window,
+      '!document.getElementById("clearHistoricalDocuments").checked && !document.getElementById("sendBtn").disabled && ' +
+      'document.getElementById("messages").textContent.includes("已保留此前消息并清除历史附件引用。")',
+      'historical document references removed while retaining their messages')
+    if (uploaded !== names.length) throw new Error('Retry uploaded document bytes again')
+    console.log('ELECTRON_DOCUMENT_ATTACHMENTS_RESULT:', JSON.stringify({
+      files: uploaded, documentReferences: true, unsentDraftRestored: true, reusedOnRetry: true, clearedHistory: true,
+    }))
   } finally {
     dialog.showOpenDialog = showOpenDialog
   }
