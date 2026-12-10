@@ -79,7 +79,9 @@
 
 在问题中用 `@报告.pdf` 引用本机文件，路径含空格时写成 `@"项目 报告.pdf"`。模型先收到文件引用，随后可按问题调用 Read。DeepSeek 官方端点或模型名包含 deepseek 时，整份读取默认在 Runtime 内提取文字。其他端点默认发送 PDF 文档块，也可以显式选择 text。传 pages 时可用 text 分页提取文字，省略 pdf_mode 或选择 image 则需要 pdftoppm 和支持图像的端点。
 
-- **默认读取上限**：未传 `limit` 时整体文件大小限制为 `256 KiB`（`262,144 B`），单次返回内容限制为 `25,000` tokens；显式传入 `limit` 分段读取时跳过整体字节数检查，仅校验单次返回不超过 `25,000` tokens。
+PDF 本地文字提取支持最大 100 MiB 的文件。单次提取默认有 256 KiB 的 UTF-8 文本预算，另有 25,000 tokens 的返回上限。Runtime 在页内分块提取文字，超过字节预算或收到取消时会停止读取当前页。超限时本次调用不返回部分正文，可以指定较小的 `pages` 范围重试。
+
+- **普通文本文件的默认读取上限**为 256 KiB 和 25,000 tokens。显式传入 `limit` 分段读取时跳过整体文件大小检查，仍校验单次返回的 token 数。
 - **典型 `tool.started.input`**：`{ "file_path": "/workspace/src/main.ts", "offset": 1, "limit": 120 }`
 - **Runtime 内部结构（不透出事件流）**：内部区分 `text`、`image`、`notebook`、`pdf`、`parts` 与 `file_unchanged`；宿主在 `tool.completed.outputPreview` 只会收到截取的纯文本预览。
 

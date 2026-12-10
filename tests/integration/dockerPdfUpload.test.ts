@@ -30,16 +30,27 @@ it.skipIf(!image)('lets only the intended container user read an external PDF co
     expect(() => run('cat', '/native/control/other.pdf')).toThrow(/Permission denied/)
     const fd = await open(file, 'r')
     try {
-      const discard = await dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-native', 'same.pdf', fd)
+      const size = (await fd.stat()).size
+      const discard = await dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-native', 'same.pdf', fd, size)
       expect(run('cat', '/native/shared/pdf-attachment-native/same.pdf')).toEqual(readFileSync(file))
       docker('exec', '--', id, 'test', '!', '-r', '/native/shared/pdf-attachment-native/same.pdf')
       expect(run('stat', '-c', '%a', '/native/shared/pdf-attachment-native').toString().trim()).toBe('700')
       await discard()
       // A create error after mkdir (Linux NAME_MAX) must not leave an empty directory.
-      await expect(dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-failed', 'a'.repeat(256), fd)).rejects.toThrow()
+      await expect(dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-failed', 'a'.repeat(256), fd, size)).rejects.toThrow()
       run('test', '!', '-e', '/native/shared/pdf-attachment-failed')
     } finally {
       await fd.close()
+    }
+    // Simulate a longer source at copy time. Only bytes from the selected size
+    // may reach the destination while preparePdfReference verifies the source again.
+    const grown = await open(file, 'r')
+    try {
+      const discard = await dockerPdfWorkspace(target, '/native/shared').copy('pdf-attachment-grown', 'grown.pdf', grown, 5)
+      expect(run('cat', '/native/shared/pdf-attachment-grown/grown.pdf').toString()).toBe('%PDF-')
+      await discard()
+    } finally {
+      await grown.close()
     }
     // Exercise the real external selection + bind-mount handoff as well.
     const prepared = await preparePdfReference(await selectPdf(file), '/workspace', target)

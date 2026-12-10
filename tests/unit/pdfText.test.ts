@@ -1,0 +1,125 @@
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it, vi } from 'vitest'
+import { readPdfText } from '../../runtime/icode/src/utils/pdfText'
+
+const { getDocument, pdfjsModule } = await vi.hoisted(async () => {
+  const { createRequire } = await import('node:module')
+  const runtime = createRequire(new URL('../../runtime/icode/package.json', import.meta.url))
+  return { getDocument: vi.fn(), pdfjsModule: runtime.resolve('unpdf/pdfjs') }
+})
+vi.mock(pdfjsModule, () => ({ getDocument }))
+vi.mock('../../runtime/icode/src/utils/pdfUtils', () => ({ parsePDFPageRange: vi.fn() }))
+
+const path = fileURLToPath(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
+type Chunk = { items: Array<{ str: string; hasEOL?: boolean } | { type: string }> }
+
+function mockPage(pull: (controller: ReadableStreamDefaultController<Chunk>) => void | Promise<void>) {
+  const cancel = vi.fn<(reason: unknown) => void | Promise<void>>()
+  const stream = new ReadableStream<Chunk>({ pull, cancel }, { highWaterMark: 0 })
+  return {
+    stream, cancel, cleanup: vi.fn(),
+    streamTextContent: () => stream,
+    async getTextContent() {
+      const reader = stream.getReader()
+      const items: Chunk['items'] = []
+      try {
+        for (;;) {
+          const next = await reader.read()
+          if (next.done) return { items }
+          items.push(...next.value.items)
+        }
+      } finally {
+        reader.releaseLock()
+      }
+    },
+  }
+}
+
+function mockDocument(...pages: ReturnType<typeof mockPage>[]) {
+  const destroy = vi.fn()
+  const getPage = vi.fn(async (n: number) => pages[n - 1])
+  getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: pages.length, getPage }), destroy })
+  return { destroy, getPage }
+}
+
+function chunkPage(...chunks: Chunk['items'][]) {
+  const pull = vi.fn((controller: ReadableStreamDefaultController<Chunk>) => {
+    const items = chunks.shift()
+    if (items) controller.enqueue({ items })
+    else controller.close()
+  })
+  return { page: mockPage(pull), pull }
+}
+
+describe('local PDF text extraction', () => {
+  it('stops pulling on the first over-budget chunk and cleans up the page', async () => {
+    const { page, pull } = chunkPage([{ str: '汉'.repeat(80) }], [{ str: 'unneeded tail' }])
+    const { destroy } = mockDocument(page)
+    await expect(readPdfText(path, undefined, 200, new AbortController().signal)).rejects.toThrow('Read budget')
+    expect(pull).toHaveBeenCalledTimes(1)
+    expect(page.cancel).toHaveBeenCalledWith(expect.any(Error))
+    expect(page.cleanup).toHaveBeenCalledTimes(1)
+    expect(page.stream.locked).toBe(false)
+    expect(destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('can destroy the document when the PDF.js worker never acknowledges cancellation', async () => {
+    const { page } = chunkPage([{ str: 'x'.repeat(128) }])
+    page.cancel.mockImplementation(() => new Promise<void>(() => {}))
+    const { destroy } = mockDocument(page)
+    await expect(readPdfText(path, undefined, 100, new AbortController().signal)).rejects.toThrow('Read budget')
+    expect(page.cancel).toHaveBeenCalledTimes(1)
+    expect(page.stream.locked).toBe(false)
+    expect(destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('aborts a pending read on the final page and preserves the abort reason', async () => {
+    let pending!: () => void
+    const started = new Promise<void>(resolve => { pending = resolve })
+    let controller!: ReadableStreamDefaultController<Chunk>
+    const page = mockPage(c => { controller = c; pending() })
+    const { destroy } = mockDocument(page)
+    const abort = new AbortController()
+    const result = readPdfText(path, undefined, 1024, abort.signal)
+    await started
+    const reason = new Error('stopped by host')
+    abort.abort(reason)
+    // Let a reader that ignores abort finish, so the regression fails without a timeout.
+    if (!page.cancel.mock.calls.length) controller.close()
+    await expect(result).rejects.toBe(reason)
+    expect(page.cancel).toHaveBeenCalledWith(reason)
+    expect(page.stream.locked).toBe(false)
+    expect(page.cleanup).toHaveBeenCalledTimes(1)
+    expect(destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains item order, line breaks and page boundaries across chunks', async () => {
+    const a = chunkPage([{ str: '汉' }, { type: 'beginMarkedContent' }], [{ str: '字', hasEOL: true }, { str: 'end' }])
+    const b = chunkPage([{ str: 'next' }])
+    mockDocument(a.page, b.page)
+    await expect(readPdfText(path, undefined, 100, new AbortController().signal)).resolves.toBe('[Page 1/2]\n汉 字\nend\n\n[Page 2/2]\nnext')
+    for (const { page } of [a, b]) {
+      expect(page.cleanup).toHaveBeenCalledTimes(1)
+      expect(page.stream.locked).toBe(false)
+      expect(page.cancel).not.toHaveBeenCalled()
+    }
+  })
+
+  it('fits an exact UTF-8 output budget and includes the empty-page hint', async () => {
+    const result = '[Page 1/1]\n字'
+    mockDocument(chunkPage([{ str: '字' }]).page)
+    await expect(readPdfText(path, undefined, Buffer.byteLength(result), new AbortController().signal)).resolves.toBe(result)
+    mockDocument(chunkPage([]).page)
+    await expect(readPdfText(path, undefined, 40, new AbortController().signal)).rejects.toThrow('Read budget')
+  })
+
+  it('shares the UTF-8 byte budget across pages', async () => {
+    const a = chunkPage([{ str: '字'.repeat(25) }])
+    const b = chunkPage([{ str: '字'.repeat(25) }], [{ str: 'unneeded' }])
+    const c = chunkPage([{ str: 'unvisited' }])
+    const { getPage } = mockDocument(a.page, b.page, c.page)
+    await expect(readPdfText(path, undefined, 125, new AbortController().signal)).rejects.toThrow('Read budget')
+    expect(b.pull).toHaveBeenCalledTimes(1)
+    expect(getPage).toHaveBeenCalledTimes(2)
+  })
+})

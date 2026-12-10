@@ -337,6 +337,47 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     })
   }
 
+  it('can read a smaller page after a PDF exceeds the text budget', async () => {
+    const workspace = makeTempDir('loom-pdf-budget-')
+    const pdf = readFileSync(new URL('../fixtures/pdf-text-budget.pdf', import.meta.url))
+    const filePath = join(workspace, 'report.pdf')
+    writeFileSync(filePath, pdf)
+    const requests: Record<string, unknown>[] = []
+    const server = createServer(async (req, res) => {
+      requests.push(await readJsonBody(req))
+      const page = ['2', '1'][requests.length - 1]
+      if (page) {
+        sendAnthropicSseToolUse(res, [{ id: 'page_' + page, name: 'Read', input: { file_path: filePath, pages: page, pdf_mode: 'text' } }])
+      } else {
+        sendAnthropicSseText(res, '已读取摘要。')
+      }
+    })
+    let session: AgentSession | undefined
+    try {
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+      session = await SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled',
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-flash', apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048 },
+        onEvent: () => {},
+      }, { homeDir: makeTempDir('loom-pdf-home-'), runtimePath: HOST_RUNTIME })
+      expect((await session.run({ text: '请阅读 @report.pdf' })).status).toBe('completed')
+      expect(requests).toHaveLength(3)
+      function toolResult(turn: number, id: string) {
+        const messages = requests[turn]!.messages as { content: { type: string; tool_use_id?: string }[] }[]
+        return messages.flatMap(message => message.content).find(block => block.type === 'tool_result' && block.tool_use_id === id)
+      }
+      const failure = toolResult(1, 'page_2')
+      expect(failure).toMatchObject({ is_error: true })
+      expect(JSON.stringify(failure)).toContain('PDF text exceeds the Read budget')
+      expect(JSON.stringify(failure)).not.toContain('Monthly inventory report')
+      expect(JSON.stringify(toolResult(2, 'page_1'))).toContain('Read recovery summary.')
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
   it.each([
     ['assistant', '常驻助手'],
     ['drawing', '业务项目绘图'],

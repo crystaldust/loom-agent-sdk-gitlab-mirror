@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
@@ -21,6 +21,7 @@ import * as projectNavigationMock from '../../examples/electron/project-navigati
 import { accountDirectoryName } from '../../examples/electron/result-history.js'
 import * as dockerPdf from '../../examples/electron/docker-pdf.js'
 import * as pdfAttachments from '../../examples/electron/pdf-attachment.js'
+import { PDF_MAX_EXTRACT_SIZE } from '../../runtime/icode/src/constants/apiLimits.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
@@ -300,6 +301,46 @@ it.each(['invalid header', 'modified after selection'])('rejects a PDF with %s b
     )
     expect(readdirSync(workspace)).toEqual([])
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('accepts the Runtime PDF size limit and rejects one more byte at selection', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-limit-'))
+  try {
+    const source = join(root, 'limit.pdf')
+    writeFileSync(source, '%PDF-1.7\n')
+    truncateSync(source, PDF_MAX_EXTRACT_SIZE)
+    const selection = await pdfAttachments.selectPdf(source)
+    await expect(pdfAttachments.preparePdfReference(selection, root)).resolves.toMatchObject({ mention: '@"./limit.pdf"' })
+    truncateSync(source, PDF_MAX_EXTRACT_SIZE + 1)
+    await expect(pdfAttachments.selectPdf(source)).rejects.toThrow('100 MiB')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('rejects a PDF grown past the size limit before host or Docker staging', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-growth-'))
+  const readable = vi.fn(async () => false)
+  const copy = vi.fn(async () => async () => {})
+  const docker = vi.spyOn(dockerPdf, 'dockerPdfWorkspace').mockReturnValue({ readable, copy })
+  try {
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace)
+    const source = join(root, 'external.pdf')
+    writeFileSync(source, '%PDF-1.7\n')
+    const selection = await pdfAttachments.selectPdf(source)
+    truncateSync(source, PDF_MAX_EXTRACT_SIZE + 1)
+    await expect(pdfAttachments.preparePdfReference(selection, workspace)).rejects.toThrow('100 MiB')
+    await expect(pdfAttachments.preparePdfReference(selection, '/work', {
+      kind: 'docker', containerId: 'a'.repeat(64), mounts: [{ hostPath: workspace, containerPath: '/work', readOnly: false }],
+    })).rejects.toThrow('100 MiB')
+    expect(readdirSync(workspace)).toEqual([])
+    expect(readable).not.toHaveBeenCalled()
+    expect(copy).not.toHaveBeenCalled()
+  } finally {
+    docker.mockRestore()
     rmSync(root, { recursive: true, force: true })
   }
 })
