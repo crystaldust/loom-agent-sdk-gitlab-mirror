@@ -1218,9 +1218,11 @@
           <input id="skillArgsInput" type="text" aria-label="技能参数" placeholder="技能参数（可选）" hidden />
           <p id="activeSkillStatus" class="skill-feedback" role="status"></p>
         </div>
+        <div id="attachmentDraft" hidden><span id="attachmentName"></span> <button id="removeDocumentBtn" class="btn-sm" type="button">移除</button></div>
         <div class="composer-box">
           <textarea id="promptInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行..."></textarea>
           <div class="composer-actions">
+            <button id="attachDocumentBtn" class="btn-sm" type="button" disabled title="支持 PDF 和 Word（.docx）">上传文档</button>
             <button id="cancelBtn" class="btn-danger-ghost btn-sm" disabled>停止</button>
             <button id="sendBtn" class="btn-primary btn-sm" disabled>发送</button>
           </div>

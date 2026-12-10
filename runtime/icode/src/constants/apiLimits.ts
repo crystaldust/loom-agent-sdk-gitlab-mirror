@@ -79,6 +79,7 @@ export const PDF_EXTRACT_SIZE_THRESHOLD = 3 * 1024 * 1024 // 3 MB
  * this are rejected to avoid processing extremely large files.
  */
 export const PDF_MAX_EXTRACT_SIZE = 100 * 1024 * 1024 // 100 MB
+export const DOCX_MAX_FILE_SIZE = 100 * 1024 * 1024
 
 /**
  * Max pages the Read tool will extract in a single call with the pages parameter.
@@ -86,8 +87,7 @@ export const PDF_MAX_EXTRACT_SIZE = 100 * 1024 * 1024 // 100 MB
 export const PDF_MAX_PAGES_PER_READ = 20
 
 /**
- * PDFs with more pages than this get the reference treatment on @ mention
- * instead of being inlined into context.
+ * PDFs with more pages than this must be read using page ranges.
  */
 export const PDF_AT_MENTION_INLINE_THRESHOLD = 10
 

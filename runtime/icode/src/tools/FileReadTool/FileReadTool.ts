@@ -3,7 +3,8 @@ import { readdir, readFile as readFileAsync } from 'fs/promises'
 import * as path from 'path'
 import { posix, win32 } from 'path'
 import { z } from 'zod/v4'
-import { isWindowsDirectProviderMode } from '../../cli/directProviderState.js'
+import { currentThreadId } from '../../bootstrap/threadContext.js'
+import { getActiveDirectProviderModelConfig, isWindowsDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   PDF_AT_MENTION_INLINE_THRESHOLD,
   PDF_EXTRACT_SIZE_THRESHOLD,
@@ -65,7 +66,7 @@ import {
   isPDFSupported,
   parsePDFPageRange,
 } from '../../utils/pdfUtils.js'
-import { getImageProcessor } from './imageProcessor.js'
+import { getImageProcessor, parseImageHeaderMetadata } from './imageProcessor.js'
 import {
   checkDirectProviderToolInputPath,
   checkReadPermissionForTool,
@@ -83,6 +84,7 @@ import {
   FILE_READ_TOOL_NAME,
   FILE_UNCHANGED_STUB,
   LINE_FORMAT_INSTRUCTION,
+  MAX_LINES_TO_READ,
   OFFSET_INSTRUCTION_DEFAULT,
   OFFSET_INSTRUCTION_TARGETED,
   renderPromptTemplate,
@@ -237,6 +239,8 @@ const inputSchema = lazySchema(() =>
     limit: semanticNumber(z.number().int().positive().optional()).describe(
       'The number of lines to read. Only provide if the file is too large to read at once.',
     ),
+    docx_image: semanticNumber(z.number().int().positive().optional()).describe('DOCX only: return one embedded PNG/JPEG by its 1-based number from the body text. Omit for text and tables.'),
+    pdf_mode: z.enum(['text', 'image']).optional().describe('PDF only: extract local text, or render selected pages as images (requires pages).'),
     pages: z
       .string()
       .optional()
@@ -419,7 +423,17 @@ export const FileReadTool = buildTool({
     return ''
   },
   renderToolUseErrorMessage,
-  async validateInput({ file_path, pages }, toolUseContext: ToolUseContext) {
+  async validateInput({ file_path, offset, limit, pages, pdf_mode, docx_image }, toolUseContext: ToolUseContext) {
+    if (docx_image !== undefined && (path.extname(file_path).toLowerCase() !== '.docx' ||
+        [offset, limit, pages, pdf_mode].some(v => v !== undefined))) {
+      return { result: false, message: 'Use docx_image only with a DOCX path, without line or page options.', errorCode: 7 }
+    }
+    if (pages !== undefined && path.extname(file_path).toLowerCase() === '.docx') {
+      return { result: false, message: 'DOCX reads use offset and limit for lines, not pages.', errorCode: 7 }
+    }
+    if (pdf_mode && (!isPDFExtension(path.extname(file_path)) || (pdf_mode === 'image' && !pages))) {
+      return { result: false, message: 'pdf_mode requires a PDF file; image mode also requires pages.', errorCode: 7 }
+    }
     // Validate pages parameter (pure string parsing, no I/O)
     if (pages !== undefined) {
       const parsed = parsePDFPageRange(pages)
@@ -477,6 +491,7 @@ export const FileReadTool = buildTool({
     const ext = path.extname(fullFilePath).toLowerCase()
     if (
       hasBinaryExtension(fullFilePath) &&
+      ext !== '.docx' &&
       !isPDFExtension(ext) &&
       !IMAGE_EXTENSIONS.has(ext.slice(1))
     ) {
@@ -500,7 +515,7 @@ export const FileReadTool = buildTool({
     return { result: true }
   },
   async call(
-    { file_path, offset = 1, limit = undefined, pages },
+    { file_path, offset = 1, limit = undefined, pages, pdf_mode, docx_image },
     context,
     _canUseTool?,
     parentMessage?,
@@ -551,7 +566,7 @@ export const FileReadTool = buildTool({
     // entry reflects post-edit mtime, so deduping against it would wrongly
     // point the model at the pre-edit Read content.
     if (
-      existingState &&
+      docx_image === undefined && existingState &&
       !existingState.isPartialView &&
       existingState.offset !== undefined
     ) {
@@ -605,6 +620,8 @@ export const FileReadTool = buildTool({
         offset,
         limit,
         pages,
+        pdf_mode,
+        docx_image,
         maxSizeBytes,
         maxTokens,
         readFileState,
@@ -628,6 +645,8 @@ export const FileReadTool = buildTool({
               offset,
               limit,
               pages,
+              pdf_mode,
+              docx_image,
               maxSizeBytes,
               maxTokens,
               readFileState,
@@ -696,27 +715,10 @@ export const FileReadTool = buildTool({
           content: FILE_UNCHANGED_STUB,
         }
       case 'text': {
-        let content: string
-
-        if (data.file.content) {
-          content =
-            memoryFileFreshnessPrefix(data) +
-            formatFileLines(data.file) +
-            (shouldIncludeFileReadMitigation()
-              ? CYBER_RISK_MITIGATION_REMINDER
-              : '')
-        } else {
-          // Determine the appropriate warning message
-          content =
-            data.file.totalLines === 0
-              ? '<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>'
-              : `<system-reminder>Warning: the file exists but is shorter than the provided offset (${data.file.startLine}). The file has ${data.file.totalLines} lines.</system-reminder>`
-        }
-
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
-          content,
+          content: checkedDocxResults.get(data) ?? renderTextResult(data),
         }
       }
     }
@@ -725,6 +727,33 @@ export const FileReadTool = buildTool({
 
 function pickLineFormatInstruction(): string {
   return LINE_FORMAT_INSTRUCTION
+}
+
+type TextOutput = Extract<Output, { type: 'text' }>
+
+// Store the exact DOCX payload checked in callInner until the tool mapper uses it.
+const checkedDocxResults = new WeakMap<TextOutput, string>()
+
+function renderTextResult(data: TextOutput, showContinuation = false): string {
+  const { content, startLine, totalLines, numLines, filePath } = data.file
+  const isDocx = path.extname(filePath).toLowerCase() === '.docx'
+  let text: string
+  if (content) {
+    text = memoryFileFreshnessPrefix(data) + formatFileLines(data.file) +
+      (shouldIncludeFileReadMitigation() ? CYBER_RISK_MITIGATION_REMINDER : '')
+  } else if (isDocx && numLines === 1 && startLine <= totalLines) {
+    // One selected blank paragraph is still a valid line.
+    text = `${startLine}\t`
+  } else {
+    return totalLines === 0
+      ? '<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>'
+      : `<system-reminder>Warning: the file exists but is shorter than the provided offset (${startLine}). The file has ${totalLines} lines.</system-reminder>`
+  }
+  const nextLine = startLine + numLines
+  if (showContinuation && nextLine <= totalLines) {
+    text += `\n<system-reminder>The document has ${totalLines} lines. Use Read with offset ${nextLine} to continue.</system-reminder>`
+  }
+  return text
 }
 
 /** Format file content with line numbers. */
@@ -815,6 +844,8 @@ async function callInner(
   offset: number,
   limit: number | undefined,
   pages: string | undefined,
+  pdfMode: Input['pdf_mode'],
+  docxImage: number | undefined,
   maxSizeBytes: number,
   maxTokens: number,
   readFileState: ToolUseContext['readFileState'],
@@ -869,10 +900,22 @@ async function callInner(
   }
 
   // --- Image (single read, no double-read) ---
-  if (IMAGE_EXTENSIONS.has(ext)) {
+  if (IMAGE_EXTENSIONS.has(ext) || (ext === 'docx' && docxImage !== undefined)) {
     // Images have their own size limits (token budget + compression) —
     // don't apply the text maxSizeBytes cap.
-    const data = await readImageWithTokenBudget(resolvedFilePath, maxTokens)
+    let data: ImageResult
+    if (docxImage !== undefined) {
+      const { readDocxImage } = await import('../../utils/docxText.js')
+      const signal = context.abortController.signal
+      const buffer = await readDocxImage(resolvedFilePath, docxImage, signal)
+      const { width, height } = parseImageHeaderMetadata(buffer)
+      if (!width || !height || width * height > 32_000_000) throw new Error('Invalid DOCX image dimensions or image exceeds 32 megapixels.')
+      data = await imageBufferWithTokenBudget(buffer, maxTokens)
+      signal.throwIfAborted()
+      if (Math.ceil(data.file.base64.length / 8) > maxTokens) throw new Error('DOCX image exceeds the Read image budget.')
+    } else {
+      data = await readImageWithTokenBudget(resolvedFilePath, maxTokens)
+    }
     context.nestedMemoryAttachmentTriggers?.add(fullFilePath)
 
     logFileOperation({
@@ -896,8 +939,27 @@ async function callInner(
     }
   }
 
+  if (ext === 'docx') {
+    const { readDocxText } = await import('../../utils/docxText.js')
+    const file = await readDocxText(resolvedFilePath, offset, limit ?? MAX_LINES_TO_READ, maxSizeBytes, context.abortController.signal)
+    const data: TextOutput = { type: 'text', file: { filePath: file_path, ...file } }
+    const content = renderTextResult(data, limit === undefined)
+    await validateContentTokens(content, ext, maxTokens)
+    checkedDocxResults.set(data, content)
+    return { data }
+  }
+
   // --- PDF ---
   if (isPDFExtension(ext)) {
+    const config = getActiveDirectProviderModelConfig(currentThreadId())
+    const deepSeek = config && (new URL(config.baseUrl).hostname === 'api.deepseek.com' || /deepseek/i.test(config.model))
+    if (pdfMode === 'text' || (!pages && deepSeek)) {
+      const { readPdfText } = await import('../../utils/pdfText.js')
+      const content = await readPdfText(resolvedFilePath, pages, maxSizeBytes, context.abortController.signal)
+      await validateContentTokens(content, ext, maxTokens)
+      const numLines = content.split('\n').length
+      return { data: { type: 'text', file: { filePath: file_path, content, numLines, startLine: 1, totalLines: numLines } } }
+    }
     if (pages) {
       const parsedRange = parsePDFPageRange(pages)
       const extractResult = await extractPDFPages(
@@ -1110,12 +1172,15 @@ export async function readImageWithTokenBudget(
     filePath,
     maxBytes,
   )
-  const originalSize = imageBuffer.length
-
-  if (originalSize === 0) {
+  if (imageBuffer.length === 0) {
     throw new Error(`Image file is empty: ${filePath}`)
   }
 
+  return imageBufferWithTokenBudget(imageBuffer, maxTokens)
+}
+
+async function imageBufferWithTokenBudget(imageBuffer: Buffer, maxTokens: number): Promise<ImageResult> {
+  const originalSize = imageBuffer.length
   const detectedMediaType = detectImageFormatFromBuffer(imageBuffer)
   const detectedFormat = detectedMediaType.split('/')[1] || 'png'
 

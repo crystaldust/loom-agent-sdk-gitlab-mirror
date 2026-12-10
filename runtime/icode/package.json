@@ -63,6 +63,7 @@
     "qrcode": "*",
     "react": "*",
     "react-reconciler": "*",
+    "saxes": "6.0.0",
     "semver": "*",
     "shell-quote": "*",
     "signal-exit": "*",
@@ -73,6 +74,7 @@
     "turndown": "^7.2.4",
     "type-fest": "*",
     "undici": "*",
+    "unpdf": "3.0.0",
     "url-handler-napi": "file:./shims/url-handler-napi",
     "usehooks-ts": "*",
     "vscode-jsonrpc": "*",
@@ -82,10 +84,12 @@
     "ws": "*",
     "xss": "*",
     "yaml": "*",
+    "yauzl": "3.4.0",
     "zod": "*"
   },
   "devDependencies": {
     "@types/bun": "^1.3.12",
-    "@types/turndown": "^5.0.6"
+    "@types/turndown": "^5.0.6",
+    "@types/yauzl": "3.4.0"
   }
 }
