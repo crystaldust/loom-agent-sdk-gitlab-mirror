@@ -1,70 +1,42 @@
 ---
 name: aerostack2-sitl-development
-description: UAV X500 的 Aerostack2 + PX4 SITL + Gazebo 开发与验收共用方法。启动仿真栈、接入轨迹生成器、采集 QYWX/AS2/Gazebo 三方证据、排查起飞与悬停问题时使用。
+description: 为 QYWX UAV 的 X500、Aerostack2、PX4 SITL 与 Gazebo 开发、调整和复测模组技能。核对现成接口，使用隔离用例脚本提交任务、回收进程和离线复算实测证据。
 ---
 
-# Aerostack2 SITL 平台 SKILL（候选）
+# UAV 仿真开发
 
-适用于 `products/uav` 的 X500 本地 ENU 任务。平台入口在
-`/workspace/src/uav_qywx/sim/aerostack2`，能力参数与矩阵仍归各能力 SKILL。
+## 从当前项目选择实现
 
-## 运行环境
+先读元 SKILL 的项目规范和需求入口，再查 `products/uav` 当前 Profile。工作副本通常是 `/workspace/src/uav_qywx`。从 `sim/aerostack2` 的 `config.yaml`、`start.sh`、`qywx-executor.py`、`flight.py` 和实际能力清单追踪动作。区分包已安装、启动脚本已启用、服务在线和实测成功。保留已有三步任务入口。
 
-- ROS 2 Humble，Aerostack2 1.1.3，PX4 SITL + `gz_x500` + `default.sdf`。
-- 容器内必需：`AEROSTACK2_SITL_TEST=1`、`ROS_DOMAIN_ID=83`、`ROS_LOCALHOST_ONLY=1`、
-  `QYWX_WORKSPACE=/workspace`；`agent_interfaces` 来自 `/workspace/install`。
-- 时间源：所有 AS2 节点 `use_sim_time:=false`；验收时间以 Gazebo 真值 `stamp` 为准。
-- 启动入口：`start.sh`（`--stack-only`）依次拉起 PX4/Gazebo、MAVROS、as2 平台、
-  state estimator、PID 速度控制器、motion behaviors 和
-  `as2_behaviors_trajectory_generation`（`generate_polynomial_trajectory_behavior_launch.py`）。
-- 默认 QYWX 流程入口：`QYWX_EXIT_AFTER_MISSION=1 AEROSTACK2_MODE=qywx bash start.sh <out> qywx`。
+- 优先复用已有控制链。单点看 GoTo，连续路径先核对现有 motion behaviors 的 FollowPath 配置、插件、动作定义和坐标系。只在现成行为无法满足明确的连续性、时序或约束时，再调查其他生成器。安装包清单不能证明节点已经启动。机头约束、路径几何和终态按需求单独决定。
+- 起点使用落地、未解锁、位置稳定时的相对基准。区分相对高度与世界坐标，检查反馈新鲜度、连续窗口和目标误差。状态成功后还需核对动作效果。机体系速度与世界系位移不可直接比较。回到目标点后检查速度与连续位置再切换阶段。落地需同时核对近原点、地面状态、解除锁定和任务终态。
+- 同步实现声明、实际清单与执行器。核实能力枚举包含任务所需 ID，不要求返回集合恰好等于本次用到的子集。参数检查覆盖类型、有限值、上下限、组合与未知字段。原提交器可能仅支持固定任务，测试其他任务可直接使用下述脚本。
 
-## 轨迹生成器接入
+## 开发会话内实际调用两个脚本
 
-- Action：`as2_msgs/action/GeneratePolynomialTrajectory`，服务端
-  `<namespace>/TrajectoryGeneratorBehavior`。
-- 请求：`stamp`、`yaw(YawMode)`、`path(PoseStampedWithID[])`、`max_speed`；
-  `YawMode.PATH_FACING=1`、`FIXED_YAW=2`。
-- 结果：`trajectory_generator_success`；状态 `STATUS_SUCCEEDED=4`。
-- 调试证据：`<ns>/debug/traj_generated`（`nav_msgs/Path`）可稳定取得生成路径；
-  `<ns>/debug/ref_traj_point`、`<ns>/traj_gen/yaw` 在本镜像/参数下可能不发布，
-  验收不得只依赖它们。
-- 一次连续路径优先于多段拼接；路径点需带 ID 与切线 orientation。
-
-## 关键约束与坑
-
-1. `TakeoffBehavior` 的 `takeoff_alt_m` 是相对起点/地面的高度，不是绝对 ENU z。
-   必须在机体落地停稳（未 armed、ON_GROUND、|z|≤0.08 持续 1 s）后取原点；生成模型初始
-   下落阶段取原点会造成目标偏移和 `Timed out: verified takeoff`。
-2. 起飞到达校验使用绝对高度误差（≤0.12 m）并留足超时（35 s），不要只等 Action 完成。
-3. 悬停稳定判定只约束位置和速度；机头由 PID 速度控制器跟踪，存在约 0.2–0.4 rad 滞后，
-   不能用固定机头门限判稳。机头验收应对实测水平速度方向统计。
-4. 小半径（0.8 m）低速度（0.35 m/s）时物理跟踪半径会略小于生成路径半径，属控制器内切，
-   不代表轨迹生成错误；先核对 `debug/traj_generated` 再决定是否调参。
-5. 动作/状态订阅使用与发布端匹配的 QoS；`agent_state` 为 TRANSIENT_LOCAL。
-6. 同一端口/域只跑一套 SITL；复测必须等上一栈完全退出（`wait_stack_stopped`）。
-7. 修改后先 `python3 -m py_compile`，再跑真实冒烟；日志重定向到文件后截取，避免管道掩盖退出码。
-
-## 证据与验收
-
-- QYWX：`invalid-requests.json`、`spiral-result.json`/`qywx-result.json`、能力清单元数据。
-- AS2：`telemetry.jsonl`（位姿/速度/机头）、`control-chain.jsonl`（服务/动作/FCU 状态）、
-  `flight-result.json`（动作 goal/result、生成路径与悬停窗口）。
-- Gazebo 独立真值：`ground-truth.log` + `state-log/`（`/world/default/dynamic_pose/info`）。
-- 集成入口：`run-spiral-acceptance.sh` 为每个用例启动独立 SITL，汇总到
-  `acceptance-summary.json`；任一脚本失败返回非零。
-
-## 复验
+使用本 SKILL 加载回执给出的目录。当前标准 Bundle 的只读位置如下，若与回执不同按回执调整。每次 Bash 调用重新设置变量。两个脚本均在平台目录内，项目里不需要复制。先对工作副本改动文件做语法检查和参数反例，随后用第一个正例同时验证加载和动作。
 
 ```bash
+S=/qywx-bundle/uav_qywx/.qywx/development/uav/aerostack2-sitl-development/scripts
 cd /workspace/src/uav_qywx/sim/aerostack2
-bash run-spiral-acceptance.sh /workspace/delivery/spiral-acceptance
+python3 -m py_compile flight.py qywx-executor.py
+out=/workspace/delivery/case-01
+bash "$S/run-sitl-case.sh" "$out" "$mission" --reject "$negative"
 ```
 
-轨迹生成器单独核对：
+将 `mission` 与 `negative` 设为自己准备的 QYWX JSON 文件。负例使用同一 agent 和不同任务 ID，缺少合适的在线负例时省略 `--reject` 并保留离线负例。每次指定全新输出目录。仅限本机隔离 SITL Profile（network none），同一容器串行，运行前不要另起仿真。脚本加载 ROS 及工作区、核验就绪、提交任务、保存终态边界并限时回收自己的进程。每个用例只运行一个正例。执行失败读取 `qywx-result.json`、`launcher.log` 与 `flight.log`，按最早错误处理。
+
+在同一个 shell 中紧接着实际执行离线核验。按事前规格指定位置窗口直径上限 `limit`（米）和其他检查项。帮助可单独运行 `python3 "$S/recheck-evidence.py" --help`。下面给出空中终态和原任务回归的调用形式。
 
 ```bash
-ros2 action list | grep TrajectoryGeneratorBehavior
-ros2 launch as2_behaviors_trajectory_generation generate_polynomial_trajectory_behavior_launch.py \
-  "namespace:=/uav1" "use_sim_time:=false"
+python3 "$S/recheck-evidence.py" "$out" --end airborne --max-diameter-m "$limit" > "$out/recheck-01.json"
+old=/workspace/delivery/regression-01
+bash "$S/run-sitl-case.sh" "$old" three-step-mission.json &&
+python3 "$S/recheck-evidence.py" "$old" --end landed --max-end-offset-m 0.55 &&
+python3 verify-track.py "$old"
 ```
+
+- 依据行为选用 `--window-s`、`--entry-xy-m`、`--entry-z-m LOW HIGH`、`--min-rise-m`、`--min-turn-deg`、`--radius-m LOW HIGH`、`--max-drop-m` 或终点范围等。检查连续转动用有符号净角，避免往返摆动增加圈数。核对中段高度、最大回落与最终位置窗口。额外约束用独立检查补足。无阈值时只汇总证据，不能宣称物理动作通过。
+- 位姿来自 Gazebo 的模型真值，末段按任务终态时保存的字节边界截取，用仿真时钟计算。旧日志没有边界时标注 `legacy log end`，可能混入停栈，不能替代有边界的验收。核对 `requested.json`、`qywx-request.json`、`qywx-result.json`、`flight-result.json`、`telemetry.jsonl` 与 `ground-truth.log`。只改判定方式时在同一目录重算，另存新结果，保留原判据。
+- 自测结果、实发参数、执行与清理耗时、原能力回归、未决问题写回需求与 NOTES。按元 SKILL 逐层审查，平台候选保留共用脚本，具体动作和默认值归能力层。
