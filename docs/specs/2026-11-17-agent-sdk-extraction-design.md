@@ -463,7 +463,7 @@ export interface SessionState {
 
 ## 9. 结果与本机文件交接
 
-首版 `send()` 仅接收纯文本输入；Agent 通过内置文件工具直接访问 `workspaceRoot`、`outputDir`（若配置）与只读 `domainKnowledgeDir`，不设计附件上传 API、`attachmentId` 或二进制流仓库。
+首版 `send()` 仅接收纯文本输入；Agent 通过内置文件工具直接访问 `workspaceRoot`、`outputDir`（若配置）与只读 `domainKnowledgeDir`，不设计附件上传 API、`attachmentId` 或二进制流仓库。后续文档引用输入见 [DeepSeek PDF 和 Word 聊天附件](2026-12-02-deepseek-document-attachments-design.md)。
 
 最终回合结果统一收敛为 `RunResult`：
 

@@ -3,6 +3,7 @@ import type { ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, Sessi
 import type { DemoTurn, StoredDiagram } from './result-history'
 import type { DiagramView } from './app-design'
 import type { DialogAction, ProjectLocator } from './host-actions'
+import type { DocumentParsing, DocumentSelection } from './document-attachments'
 import type { HardwareProjectInfo } from './hardware-project'
 import type { HostActionPreview, ProjectResolution } from './host-catalog'
 import type {
@@ -29,7 +30,10 @@ contextBridge.exposeInMainWorld('agentChat', {
   configure: (config: SessionStartInput): Promise<ConfiguredSessionState> =>
     ipcRenderer.invoke('agent:configure', config),
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
-  send: (input: string | RunInput): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
+  clearDocuments: (ids: string[]): Promise<void> => ipcRenderer.invoke('agent:clearDocuments', ids),
+  chooseDocuments: (): Promise<DocumentSelection[] | undefined> => ipcRenderer.invoke('agent:chooseDocuments'),
+  send: (input: string | Pick<RunInput, 'text' | 'skill'> & { attachmentIds?: string[]; documentParsing?: DocumentParsing }):
+    Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
   openMarkdownLink: (href: string): Promise<void> => ipcRenderer.invoke('agent:openMarkdownLink', href),
   resolveProject: (locator: ProjectLocator, userId?: string): Promise<ProjectResolution> =>

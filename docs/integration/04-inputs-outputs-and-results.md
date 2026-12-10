@@ -4,7 +4,7 @@
 
 ## 1. 任务输入规范
 
-`send()` 和 `run()` 接收文本指令，并在会话配置了 `skillsDirs` 时支持可选的显式技能触发 `skill`。
+`send()` 和 `run()` 接收文本指令、可选的显式技能触发 `skill` 和文档文件引用 `documentFileIds`。
 
 ```ts
 export interface SkillInvocationInput {
@@ -15,6 +15,8 @@ export interface SkillInvocationInput {
 export interface RunInput {
   text: string
   skill?: string | SkillInvocationInput
+  documentFileIds?: readonly string[]
+  documentFileExpirations?: Readonly<Record<string, number>>
 }
 
 export interface RunOptions {
@@ -31,12 +33,26 @@ export interface RunOptions {
 | 显式技能触发（可选） | input.skill 支持技能名字符串或 { name, args? }（name 匹配 ^[a-z0-9][a-z0-9._-]{0,63}$，args 上限 16 KiB UTF-8）；须先配置 skillsDirs（否则 invalid_config），命中后当轮注入 SKILL.md 正文，历史仅留用户原文，目标缺失或异常以 skills_unavailable 失败 |
 | 取消信号（仅 run 可选） | options.signal 须为合法 AbortSignal（否则 invalid_config）；预取消直接返回 status 为 cancelled 的空结果且不发事件；在途触发时按当前 runId 联动 session.cancel() 并在结束后自动解绑监听 |
 | 多轮上下文 | 同一 AgentSession 内连续调用 send() 或 run() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
-| 本机文件输入 | 不提供二进制附件上传 API、attachmentId 或远端文件传输；需要 Agent 读取本地文件时，直接在 text 中给出 workspaceRoot 或已配置目录内的文件路径即可 |
+| 文档文件引用（可选） | documentFileIds 接受 1 至 20 个不同的 Files API 文件 ID，由宿主提前上传到会话使用的模型服务。documentFileExpirations 可提供本轮文件 ID 对应的 Unix 毫秒到期时间。格式无效时返回 invalid_config |
+| 本机文件输入 | 需要 Agent 读取本地文件时，在 text 中给出 workspaceRoot 或已配置目录内的文件路径 |
 | 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点写入 ~/.loom/projects/agent-sdk/；重开传入同一 sessionId（或使用 resume_only）即可接续模型上下文与历史正文，无需宿主拼接摘要；临时会话可传 disabled 关闭主存档 |
 
 > 注意：
 > - 请勿在 `send({ text })` / `run({ text })` 中拼接大段行业文档全文。领域文档应放入 `domainKnowledgeDir`，由 Runtime 在每次请求前按预算自动索引、预载入口并通过 `Read` / `Grep` / `Glob` 按需查阅。
 > - 显式传入 `input.skill` 时允许触发 `disable-model-invocation: true` 的技能；本地技能的完整目录规范、`listSkills` 枚举与限额见 [08. 行业资料与本地技能 § 7](08-domain-knowledge.md#7-受控本地技能skillsdirs与-listskills-契约)。
+
+### 1.1 PDF 和 Word 附件
+
+连接支持 DeepSeek Files API 的 `deepseek-flash` 端点时，由宿主将 PDF、DOC 或 DOCX 上传到 Files API，并把返回的文件 ID 交给本轮请求。上传时用 `text_recognition` 提取正文，或用 `rich_layout_recognition` 同时解析正文和插图。Runtime 会将 ID 序列化为 Anthropic Messages 的文档块，携带 Files API 请求头。SDK 接收文件引用，上传和文件保留由宿主管理。参见 [DeepSeek 文件解析](https://api-docs.deepseek.com/guides/document_parsing/)。
+
+```ts
+await session.send({
+  text: '核对两份文档中的验收条款。',
+  documentFileIds: ['file-api-pdf_example', 'file-api-word_example'],
+})
+```
+
+已有引用随模型上下文参与后续请求。Runtime 在请求时标注已知过期的附件，并仅保留至多 20 条最新的有效引用。宿主可以在原会话重新上传已知过期的附件。服务端主动删除等未知失效及解析后正文总量由模型服务校验。续聊时，旧引用随相同的模型端点、名称和 API Key 继续使用。配置变化或无法确认旧引用来源时，Runtime 以文本标注并提示重新上传。本轮提交的引用会保留到自动压缩后的生成请求。Docker 宿主代理模式下，宿主上传文件，容器只接收文件 ID。
 
 ## 2. 成果输出双通道与 `RunResult` 契约
 

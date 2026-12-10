@@ -20,6 +20,7 @@ export const SDK_SERVER_CAPABILITY_JOURNAL = 'session-journal-v1' as const
 export const SDK_SERVER_CAPABILITY_SKILLS = 'sdk-skills-v1' as const
 export const SDK_SERVER_CAPABILITY_OBSERVABILITY = 'sdk-observability-v1' as const
 export const SDK_SERVER_CAPABILITY_THINKING = 'sdk-thinking-v1' as const
+export const SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE = 'sdk-document-provider-scope-v1' as const
 export const SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION = 'sdk-submission-validation-v1' as const
 
 export type AppServerMethod = (typeof APP_SERVER_METHODS)[keyof typeof APP_SERVER_METHODS]
@@ -108,6 +109,8 @@ export const InitializeResultSchema = z.object({
 })
 export type InitializeResult = z.infer<typeof InitializeResultSchema>
 
+export const DocumentProviderScopeSchema = z.string().regex(/^[0-9a-f]{64}$/)
+
 export const ThreadStartParamsSchema = z.object({
   cwd: AbsolutePathSchema,
   workspaceRoot: AbsolutePathSchema.optional(),
@@ -115,6 +118,7 @@ export const ThreadStartParamsSchema = z.object({
   sessionId: z.string().min(1).optional(),
   model: z.string().trim().min(1).optional(),
   modelConfig: ModelConfigSchema,
+  documentProviderScope: DocumentProviderScopeSchema.optional(),
   permissionMode: z.enum(['default', 'bypassPermissions']).default('default'),
   instructions: z.string().optional(),
   domainKnowledgeDir: AbsolutePathSchema.optional(),
@@ -212,13 +216,37 @@ export const ThreadStopParamsSchema = z.object({
 }).strict()
 export type ThreadStopParams = z.infer<typeof ThreadStopParamsSchema>
 
+export const MAX_DOCUMENT_FILE_REFERENCES = 20
+const documentFileId = z.string().regex(/^file-api-[A-Za-z0-9_-]{1,128}$/)
+const documentInputFields = {
+  documentFileIds: z.array(documentFileId).min(1).max(MAX_DOCUMENT_FILE_REFERENCES)
+    .refine(ids => new Set(ids).size === ids.length, 'Duplicate document file IDs').optional(),
+  documentFileExpirations: z.record(documentFileId, z.number().int().positive().safe()).optional(),
+}
+function validateDocumentFileExpirations(
+  input: { documentFileIds?: readonly string[]; documentFileExpirations?: Readonly<Record<string, number>> },
+  ctx: z.RefinementCtx,
+): void {
+  if (Object.keys(input.documentFileExpirations ?? {}).some(id => !input.documentFileIds?.includes(id))) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['documentFileExpirations'],
+      message: 'Expiration must refer to a documentFileIds entry',
+    })
+  }
+}
+
+export const DocumentInputSchema = z.object(documentInputFields).superRefine(validateDocumentFileExpirations)
+
 export const TurnSendParamsSchema = z.object({
   threadId: z.string().min(1),
   text: z.string().refine(value => value.trim().length > 0, 'Expected non-empty text'),
   messageId: z.string().min(1),
+  ...documentInputFields,
   skill: z.string().regex(SKILL_NAME_PATTERN).optional(),
   skillArgs: z.string().refine(value => Buffer.byteLength(value, 'utf8') <= MAX_SKILL_ARGS_BYTES, 'skillArgs too large').optional(),
 }).strict().superRefine((params, ctx) => {
+  validateDocumentFileExpirations(params, ctx)
   if (params.skillArgs !== undefined && params.skill === undefined) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

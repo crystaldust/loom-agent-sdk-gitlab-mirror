@@ -16,6 +16,7 @@ export interface InternalSdkDeps {
   workingDirectory?: string
   baseEnv?: NodeJS.ProcessEnv
   streamBashOutput?: boolean
+  documentProviderScope?: string
   workspaceBinding?: WorkspaceBindingInput
   historyWorkspaceBinding?: WorkspaceHistoryBinding
   verifySubmittedFiles?: (

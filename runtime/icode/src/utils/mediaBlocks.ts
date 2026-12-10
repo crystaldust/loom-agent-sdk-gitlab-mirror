@@ -30,6 +30,12 @@ export function isMediaBlock(block: unknown): boolean {
   return mediaBlockKind(block) !== null
 }
 
+/** A parsed document reference is resolved by the Messages provider. */
+export function isFileDocumentBlock(block: unknown): boolean {
+  const value = block as { type?: string; source?: { type?: string } } | null | undefined
+  return value?.type === 'document' && value.source?.type === 'file'
+}
+
 /** 仅 image（不含 document）。见模块注释里对两个口径的说明。 */
 export function isImageBlock(block: unknown): boolean {
   return (block as { type?: string } | null | undefined)?.type === 'image'

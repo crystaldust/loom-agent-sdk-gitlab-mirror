@@ -8,6 +8,7 @@ import type { Readable, Writable } from 'node:stream'
 import { AgentSdkError, errorMessage, scrubApiKey } from '../errors.js'
 import { realpathCanonical } from '../internalDeps.js'
 import {
+  BRIDGE_CAPABILITY_DOCUMENT_SCOPE,
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
   BridgeHostToContainerFrameSchema,
@@ -579,7 +580,7 @@ export class ContainerBridgeServer {
         this.replyOk(req.id, {
           protocolVersion: BRIDGE_PROTOCOL_VERSION,
           sdkVersion: SDK_VERSION,
-          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1'],
+          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1', BRIDGE_CAPABILITY_DOCUMENT_SCOPE],
           platform: process.platform,
           arch: process.arch,
           ...(typeof process.getuid === 'function' ? { uid: process.getuid() } : {}),
@@ -648,6 +649,7 @@ export class ContainerBridgeServer {
               ...(p.workingDirectory ? { workingDirectory: p.workingDirectory } : {}),
               baseEnv: this.runtimeBaseEnv,
               streamBashOutput: true,
+              documentProviderScope: this.networkMode === 'host-proxy' ? p.documentProviderScope : undefined,
               ...(p.workspaceBinding ? { workspaceBinding: p.workspaceBinding } : {}),
               verifySubmittedFiles: (files) => this.requestHostArtifactVerify(resolvedSessionId || 'pending', files),
             },
@@ -707,6 +709,7 @@ export class ContainerBridgeServer {
               ...(p.workingDirectory ? { workingDirectory: p.workingDirectory } : {}),
               baseEnv: this.runtimeBaseEnv,
               streamBashOutput: true,
+              documentProviderScope: this.networkMode === 'host-proxy' ? p.documentProviderScope : undefined,
               workspaceBinding: p.workspaceBinding,
               verifySubmittedFiles: (files) => this.requestHostArtifactVerify(p.sessionId, files),
             },

@@ -1,5 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
+import { isFileDocumentBlock } from './utils/mediaBlocks.js'
 import { randomUUID } from 'crypto'
 import last from 'lodash-es/last.js'
 import {
@@ -726,8 +727,12 @@ export class QueryEngine {
       ? countToolCalls(this.mutableMessages, SYNTHETIC_OUTPUT_TOOL_NAME)
       : 0
 
+    const activeDocumentPromptUuid = messagesFromUserInput.find(message =>
+      message.type === 'user' && Array.isArray(message.message.content) && message.message.content.some(isFileDocumentBlock),
+    )?.uuid
     for await (const message of query({
       messages,
+      activeDocumentPromptUuid,
       systemPrompt,
       userContext,
       turnUserContext: this.config.interruptedTurnContext

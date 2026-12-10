@@ -18,7 +18,7 @@
  * 此前 claude.ts / compact.ts / errors.ts / 本文件各写一份，注释互相声明「四处必须一起动」
  * 却没有守卫，新增媒体块类型时改一处漏三处不会有测试变红。
  */
-import { contentHasBlock, isImageBlock, isMediaBlock, isToolResultBlock } from '../../utils/mediaBlocks.js'
+import { contentHasBlock, isFileDocumentBlock, isImageBlock, isMediaBlock, isToolResultBlock } from '../../utils/mediaBlocks.js'
 
 /** 能力 unsupported 时的剥图占位：措辞让模型能自解释，而非只见 "[图片]"。 */
 export const STRIP_PLACEHOLDER_TEXT = '[图片：当前 ADE 未配置多模态，已剔除]'
@@ -36,9 +36,14 @@ export const PARSE_FAILED_PLACEHOLDER_TEXT = '[图片：解析失败，模型看
 export const UNORCHESTRATED_PLACEHOLDER_TEXT =
   '[图片：本次请求未经两阶段解析，已剔除以避免整轮被路由到多模态模型]'
 
+// Cloud document references belong to the configured Messages provider.
+function isRawMediaBlock(block: unknown): boolean {
+  return isMediaBlock(block) && !isFileDocumentBlock(block)
+}
+
 /** 非图片媒体块（如 document / PDF），在基座图片直传模式下仍走门控剥除。 */
 function isNonImageMediaBlock(b: unknown): boolean {
-  return isMediaBlock(b) && !isImageBlock(b)
+  return isRawMediaBlock(b) && !isImageBlock(b)
 }
 
 /**
@@ -46,7 +51,7 @@ function isNonImageMediaBlock(b: unknown): boolean {
  * `Read screenshot.png` 的图正落在后者，只扫顶层会漏。
  */
 function contentHasMedia(content: unknown): boolean {
-  return contentHasBlock(content, isMediaBlock)
+  return contentHasBlock(content, isRawMediaBlock)
 }
 
 function contentHasImage(content: unknown): boolean {
@@ -65,7 +70,7 @@ function contentHasNonImageMedia(content: unknown): boolean {
 function replaceMediaInContent(
   content: unknown,
   text: string,
-  predicate: (b: unknown) => boolean = isMediaBlock,
+  predicate: (b: unknown) => boolean = isRawMediaBlock,
 ): unknown[] | null {
   if (!Array.isArray(content)) return null
   let changed = false
@@ -142,8 +147,8 @@ export function collectRawImages(m: unknown): unknown[] {
   if (!Array.isArray(content)) return []
   const out: unknown[] = []
   for (const b of content) {
-    if (isMediaBlock(b)) out.push(b)
-    else if (isToolResultBlock(b)) for (const n of b.content) if (isMediaBlock(n)) out.push(n)
+    if (isRawMediaBlock(b)) out.push(b)
+    else if (isToolResultBlock(b)) for (const n of b.content) if (isRawMediaBlock(n)) out.push(n)
   }
   return out
 }

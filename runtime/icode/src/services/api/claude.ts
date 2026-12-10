@@ -21,7 +21,7 @@ import type { TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { Stream } from '@anthropic-ai/sdk/streaming.mjs'
 import { randomUUID } from 'crypto'
 import { currentThreadId } from '../../bootstrap/threadContext.js'
-import { getActiveDirectProviderModelConfig, isDirectProviderMode } from '../../cli/directProviderState.js'
+import { getActiveDirectProviderModelConfig, getDirectProviderThreadState, isDirectProviderMode } from '../../cli/directProviderState.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
@@ -250,6 +250,7 @@ import { isLlmTunnelInternalApiError } from '../llmTunnel/internalError.js'
 import { isTruncatedStreamApiError } from '../llmTunnel/truncation.js'
 import { applyMultimodalImagePolicy } from '../multimodal/outboundGuard.js'
 import { isMediaBlock as isMediaBlockShared } from '../../utils/mediaBlocks.js'
+import { prepareFileDocumentReferences } from './fileDocumentReferences.js'
 import { CLIENT_REQUEST_ID_HEADER, getAnthropicClient } from './client.js'
 import {
   DirectProviderRequestTiming,
@@ -1537,6 +1538,13 @@ async function* queryModel(
     messagesForAPI,
     API_MAX_MEDIA_PER_REQUEST,
   )
+
+  if (directProvider) {
+    const providerScope = getDirectProviderThreadState(currentThreadId())?.documentProviderScope
+    const documents = prepareFileDocumentReferences(messagesForAPI, providerScope)
+    messagesForAPI = documents.messages
+    if (documents.hasReferences) betas.push('files-api-2025-04-14')
+  }
 
   // Instrumentation: Track message count after normalization
   logEvent('tengu_api_after_normalize', {

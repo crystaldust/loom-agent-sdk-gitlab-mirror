@@ -1,4 +1,5 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
+import { createFileDocumentBlock } from '../services/api/fileDocumentReferences.js'
 import { ask } from '../QueryEngine.js'
 import type { SessionChangesService } from '../services/sessionChanges/types.js'
 import { resizeInboundImages } from './inboundImageResize.js'
@@ -433,10 +434,19 @@ interface PermissionResolution {
  *   1. 图片在前 = GUI 多模态约定，宿主侧 `@` 文件引用解析依赖文本块在末尾（顺序反了会破坏引用展开）。
  *   2. 空 text block 会被 Anthropic API 拒（纯图片消息此前会生成非法空 text block）。
  */
-function buildPrompt(text: string, images?: { mediaType: string; data: string }[]): string | ContentBlockParam[] {
-  if (images === undefined || images.length === 0) return text
+function buildPrompt(
+  text: string,
+  images?: { mediaType: string; data: string }[],
+  documentFileIds?: string[],
+  documentFileExpirations?: Record<string, number>,
+  documentProviderScope?: string,
+): string | ContentBlockParam[] {
+  if (!images?.length && !documentFileIds?.length) return text
   const blocks: ContentBlockParam[] = []
-  for (const img of images) {
+  for (const fileId of documentFileIds ?? []) {
+    blocks.push(createFileDocumentBlock(fileId, documentProviderScope, documentFileExpirations?.[fileId]))
+  }
+  for (const img of images ?? []) {
     blocks.push({
       type: 'image',
       source: { type: 'base64', media_type: img.mediaType as 'image/png', data: img.data },
@@ -924,7 +934,8 @@ export function createProductionTurnRunner(
   }
 
   const runTurnForThread: TurnRunner = async function* ({
-    threadId, text, images, messageId, skill, skillArgs, abortController, interruptedTurnContext,
+    threadId, text, images, documentFileIds, documentFileExpirations,
+    messageId, skill, skillArgs, abortController, interruptedTurnContext,
   }) {
     // dispatch loop 已 runInThread({threadId}) 包裹本调用 → 内核 accessor（getCwdState 等）路由到本 thread State。
     // LOOM PATCH (multimodal): turn 起点发一帧能力快照（spec 2026-08-04 §5 投递机制）——
@@ -1153,7 +1164,7 @@ export function createProductionTurnRunner(
     try {
     for await (const message of ask({
       commands: commandsWithMcp,
-      prompt: buildPrompt(effectiveText, resizedImages),
+      prompt: buildPrompt(effectiveText, resizedImages, documentFileIds, documentFileExpirations, dpState?.documentProviderScope),
       promptUuid: messageId as import('crypto').UUID | undefined,
       interruptedTurnContext,
       cwd,

@@ -8,12 +8,13 @@ import { ContainerBridgeServer } from '../../src/container/bridgeServer.js'
 import {
   ContainerSessionProxy,
   deleteContainerPersistedSession,
+  type InternalContainerDeps,
 } from '../../src/container/containerSessionProxy.js'
 import type { ContainerRuntimeAdapter, InspectedContainerInfo, InspectedImageInfo } from '../../src/container/runtimeAdapter.js'
 import { WORKSPACE_BINDING_FILENAME } from '../../src/container/workspaceBinding.js'
 import { computeProjectKey, deriveSdkStoragePathsFromLoomRoot, getSessionArtifactsPath, getSessionJournalPath, realpathCanonical } from '../../src/internalDeps.js'
 import { DEFAULT_INITIALIZE_TIMEOUT_MS } from '../../src/protocol/v1.js'
-import type { AgentEvent } from '../../src/types.js'
+import type { AgentEvent, SessionOptions } from '../../src/types.js'
 import { HOST_RUNTIME } from '../helpers/hostRuntime.js'
 
 const createdDirs: string[] = []
@@ -189,12 +190,14 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
       ],
     })
     const apiKey = 'fixture-real-host-key'
-    const requests: Array<{ url: string; thinking?: unknown }> = []
+    const requests: Array<{ url: string; thinking?: unknown; documents: unknown[]; beta: string }> = []
     const events: AgentEvent[] = []
     let initialBlocks: unknown
-    const session = await ContainerSessionProxy.create({
+    let session: ContainerSessionProxy
+    const options: SessionOptions & { sessionId: string } = {
       workspaceRoot,
-      persistence: 'disabled',
+      sessionId: 'proxy-document-review',
+      persistence: mode === 'disabled' ? 'create_or_resume' : 'disabled',
       model: {
         protocol: 'anthropic-messages',
         baseUrl: 'https://api.deepseek.com/anthropic',
@@ -216,11 +219,18 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
           bridge?.kill('SIGKILL')
         }
       },
-    }, {
+    }
+    const dependencies: InternalContainerDeps = {
       adapter,
       explicitBundleDir: fakeBundle,
       fetchImpl: (async (url, init) => {
-        requests.push({ url: String(url), thinking: JSON.parse(String(init?.body)).thinking })
+        const body = JSON.parse(String(init?.body))
+        requests.push({
+          url: String(url), thinking: body.thinking,
+          documents: body.messages.flatMap((message: { content: unknown }) => Array.isArray(message.content)
+            ? message.content.filter(block => block.type === 'document') : []),
+          beta: new Headers(init?.headers).get('anthropic-beta') ?? '',
+        })
         const reply: string[] = []
         const send = (type: string, rest = {}) => reply.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...rest })}\n\n`)
         send('message_start', { message: {
@@ -243,18 +253,38 @@ describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAUL
         send('message_stop')
         return new Response(reply.join(''), { headers: { 'content-type': 'text/event-stream' } })
       }) as typeof fetch,
-    })
+    }
+    session = await ContainerSessionProxy.create(options, dependencies)
     try {
-      const result = await session.run({ text: 'Run the proxy test.' }, { signal: AbortSignal.timeout(8_000) })
+      const result = await session.run({
+        text: 'Run the proxy test.',
+        ...(mode === 'disabled' && { documentFileIds: ['file-api-proxy_fixture'] }),
+      }, { signal: AbortSignal.timeout(8_000) })
       expect(requests).toEqual([{
         url: expect.stringMatching(/^https:\/\/api\.deepseek\.com\/anthropic\/v1\/messages/),
         thinking: { type: mode === 'disabled' ? 'disabled' : 'enabled' },
+        documents: mode === 'disabled' ? [expect.objectContaining({
+          type: 'document', source: { type: 'file', file_id: 'file-api-proxy_fixture' },
+        })] : [],
+        beta: mode === 'disabled' ? expect.stringContaining('files-api-2025-04-14') : expect.not.stringContaining('files-api-2025-04-14'),
       }])
       expect(initialBlocks).toEqual(mode === 'disabled' ? undefined : [])
       const thinking = events.filter(event => event.type.startsWith('thinking.'))
       if (mode === 'disabled') {
         expect(result.status).toBe('completed')
         expect(thinking).toEqual([])
+        const initial = requests[0]!
+        await session.dispose()
+        session = (await ContainerSessionProxy.resume(options, dependencies)).session
+        expect(await session.run({ text: 'Resume the document' })).toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)?.documents).toEqual(initial.documents)
+        await session.dispose()
+        session = (await ContainerSessionProxy.resume({
+          ...options, model: { ...options.model, apiKey: 'another-host-key' },
+        }, dependencies)).session
+        expect(await session.run({ text: 'Resume under another credential' })).toMatchObject({ status: 'completed' })
+        expect(requests.at(-1)?.documents).toEqual([])
+        expect(requests.at(-1)?.beta).not.toContain('files-api-2025-04-14')
       } else if (mode === 'disconnect' || mode === 'dispose') {
         expect(result).toMatchObject({
           status: 'interrupted',

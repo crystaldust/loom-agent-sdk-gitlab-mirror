@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './workspaceScope.js'
-import { ArtifactVerifyCandidateFileSchema, ModelConfigSchema, SessionRuntimeTimeoutsSchema } from './v1.js'
+import { ArtifactVerifyCandidateFileSchema, DocumentProviderScopeSchema, ModelConfigSchema, SessionRuntimeTimeoutsSchema } from './v1.js'
 import { MAX_SKILLS_DIRS } from '../skillsStore.js'
 
 export const BRIDGE_PROTOCOL_VERSION = 'v1' as const
+export const BRIDGE_CAPABILITY_DOCUMENT_SCOPE = 'document-provider-scope-v1' as const
 export const MAX_BRIDGE_FRAME_BYTES = 64 * 1024 * 1024
 export const MAX_LLM_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 export const MAX_CONCURRENT_LLM_REQUESTS = 4
@@ -89,6 +90,7 @@ export const BridgeSessionCreateParamsSchema = z.object({
   workingDirectory: PosixAbsolutePathSchema.optional(),
   outputDir: PosixAbsolutePathSchema.optional(),
   model: ModelConfigSchema,
+  documentProviderScope: DocumentProviderScopeSchema.optional(),
   instructions: z.string().optional(),
   domainKnowledgeDir: PosixAbsolutePathSchema.optional(),
   domainKnowledgeMode: z.enum(['hybrid', 'strict']).optional(),
@@ -107,6 +109,7 @@ export const BridgeSessionResumeParamsSchema = z.object({
   workingDirectory: PosixAbsolutePathSchema.optional(),
   outputDir: PosixAbsolutePathSchema.optional(),
   model: ModelConfigSchema,
+  documentProviderScope: DocumentProviderScopeSchema.optional(),
   instructions: z.string().optional(),
   domainKnowledgeDir: PosixAbsolutePathSchema.optional(),
   domainKnowledgeMode: z.enum(['hybrid', 'strict']).optional(),

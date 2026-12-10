@@ -42,6 +42,7 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
+import { DocumentDraft, documentExtensions, supportsDocumentAttachments } from './document-attachments'
 import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
 import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
@@ -101,6 +102,7 @@ interface SessionView {
   userId?: string
   initialSkills?: SkillsStatus
   scene?: ExampleScene
+  documentsEnabled?: boolean
 }
 
 export type ConfiguredSessionState = SessionView & { sessionState: SessionState; workspaceRoot: string; savedApiKeyMask?: string }
@@ -125,6 +127,7 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   designSave?: { runId: string; toolUseId: string; succeeded?: boolean }
   toolActivity: ToolActivityTracker
   runBudget?: RunBudget
+  documents?: DocumentDraft
 } | undefined
 let mockServer: Server | null = null
 let mockServerUrl: string | null = null
@@ -149,6 +152,8 @@ const smokeThinkingTool = 'smoke_read_for_thinking'
 const smokeThinkingFile = 'thinking-smoke.txt'
 const smokeThinkingFileData = 'read-verified-by-electron'
 const smokeThinkingAnswer = '已读到文件内容。'
+const smokeDocumentQuestion = '请核对这两份附件。'
+const smokeDocumentIds = ['file-api-smoke_pdf', 'file-api-smoke_word']
 const useMock = smokeMode || process.argv.includes('--mock') || process.env.LOOM_DEMO_MOCK_SSE === '1'
 const hardwareImportMode = process.argv.at(-1) === '--docker' && process.argv.indexOf('--docker') === process.argv.length - 1
 let dockerProfile = (() => {
@@ -517,7 +522,15 @@ async function ensureMockSseServer(): Promise<string> {
           return
         }
         let reply = `[Mock DeepSeek via @loom/agent-sdk] 已收到消息：${textPreview}`
-        if (diagramResult) {
+        if (smokeDirectory && textPreview === smokeDocumentQuestion) {
+          const references = blocks?.filter(block => block.type === 'document')
+          const expected = smokeDocumentIds.map(file_id => ({ type: 'file', file_id }))
+          const sources = references?.map(block => (block as { source?: unknown }).source)
+          if (JSON.stringify(sources) === JSON.stringify(expected) &&
+            String(req.headers['anthropic-beta']).split(',').includes('files-api-2025-04-14')) {
+            reply = '已收到 PDF 和 Word 的文档引用。'
+          }
+        } else if (diagramResult) {
           reply = diagramResult.is_error ? '应用设计提交失败。' : '已提交流程图和系统概要设计。'
         } else if (outlineResult) {
           reply = outlineResult.is_error ? 'Mock 模型未能读取 demo-outline。' : '交付检查提纲：构建产物、校验完整性、验证运行。'
@@ -597,7 +610,7 @@ function prepareDrawingInput(input: RunInput, chat: NonNullable<typeof liveChat>
     if (!chat.drawingWorkspace) throw new Error('当前会话没有绘图上下文入口')
     const catalog = readDiagramCatalog(bundledDomainKnowledgeDir)
     chat.drawingRun = chat.drawingWorkspace.start(chat.projectDesign, catalog ?? null, chat.drawingError)
-    return { text: input.text, ...(skillName?.trim() === APP_DESIGN_SKILL && { skill: APP_DESIGN_SKILL }) }
+    return { ...input, skill: skillName?.trim() === APP_DESIGN_SKILL ? APP_DESIGN_SKILL : undefined }
   }
   if (!chat.assistantDraft) throw new Error('当前会话没有可用的绘图工作区')
   return { ...input, skill: { name: APP_DESIGN_SKILL, args: JSON.stringify({ designPath: chat.assistantDraft.path }) } }
@@ -625,6 +638,7 @@ async function runWithBudget<Result>(input: RunInput, submit: (session: AgentSes
   const session = requireSession()
   const chat = liveChat
   if (!chat || chat.session !== session) throw new Error('当前会话尚未就绪')
+  if (chat.documents?.uploading) throw new Error('正在上传文档')
   if (chat.runBudget || session.getState().activeRun) {
     if (chat.projectDesign) throw new Error('当前绘图仍在进行，请等待本轮结束')
     return submit(session, prepareDrawingInput(input, chat))
@@ -795,6 +809,7 @@ function forwardEventToRenderer(event: AgentEvent): void {
     stopRunBudget(liveChat)
     finishDrawingRun(liveChat)
     disposeDrawingWorkspace(liveChat.drawingWorkspace ?? liveChat.assistantDraft)
+    liveChat.documents?.cancel()
     liveChat = undefined
   } else if (event.type === 'session.state' && event.state !== 'ready') {
     liveChat.runBudget?.pause()
@@ -833,6 +848,7 @@ function captureSessionView(): SessionView {
     userId: liveChat.userId,
     initialSkills: liveChat.initialSkills,
     scene: liveChat.scene,
+    documentsEnabled: Boolean(liveChat.documents),
   }
 }
 
@@ -1055,7 +1071,9 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       skillsDirs: config.skillsDirs,
       maxContextTokens: config.maxContextTokens,
     }, { allowEphemeralKey: true })
+    const documents = supportsDocumentAttachments(config.baseUrl, config.model) ? new DocumentDraft(config.apiKey) : undefined
     liveChat = {
+      documents,
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
       workspaceRoot: designPath ? realpathSync(workspaceRoot) : workspaceRoot,
       allowedHostActions: knowledge.allowedHostActions, designPath, assistantDraft, projectDesign, drawingWorkspace,
@@ -1067,6 +1085,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     return {
       sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills, scene, workspaceRoot,
       thinkingEnabled: liveChat.thinkingEnabled,
+      documentsEnabled: Boolean(documents),
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
@@ -1184,6 +1203,12 @@ function readRunInput(value: unknown): RunInput {
     throw new Error('Invalid skill invocation: expected name and optional args')
   }
   return { text: raw.text, skill: { name: skill.name, args: typeof skill.args === 'string' ? skill.args : undefined } }
+}
+
+function isReadyToSendDocuments(chat: NonNullable<typeof liveChat>): boolean {
+  if (quitting || liveChat !== chat || manager.getSession() !== chat.session || chat.runBudget) return false
+  const state = chat.session.getState()
+  return state.lifecycle === 'ready' && !state.persistence.locked && !state.activeRun
 }
 
 function registerIpc(): void {
@@ -1389,9 +1414,54 @@ function registerIpc(): void {
     return previewDemoAction(action.data, userId)
   })
 
+  ipcMain.handle('agent:clearDocuments', (evt, ids: unknown) => {
+    assertTrustedIpcSender(evt)
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('附件格式无效')
+    liveChat?.documents?.clear(ids)
+  })
+
+  ipcMain.handle('agent:chooseDocuments', async (evt) => {
+    assertTrustedIpcSender(evt)
+    const chat = liveChat
+    if (!chat?.documents || !mainWindow || !isReadyToSendDocuments(chat)) {
+      throw new Error('当前会话无法选择文档')
+    }
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要发送给 DeepSeek 的文档',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'PDF 和 Word', extensions: documentExtensions }],
+    })
+    if (canceled) return
+    if (!isReadyToSendDocuments(chat)) {
+      throw new Error('会话已变化，请重新选择文档')
+    }
+    return chat.documents.select(filePaths)
+  })
+
   ipcMain.handle('agent:send', async (evt, input: unknown) => {
     assertTrustedIpcSender(evt)
-    return runWithBudget(readRunInput(input), (session, runInput) => session.send(runInput))
+    const send = (session: AgentSession, runInput: RunInput) => session.send(runInput)
+    if (!input || typeof input !== 'object' || !Object.hasOwn(input, 'attachmentIds')) {
+      return runWithBudget(readRunInput(input), send)
+    }
+    const { attachmentIds, documentParsing, ...message } = assertPlainRecord(input, 'run input')
+    const runInput = readRunInput(message)
+    if (!runInput.text.trim() || !Array.isArray(attachmentIds) || !attachmentIds.length ||
+      attachmentIds.some(id => typeof id !== 'string') ||
+      (documentParsing !== 'text_recognition' && documentParsing !== 'rich_layout_recognition')) {
+      throw new Error('请填写问题并选择有效的文档')
+    }
+    const chat = liveChat
+    if (!chat?.documents || !isReadyToSendDocuments(chat)) {
+      throw new Error('当前会话无法上传文档')
+    }
+    const documents = await chat.documents.upload(attachmentIds, documentParsing)
+    if (!isReadyToSendDocuments(chat)) throw new Error('会话已变化，文档未发送')
+    const documentFileIds = documents.map(({ fileId }) => fileId)
+    const documentFileExpirations = Object.fromEntries(documents.map(({ fileId, expiresAt }) => [fileId, expiresAt]))
+    const result = await runWithBudget({ ...runInput, documentFileIds, documentFileExpirations }, send)
+    chat.documents.clear(attachmentIds)
+    return result
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
@@ -1415,6 +1485,10 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:cancel', async (evt) => {
     assertTrustedIpcSender(evt)
+    if (liveChat?.documents?.uploading) {
+      liveChat.documents.cancel()
+      return { confirmed: true }
+    }
     return manager.getSession()?.cancel() ?? { confirmed: true }
   })
 
@@ -1699,6 +1773,66 @@ async function checkInFlightReload(window: BrowserWindow, workspaceRoot: string,
   } finally {
     beforeSmokeBootstrapReply = undefined
     releaseSmokeStream?.()
+  }
+}
+
+async function checkDocumentAttachments(window: BrowserWindow, workspaceRoot: string, baseUrl: string): Promise<void> {
+  const names = ['smoke.pdf', 'smoke.docx']
+  const paths = names.map(name => join(workspaceRoot, name))
+  await Promise.all(paths.map((path, index) => writeFile(path, names[index]!)))
+  await configureSession({
+    baseUrl, model: DEFAULT_MODEL, apiKey: 'sk-mock-documents', workspaceRoot, persistence: 'disabled',
+  }, false)
+  const chat = liveChat
+  if (!chat) throw new Error('Document smoke session did not start')
+  let uploaded = 0
+  chat.documents = new DocumentDraft('sk-mock-documents', async (_url, init) => {
+    const form = init?.body as FormData
+    const file = form.get('file') as File
+    if (form.get('purpose') !== 'rich_layout_recognition' ||
+      file.name !== names[uploaded] || await file.text() !== names[uploaded]) {
+      throw new Error('Unexpected document upload form')
+    }
+    return Response.json({ id: smokeDocumentIds[uploaded++] })
+  })
+  const showOpenDialog = dialog.showOpenDialog
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: paths })
+  try {
+    await window.loadFile(join(__dirname, 'index.html'))
+    const choose = 'document.getElementById("chooseDocumentsBtn")'
+    await waitForSmokeUi(window, `!${choose}.hidden && !${choose}.disabled`, 'attachment picker ready')
+    const lockedDraft = await chat.documents.select(paths)
+    const getState = chat.session.getState.bind(chat.session)
+    chat.session.getState = () => {
+      const state = getState()
+      return { ...state, persistence: { ...state.persistence, locked: true } }
+    }
+    try {
+      const rejection = await window.webContents.executeJavaScript(`window.agentChat.send(${JSON.stringify({
+        text: smokeDocumentQuestion,
+        attachmentIds: lockedDraft.map(file => file.id),
+        documentParsing: 'rich_layout_recognition',
+      })}).then(() => '', error => error.message)`)
+      if (!rejection.includes('当前会话无法上传文档') || uploaded !== 0) {
+        throw new Error('Persistence lock did not prevent the document upload')
+      }
+    } finally {
+      chat.session.getState = getState
+    }
+    await window.webContents.executeJavaScript(`${choose}.click()`)
+    await waitForSmokeUi(window, 'document.getElementById("documentNames").textContent === "smoke.pdf、smoke.docx"', 'attachment filenames shown')
+    await window.webContents.executeJavaScript(`(() => {
+      document.getElementById('documentParsing').value = 'rich_layout_recognition';
+      document.getElementById('promptInput').value = ${JSON.stringify(smokeDocumentQuestion)};
+      document.getElementById('sendBtn').click();
+    })()`)
+    await waitForSmokeUi(window,
+      'document.getElementById("documentDraft").hidden && document.getElementById("messages").textContent.includes("已收到 PDF 和 Word 的文档引用。")',
+      'document references sent and draft cleared')
+    if (uploaded !== names.length) throw new Error('Unexpected number of document uploads')
+    console.log('ELECTRON_DOCUMENT_ATTACHMENTS_RESULT:', JSON.stringify({ files: uploaded, documentReferences: true }))
+  } finally {
+    dialog.showOpenDialog = showOpenDialog
   }
 }
 
@@ -2150,6 +2284,8 @@ async function runAutomatedSmokeCheck(): Promise<void> {
     await manager.closeSession()
     await checkThinkingReload(mainWindow, join(smokeDirectory, 'workspace'))
     await manager.closeSession()
+    await checkDocumentAttachments(mainWindow, join(smokeDirectory, 'workspace'), mockServerUrl)
+    await manager.closeSession()
     await mainWindow.loadFile(join(__dirname, 'index.html'))
     await checkSkillsDemo(mainWindow)
     await manager.closeSession()
@@ -2181,11 +2317,15 @@ app.whenReady().then(async () => {
     },
   })
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) liveChat?.documents?.cancel()
+  })
   mainWindow.webContents.on('will-navigate', (navEvent) => {
     navEvent.preventDefault()
   })
   await mainWindow.loadFile(join(__dirname, 'index.html'))
   mainWindow.on('closed', () => {
+    liveChat?.documents?.cancel()
     mainWindow = null
   })
   if (diagramSmokeMode) {
@@ -2216,6 +2356,7 @@ app.on('before-quit', async (event) => {
   if (quitting) return
   quitting = true
   startupShutdown.abort()
+  liveChat?.documents?.cancel()
   try {
     await hardwareOperation?.catch(() => undefined)
     await manager.dispose()

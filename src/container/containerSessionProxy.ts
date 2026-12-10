@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 import { emitStartupProgress, throwIfStartupAborted } from '../appServerClient.js'
 import { normalizeBaseUrl } from '../env.js'
+import { getDocumentProviderScope } from '../providerRequestPolicy.js'
 import { AgentSdkError, errorMessage, mapRuntimeErrorCode, scrubApiKey, scrubToolOutput, ToolOutputRedactor } from '../errors.js'
 import { validateOptionalExecutionTarget } from '../executionTarget.js'
 import {
@@ -13,6 +14,7 @@ import {
 } from '../internalDeps.js'
 import { hasExited, waitForExit } from '../processTree.js'
 import {
+  BRIDGE_CAPABILITY_DOCUMENT_SCOPE,
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
   BridgeContainerToHostFrameSchema,
@@ -31,6 +33,7 @@ import {
   DEFAULT_SESSION_RESUME_TIMEOUT_MS,
   DEFAULT_THREAD_START_TIMEOUT_MS,
   DEFAULT_TURN_ADMISSION_TIMEOUT_MS,
+  DocumentInputSchema,
   ModelConfigSchema,
   SessionRuntimeTimeoutsSchema,
 } from '../protocol/v1.js'
@@ -237,7 +240,7 @@ function buildBridgeExecEnv(verified: VerifiedDockerTarget): Record<string, stri
   }
 }
 
-function parseBridgeInitialization(raw: unknown): void {
+function parseBridgeInitialization(raw: unknown): string[] {
   const parsed = BridgeInitializeResultSchema.safeParse(raw)
   if (!parsed.success) {
     throw new AgentSdkError('protocol_mismatch', `Invalid bridge/initialize response: ${parsed.error.message}`)
@@ -248,6 +251,7 @@ function parseBridgeInitialization(raw: unknown): void {
       `Container bridge version (${parsed.data.sdkVersion}) does not match host SDK (${SDK_VERSION})`,
     )
   }
+  return parsed.data.capabilities
 }
 
 function verifiedWorkspaceBinding(target: VerifiedDockerTarget): WorkspaceHistoryBinding {
@@ -584,7 +588,7 @@ export class ContainerSessionProxy implements AgentSession {
         'initialize',
         options.runtimeTimeouts?.initializeMs ?? DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
       )
-      parseBridgeInitialization(rawInit)
+      const bridgeCapabilities = parseBridgeInitialization(rawInit)
 
       // 2. session/create or session/resume (never send real apiKey in host-proxy mode!)
       const modelForContainer: ModelConfig = verifiedTarget.networkMode === 'host-proxy'
@@ -614,6 +618,9 @@ export class ContainerSessionProxy implements AgentSession {
           ...(verifiedTarget.normalizedWorkingDirectory ? { workingDirectory: verifiedTarget.normalizedWorkingDirectory } : {}),
           ...(verifiedTarget.normalizedOutputDir ? { outputDir: verifiedTarget.normalizedOutputDir } : {}),
           model: modelForContainer,
+          ...(verifiedTarget.networkMode === 'host-proxy' && bridgeCapabilities.includes(BRIDGE_CAPABILITY_DOCUMENT_SCOPE) && {
+            documentProviderScope: getDocumentProviderScope(validated.normalizedModel, effectiveSessionId),
+          }),
           ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
           ...(options.domainKnowledgeDir ? { domainKnowledgeDir: posix.resolve(options.domainKnowledgeDir) } : {}),
           ...(options.domainKnowledgeMode ? { domainKnowledgeMode: options.domainKnowledgeMode } : {}),
@@ -808,6 +815,10 @@ export class ContainerSessionProxy implements AgentSession {
     if (!input || typeof input !== 'object' || typeof input.text !== 'string' || !input.text.trim()) {
       throw new AgentSdkError('invalid_config', 'RunInput.text must be a non-empty string')
     }
+    const documents = DocumentInputSchema.safeParse(input)
+    if (!documents.success) {
+      throw new AgentSdkError('invalid_config', 'Invalid RunInput document IDs or expiration times')
+    }
 
     let resolveAdmission!: InFlightHostRun['resolveAdmission']
     let rejectAdmission!: InFlightHostRun['rejectAdmission']
@@ -828,7 +839,7 @@ export class ContainerSessionProxy implements AgentSession {
 
     void this.callBridgeRpc(
       BRIDGE_METHODS.sessionSend,
-      input as unknown as Record<string, unknown>,
+      { text: input.text, skill: input.skill, ...documents.data },
       DEFAULT_TURN_ADMISSION_TIMEOUT_MS + DEFAULT_CONTROL_RPC_TIMEOUT_MS,
     ).then((raw) => {
       const runId = (raw as { runId?: unknown } | undefined)?.runId

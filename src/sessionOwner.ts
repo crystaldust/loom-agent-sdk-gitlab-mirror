@@ -25,13 +25,16 @@ import {
   DEFAULT_THREAD_START_TIMEOUT_MS,
   DEFAULT_TURN_ADMISSION_TIMEOUT_MS,
   DEFAULT_TURN_INTERRUPT_TIMEOUT_MS,
+  DocumentInputSchema,
   ModelConfigSchema,
   SDK_ALL_ALLOWED_TOOLS,
   SDK_ALLOWED_TOOLS,
+  SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE,
   SDK_SERVER_CAPABILITY_OBSERVABILITY,
   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
   SessionRuntimeTimeoutsSchema,
   type ServerEvent,
+  type TurnSendParams,
 } from './protocol/v1.js'
 import { resolveRuntimePath, validateExecutableFile } from './runtimeResolver.js'
 import {
@@ -803,6 +806,9 @@ export class SessionOwner implements AgentSession {
         sessionId: owner.sessionId,
         model: normalizedModel.model,
         modelConfig: normalizedModel,
+        ...(internalDeps?.documentProviderScope && client.capabilities.includes(SDK_SERVER_CAPABILITY_DOCUMENT_SCOPE)
+          ? { documentProviderScope: internalDeps.documentProviderScope }
+          : {}),
         permissionMode,
         instructions: owner.options.instructions,
         domainKnowledgeDir,
@@ -944,6 +950,7 @@ export class SessionOwner implements AgentSession {
   private validateRunPreconditions(input: RunInput): {
     text: string
     skillInvocation: ReturnType<typeof validateSkillInvocationInput>
+    documents: Pick<TurnSendParams, 'documentFileIds' | 'documentFileExpirations'>
   } {
     if (this.lifecycle === 'closed' || this.lifecycle === 'closing') {
       throw new AgentSdkError('session_closed', this.lifecycle === 'closing' ? 'Session is closing' : 'Session is closed')
@@ -971,17 +978,21 @@ export class SessionOwner implements AgentSession {
         `Explicit skill invocation ("${skillInvocation.name}") requires SessionOptions.skillsDirs`,
       )
     }
-    return { text, skillInvocation }
+    const documents = DocumentInputSchema.safeParse(input)
+    if (!documents.success) {
+      throw new AgentSdkError('invalid_config', 'Invalid RunInput document IDs or expiration times')
+    }
+    return { text, skillInvocation, documents: documents.data }
   }
 
   private startRun(
     input: RunInput,
     resolveResult?: (result: RunResult) => void,
   ): { runId: string; admission: Promise<{ runId: string }> } {
-    let { text, skillInvocation } = this.validateRunPreconditions(input)
+    let { text, skillInvocation, documents } = this.validateRunPreconditions(input)
     this.flushPendingReadyEvent()
     // Re-check after ready listeners in case a re-entrant callback disposed or started another run.
-    ;({ text, skillInvocation } = this.validateRunPreconditions(input))
+    ;({ text, skillInvocation, documents } = this.validateRunPreconditions(input))
 
     const runId = randomUUID()
     const requiresAdmission = this.persistenceState.mode !== 'disabled'
@@ -1060,6 +1071,7 @@ export class SessionOwner implements AgentSession {
         threadId: this.threadId,
         text,
         messageId: runId,
+        ...documents,
         ...(skillInvocation
           ? {
               skill: skillInvocation.name,

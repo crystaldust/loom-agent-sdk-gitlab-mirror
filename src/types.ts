@@ -187,6 +187,10 @@ export interface SkillInvocationInput {
 export interface RunInput {
   text: string
   skill?: string | SkillInvocationInput
+  /** Files API IDs uploaded to the session model service. */
+  documentFileIds?: readonly string[]
+  /** Known expiration times for file IDs in this input, in Unix milliseconds. */
+  documentFileExpirations?: Readonly<Record<string, number>>
 }
 
 export interface RunOptions {

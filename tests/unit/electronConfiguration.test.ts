@@ -13,6 +13,7 @@ import * as projectDesign from '../../examples/electron/project-design.js'
 import * as drawingRun from '../../examples/electron/drawing-run.js'
 import * as drawingResult from '../../examples/electron/drawing-result.js'
 import * as diagramAvailability from '../../examples/electron/diagram-availability.js'
+import * as documentAttachments from '../../examples/electron/document-attachments.js'
 import * as diagramMock from '../../examples/electron/diagram-mock.js'
 import * as hostActions from '../../examples/electron/host-actions.js'
 import * as hostCatalog from '../../examples/electron/host-catalog.js'
@@ -40,12 +41,13 @@ const hardwareProjectInfo = {
 
 async function fixture(
   createSession: (options: unknown) => Promise<unknown>,
-  { platform = 'linux', encryptionAvailable = true, encryptionFails = false, historyReadError, startupArgs }: {
+  { platform = 'linux', encryptionAvailable = true, encryptionFails = false, historyReadError, startupArgs, documentRequest }: {
     platform?: NodeJS.Platform
     encryptionAvailable?: boolean
     encryptionFails?: boolean
     historyReadError?: Error
     startupArgs?: (dir: string) => string[]
+    documentRequest?: typeof fetch
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-electron-config-'))
@@ -103,6 +105,7 @@ async function fixture(
   let capturedWindowOptions: unknown
   let windowOpenHandler: ((details: unknown) => { action: string }) | undefined
   let capturedWebContents: Record<string, unknown> | undefined
+  const windowListeners = new Map<string, () => void>()
   const webContentsListeners = new Map<string, (...args: any[]) => void>()
   const electron = {
     app: {
@@ -143,7 +146,7 @@ async function fixture(
         capturedWebContents = this.webContents
       }
       loadFile() { return Promise.resolve() }
-      on() {}
+      on(ev: string, fn: () => void) { windowListeners.set(ev, fn) }
       isDestroyed() { return false }
     },
   }
@@ -178,6 +181,12 @@ async function fixture(
       : name === './project-design' ? projectDesign
       : name === './drawing-run' ? drawingRun
       : name === './drawing-result' ? drawingResult
+      : name === './document-attachments' ? {
+          ...documentAttachments,
+          DocumentDraft: class extends documentAttachments.DocumentDraft {
+            constructor(apiKey: string) { super(apiKey, documentRequest) }
+          },
+        }
       : name === './result-history' ? {
           accountDirectoryName,
           ResultHistory: class {
@@ -244,6 +253,7 @@ async function fixture(
     hardwareProject, restoreHardwareProject, restart: launch,
     getWindowOptions: () => capturedWindowOptions,
     getWindowOpenHandler: () => windowOpenHandler,
+    windowListeners,
     getWebContentsListeners: () => webContentsListeners,
     bootstrap: () => handlers.get('agent:bootstrap')!(trustedEvent),
     getHistoryReads: () => historyReads, historyCalls,
@@ -727,6 +737,77 @@ describe('Electron configuration persistence', () => {
       f.cleanup()
     }
   })
+})
+
+it('cancels a document upload when the chat window is closed before admission', async () => {
+  let reportUploadStart!: (signal: AbortSignal) => void
+  const uploadStarted = new Promise<AbortSignal>(resolve => { reportUploadStart = resolve })
+  let rejectUpload: ((error: unknown) => void) | undefined
+  const documentRequest = vi.fn<typeof fetch>(async (_url, init) => {
+    const signal = init?.signal
+    if (!signal) throw new Error('Expected an upload cancellation signal')
+    return new Promise<Response>((_resolve, reject) => {
+      rejectUpload = reject
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      reportUploadStart(signal)
+    })
+  })
+  const send = vi.fn()
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionInstanceId: 'document-session', persistence: { mode: 'disabled' } }),
+    send,
+    dispose: async () => {},
+  }), { documentRequest })
+  let sending: Promise<unknown> | undefined
+  try {
+    const path = join(f.dir, 'manual.pdf')
+    writeFileSync(path, 'document fixture')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path] })
+    await f.configure('deepseek-flash', { baseUrl: 'https://api.deepseek.com/anthropic', persistence: 'disabled' })
+    const [{ id }] = await f.handlers.get('agent:chooseDocuments')!(f.trustedEvent)
+    sending = f.handlers.get('agent:send')!(f.trustedEvent, {
+      text: '请阅读附件', attachmentIds: [id], documentParsing: 'text_recognition',
+    })
+    void sending.catch(() => {})
+    const signal = await uploadStarted
+    f.windowListeners.get('closed')!()
+    expect(signal.aborted).toBe(true)
+    await expect(sending).rejects.toThrow('文档上传已取消')
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    rejectUpload?.(new Error('Document upload test finished'))
+    await sending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+it('keeps uploaded document references when preparing a drawing turn', async () => {
+  const fileId = 'file-api-drawing_fixture'
+  const documentRequest = vi.fn<typeof fetch>(async () => Response.json({ id: fileId, expires_at: 2_000_000_000 }))
+  const send = vi.fn(async (_input: RunInput) => ({ runId: 'document-drawing' }))
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionInstanceId: 'document-drawing', persistence: { mode: 'disabled' } }),
+    send,
+    dispose: async () => {},
+  }), { documentRequest })
+  try {
+    const path = join(f.dir, 'manual.pdf')
+    writeFileSync(path, 'drawing requirements fixture')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path] })
+    await f.configure('deepseek-flash', {
+      baseUrl: 'https://api.deepseek.com/anthropic', scene: 'drawing', persistence: 'disabled',
+    })
+    const [{ id }] = await f.handlers.get('agent:chooseDocuments')!(f.trustedEvent)
+    const text = '请按附件里的需求绘图'
+    await f.handlers.get('agent:send')!(f.trustedEvent, { text, attachmentIds: [id], documentParsing: 'text_recognition' })
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text,
+      documentFileIds: [fileId],
+      documentFileExpirations: { [fileId]: 2_000_000_000_000 },
+    }))
+  } finally {
+    f.cleanup()
+  }
 })
 
 it('keeps ordinary chat available when a damaged legacy drawing cannot be migrated', async () => {

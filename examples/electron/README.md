@@ -49,6 +49,8 @@ npm start
 
 默认模型为 `deepseek-flash`，已保存的模型或 `DEEPSEEK_MODEL` 可覆盖。旧配置使用官方 DeepSeek 端点且仍填有 `deepseek-chat` 时，请将模型改为 `deepseek-flash`。[DeepSeek API 文档](https://api-docs.deepseek.com/en/)
 
+使用官方 DeepSeek 端点和 `deepseek-flash` 启动会话后，从聊天框点击「添加 PDF 或 Word」，选择 PDF、DOC 或 DOCX，输入问题并发送。「提取正文和插图」适用于包含图表或示意图的文档。发送时主进程使用当前会话的 API Key 上传，停止按钮会取消本地等待。上传文件在 DeepSeek 保留 30 天，已知到期的附件可在原会话重新上传。Docker 模式也从 Electron 主进程上传。参见 [DeepSeek 文件解析](https://api-docs.deepseek.com/guides/document_parsing/)。
+
 **上下文长度**默认是 1,024,000 tokens，单次输出上限默认是 384,000 tokens。可在右上角「配置」中填写「上下文长度（tokens）」，或在启动前用环境变量预设默认值：
 
 ```bash
@@ -78,6 +80,7 @@ npm run start:smoke
 - 用同一个 `sessionId` 替换实例，核对旧实例事件被丢弃。
 - 从历史预览点击继续，核对首页消息各出现一次且没有额外历史页请求。验证游标翻页、账户隔离和释放后删除。
 - 扫描技能目录并验证无效路径提示，检查首轮显式技能参数、模型调用结果和重载后恢复的技能状态。
+- 验证 PDF 和 Word 选择、解析模式、上传表单、文档引用到达 Mock 模型以及发送后的附件清理。
 - 验证按需审批和免审批的会话创建接线，核对工具栏显示 Runtime 生效的权限模式。
 - 验证思考开关默认关闭。开启后，检查思考区默认折叠、用时每秒更新、展开后按顺序展示思考文本和行内工具步骤，以及窗口重载后的恢复。Mock 端点核对真实 Runtime 回传的签名思考块和 Read 文件结果，并检查 Read 状态与可展开的详情。
 - 验证应用设计 Skill 的结构化结果、两张图的切换、纵向和横向布局，以及样例流程的无重叠和连线避让。

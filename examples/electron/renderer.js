@@ -55,6 +55,14 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
   const messagesEl = document.getElementById('messages')
   const promptInput = document.getElementById('promptInput')
+  const chooseDocumentsBtn = document.getElementById('chooseDocumentsBtn')
+  const clearDocumentsBtn = document.getElementById('clearDocumentsBtn')
+  const documentDraft = document.getElementById('documentDraft')
+  const documentNames = document.getElementById('documentNames')
+  const documentParsing = document.getElementById('documentParsing')
+  let documentsEnabled = false
+  let selectingDocuments = false
+  let selectedDocuments = []
   const cancelBtn = document.getElementById('cancelBtn')
   const sendBtn = document.getElementById('sendBtn')
   const skillControls = document.getElementById('skillControls')
@@ -614,13 +622,15 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene, documentsEnabled: canAttach }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) window.appDiagram?.close()
     activeThinkingEnabled = thinkingEnabled === true
     if (instanceChanged && sessionState) thinkingCheckbox.checked = activeThinkingEnabled
     activeSessionId = sessionState?.sessionId ?? null
+    if (instanceChanged) selectedDocuments = []
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
+    documentsEnabled = Boolean(canAttach)
     lastSequence = sessionState?.sequence ?? 0
     activeUserId = userId ?? null
     activeScene = scene ?? 'assistant'
@@ -1393,7 +1403,13 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const sceneVisible = sessionReady && liveAccountSelected && !previewState
     const drawingActive = sceneVisible && activeScene === 'drawing'
     const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
-    sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
+    sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || selectingDocuments || Boolean(previewState)
+    chooseDocumentsBtn.hidden = !sceneVisible || !documentsEnabled
+    chooseDocumentsBtn.disabled = sendBtn.disabled
+    chooseDocumentsBtn.textContent = selectedDocuments.length ? '重选附件' : '添加 PDF 或 Word'
+    documentDraft.hidden = chooseDocumentsBtn.hidden || selectedDocuments.length === 0
+    documentNames.textContent = selectedDocuments.map(file => file.name).join('、')
+    documentParsing.disabled = clearDocumentsBtn.disabled = sendBtn.disabled
     drawingModeBadge.hidden = !drawingActive && !developmentActive
     drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
@@ -2051,17 +2067,56 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     userSelect.focus()
   }
 
+  chooseDocumentsBtn.onclick = async () => {
+    if (chooseDocumentsBtn.disabled) return
+    const instanceId = activeSessionInstanceId
+    selectingDocuments = true
+    updateControls()
+    try {
+      const documents = await window.agentChat.chooseDocuments()
+      if (documents && instanceId === activeSessionInstanceId) selectedDocuments = documents
+    } catch (err) {
+      if (instanceId === activeSessionInstanceId) setStatus(err.message || String(err), 'error')
+    } finally {
+      selectingDocuments = false
+      updateControls()
+    }
+  }
+  clearDocumentsBtn.onclick = async () => {
+    const documents = selectedDocuments
+    selectedDocuments = []
+    updateControls()
+    try {
+      await window.agentChat.clearDocuments(documents.map(file => file.id))
+    } catch (err) {
+      setStatus(err.message || String(err), 'error')
+    }
+  }
+
   async function doSend() {
     const text = promptInput.value.trim()
-    if (!text || sendBtn.disabled) return
+    if (sendBtn.disabled) return
+    if (!text) {
+      if (selectedDocuments.length) setStatus('请输入关于附件的问题', 'idle')
+      return
+    }
+    const attachments = selectedDocuments
+    const documentInput = attachments.length
+      ? { attachmentIds: attachments.map(file => file.id), documentParsing: documentParsing.value }
+      : {}
     const instanceId = activeSessionInstanceId
     const skill = activeScene !== 'drawing' && skillSelect.value
       ? { name: skillSelect.value, args: skillArgsInput.value || undefined } : undefined
     promptInput.value = ''
     running = true
+    if (attachments.length) setStatus('正在上传并解析文档…', 'idle')
     updateControls()
     try {
-      await window.agentChat.send({ text, skill })
+      await window.agentChat.send({ text, skill, ...documentInput })
+      if (instanceId === activeSessionInstanceId && attachments === selectedDocuments && attachments.length) {
+        selectedDocuments = []
+        updateControls()
+      }
       if (skill && instanceId === activeSessionInstanceId) {
         skillSelect.value = ''
         updateSkillSelection()
@@ -2070,6 +2125,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       if (instanceId !== activeSessionInstanceId) return
       running = false
       if (!promptInput.value) promptInput.value = text
+      if (attachments.length) setStatus(err.message || String(err), 'error')
       appendMessage(`send-err-${Date.now()}`, 'system', `发送失败: ${err.message || err}`)
       updateControls()
     }

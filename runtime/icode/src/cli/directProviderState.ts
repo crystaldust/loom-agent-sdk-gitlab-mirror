@@ -13,6 +13,7 @@ import {
   type ArtifactVerifyCandidateFile,
   type WireModelConfig,
 } from '../../../../src/protocol/v1.js'
+import { getDocumentProviderScope } from '../../../../src/providerRequestPolicy.js'
 import type { ScannedSkillEntry } from '../../../../src/skillsStore.js'
 import { getWindowsLocalPathIssue } from '../../../../src/windowsLocalPath.js'
 import type { DomainKnowledgeMode } from './domainKnowledge.js'
@@ -59,6 +60,7 @@ export interface DirectProviderThreadState {
   journalPersistenceFailed?: boolean
   allowedTools?: Set<string>
   modelConfig?: DirectProviderModelConfig
+  documentProviderScope?: string
   emit?: (event: Record<string, unknown>) => void
   unresolvedSubmitError?: string
   turnFatalError?: { code?: string; message?: string }
@@ -138,6 +140,7 @@ export function setDirectProviderThreadState(state: {
   validateSubmittedResultEnabled?: boolean
   allowedTools?: string[]
   modelConfig?: DirectProviderModelConfig
+  documentProviderScope?: string
   emit?: (event: Record<string, unknown>) => void
 }): DirectProviderThreadState {
   const realWorkspaceRoot = safeRealpath(state.workspaceRoot)
@@ -188,6 +191,9 @@ export function setDirectProviderThreadState(state: {
     sdkPaths,
     allowedTools: state.allowedTools ? new Set(state.allowedTools) : undefined,
     modelConfig: state.modelConfig,
+    documentProviderScope: state.documentProviderScope ?? (state.modelConfig
+      ? getDocumentProviderScope(state.modelConfig, state.sessionId ?? state.threadId)
+      : undefined),
     emit: state.emit,
   }
   threadStates.set(state.threadId, entry)

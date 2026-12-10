@@ -11,7 +11,7 @@ import {
   isAutoCompactEnabled,
   type AutoCompactTrackingState,
 } from './services/compact/autoCompact.js'
-import { buildPostCompactMessages } from './services/compact/compact.js'
+import { buildPostCompactMessages, preserveActiveDocumentTurn } from './services/compact/compact.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -308,6 +308,7 @@ function isWithheldStreamRepetition(
 
 export type QueryParams = {
   messages: Message[]
+  activeDocumentPromptUuid?: string
   systemPrompt: SystemPrompt
   userContext: { [k: string]: string }
   turnUserContext?: { [k: string]: string }
@@ -724,7 +725,9 @@ async function* queryLoop(
         consecutiveFailures: 0,
       }
 
-      const postCompactMessages = buildPostCompactMessages(compactionResult)
+      const postCompactMessages = buildPostCompactMessages(
+        preserveActiveDocumentTurn(compactionResult, messagesForQuery, params.activeDocumentPromptUuid),
+      )
 
       for (const message of postCompactMessages) {
         yield message
@@ -1509,7 +1512,9 @@ async function* queryLoop(
             )
           }
 
-          const postCompactMessages = buildPostCompactMessages(compacted)
+          const postCompactMessages = buildPostCompactMessages(
+            preserveActiveDocumentTurn(compacted, messagesForQuery, params.activeDocumentPromptUuid),
+          )
           for (const msg of postCompactMessages) {
             yield msg
           }

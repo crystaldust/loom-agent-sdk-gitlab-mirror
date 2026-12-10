@@ -347,6 +347,27 @@ export function buildPostCompactMessages(result: CompactionResult): Message[] {
   })
 }
 
+/** Keeps the active document prompt and any tool exchanges after it available for generation. */
+export function preserveActiveDocumentTurn(
+  result: CompactionResult,
+  messages: readonly Message[],
+  documentPromptUuid?: string,
+): CompactionResult {
+  if (!documentPromptUuid) return result
+  const activeIndex = messages.findIndex(message => message.uuid === documentPromptUuid)
+  if (activeIndex < 0) return result
+  const suffix = messages.slice(activeIndex)
+  const suffixIds = new Set(suffix.map(message => message.uuid))
+  const preceding = result.messagesToKeep?.filter(message => !suffixIds.has(message.uuid)) ?? []
+  const messagesToKeep = [...preceding, ...suffix]
+  const anchor = result.summaryMessages.at(-1)?.uuid ?? result.boundaryMarker.uuid
+  return {
+    ...result,
+    boundaryMarker: annotateBoundaryWithPreservedSegment(result.boundaryMarker, anchor, messagesToKeep),
+    messagesToKeep,
+  }
+}
+
 /**
  * Annotate a compact boundary with relink metadata for messagesToKeep.
  * Preserved messages keep their original parentUuids on disk (dedup-skipped);

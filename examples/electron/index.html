@@ -1037,6 +1037,11 @@
       transition: border-color 0.15s, box-shadow 0.15s;
     }
 
+    .document-draft {
+      margin: 0 0 8px;
+      overflow-wrap: anywhere;
+    }
+    .document-draft label { margin-inline-end: 8px; }
     .composer-box:focus-within {
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
@@ -1218,9 +1223,20 @@
           <input id="skillArgsInput" type="text" aria-label="技能参数" placeholder="技能参数（可选）" hidden />
           <p id="activeSkillStatus" class="skill-feedback" role="status"></p>
         </div>
+        <div id="documentDraft" class="document-draft" hidden>
+          <p id="documentNames" role="status"></p>
+          <label for="documentParsing">文档解析</label>
+          <select id="documentParsing">
+            <option value="text_recognition">提取正文</option>
+            <option value="rich_layout_recognition">提取正文和插图</option>
+          </select>
+          <button id="clearDocumentsBtn" class="btn-secondary btn-sm" type="button">移除附件</button>
+          <p class="skill-feedback">发送时上传至 DeepSeek，文件保留 30 天。</p>
+        </div>
         <div class="composer-box">
           <textarea id="promptInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行..."></textarea>
           <div class="composer-actions">
+            <button id="chooseDocumentsBtn" class="btn-secondary btn-sm" type="button" hidden>添加 PDF 或 Word</button>
             <button id="cancelBtn" class="btn-danger-ghost btn-sm" disabled>停止</button>
             <button id="sendBtn" class="btn-primary btn-sm" disabled>发送</button>
           </div>

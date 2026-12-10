@@ -248,6 +248,115 @@ afterEach(() => {
 })
 
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
+  it('sends DeepSeek file document references in the current, follow-up and resumed requests', async () => {
+    const root = realpathSync(makeTempDir('e2e-document-attachments-'))
+    const workspaceRoot = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workspaceRoot)
+    mkdirSync(homeDir)
+    const requests: Array<{ beta: string | undefined; messages: unknown }> = []
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req)
+      requests.push({ beta: req.headers['anthropic-beta'] as string | undefined, messages: body.messages })
+      sendAnthropicSseText(res, 'Document reply')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const options = {
+      workspaceRoot,
+      sessionId: 'document-test',
+      onEvent: () => {},
+      persistence: 'create_or_resume' as const,
+      model: {
+        protocol: 'anthropic-messages' as const, model: 'deepseek-flash', apiKey: 'fixture-key',
+        baseUrl: `http://127.0.0.1:${port}/anthropic`, maxContextTokens: 1_024_000, maxOutputTokens: 8192,
+      },
+    }
+    const dependencies = { homeDir, runtimePath: HOST_RUNTIME }
+    const ids = ['file-api-pdf_fixture', 'file-api-docx_fixture']
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create(options, dependencies)
+      expect(await session.run({ text: 'Plain request' })).toMatchObject({ status: 'completed' })
+      await expect(session.run({ text: 'Invalid duplicate', documentFileIds: [ids[0]!, ids[0]!] }))
+        .rejects.toMatchObject({ code: 'invalid_config' })
+      expect(await session.run({
+        text: 'Compare attached files', documentFileIds: ids,
+        documentFileExpirations: { [ids[0]!]: Date.now() + 86_400_000 },
+      })).toMatchObject({ status: 'completed' })
+      expect(await session.run({ text: 'Check again' })).toMatchObject({ status: 'completed' })
+      await session.dispose()
+      session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+      expect(await session.run({ text: 'Check after reopening' })).toMatchObject({ status: 'completed' })
+      expect(requests).toHaveLength(4)
+      expect(requests[0]?.beta ?? '').not.toContain('files-api-2025-04-14')
+      for (const request of requests.slice(1)) {
+        expect(request.beta?.split(',')).toContain('files-api-2025-04-14')
+        expect(JSON.stringify(request.messages)).not.toMatch(/loomExpiresAt|loomDocumentProviderScope/)
+        expect(request.messages).toContainEqual(expect.objectContaining({
+          role: 'user',
+          content: expect.arrayContaining(ids.map(file_id => expect.objectContaining({
+            type: 'document', source: { type: 'file', file_id },
+          }))),
+        }))
+      }
+      await session.dispose()
+      for (const change of [
+        { model: 'deepseek-v4-pro' },
+        { apiKey: 'other-model-account' },
+        { baseUrl: `http://127.0.0.1:${port}/other-provider` },
+      ]) {
+        session = await SessionOwner.create({
+          ...options, persistence: 'resume_only', model: { ...options.model, ...change },
+        }, dependencies)
+        expect(await session.run({ text: 'Continue with another model configuration' })).toMatchObject({ status: 'completed' })
+        const request = requests.at(-1)!
+        const messages = JSON.stringify(request.messages)
+        for (const id of ids) expect(messages).not.toContain(id)
+        expect(messages).toContain('模型配置已变更')
+        expect(request.beta ?? '').not.toContain('files-api-2025-04-14')
+        await session.dispose()
+      }
+      session = await SessionOwner.create({ ...options, persistence: 'resume_only' }, dependencies)
+      expect(await session.run({ text: 'Continue with the original model configuration' })).toMatchObject({ status: 'completed' })
+      for (const id of ids) expect(JSON.stringify(requests.at(-1)?.messages)).toContain(id)
+      const newIds = Array.from({ length: 20 }, (_, index) => `file-api-new_${index}`)
+      expect(await session.run({ text: 'Use latest attachments', documentFileIds: newIds })).toMatchObject({ status: 'completed' })
+      const latest = JSON.stringify(requests.at(-1)?.messages)
+      for (const id of ids) expect(latest).not.toContain(id)
+      expect(latest).toContain('附件已超出')
+      const expired = 'file-api-expired'
+      expect(await session.run({
+        text: 'Continue with expired history', documentFileIds: [expired],
+        documentFileExpirations: { [expired]: Date.now() - 1000 },
+      })).toMatchObject({ status: 'completed' })
+      const afterExpiry = JSON.stringify(requests.at(-1)?.messages)
+      expect(afterExpiry).not.toContain(expired)
+      expect(afterExpiry).toContain('附件已过期')
+      for (const id of newIds) expect(afterExpiry).toContain(id)
+      await session.dispose()
+      const compactEvents: AgentEvent[] = []
+      session = await SessionOwner.create({
+        ...options,
+        onEvent: event => compactEvents.push(event),
+        persistence: 'resume_only',
+        model: { ...options.model, maxContextTokens: 64_000 },
+      }, dependencies)
+      const activeFiles = newIds.map(id => id + '_current')
+      expect(await session.run({
+        text: 'Analyze the current batch after compaction', documentFileIds: activeFiles,
+      })).toMatchObject({ status: 'completed' })
+      expect(compactEvents).toContainEqual(expect.objectContaining({ type: 'context.compaction', phase: 'completed' }))
+      const finalRequest = JSON.stringify(requests.at(-1)?.messages)
+      expect(finalRequest).toContain('Analyze the current batch after compaction')
+      for (const id of activeFiles) expect(finalRequest).toContain(id)
+    } finally {
+      await session?.dispose()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
   it.each([
     ['assistant', '常驻助手'],
     ['drawing', '业务项目绘图'],
