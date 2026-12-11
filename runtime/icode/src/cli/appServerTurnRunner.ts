@@ -2,6 +2,9 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs
 import { ask } from '../QueryEngine.js'
 import type { SessionChangesService } from '../services/sessionChanges/types.js'
 import { resizeInboundImages } from './inboundImageResize.js'
+import { requestSdkAttachment, restoreSdkAttachmentMedia, serializeSdkAttachmentMedia } from './sdkAttachmentAccess.js'
+import { MAX_ATTACHMENT_RESPONSE_BYTES } from '../../../../src/attachmentProtocol.js'
+import type { AttachmentDescriptor } from '../../../../src/types.js'
 import { assertValidContextForRecovery, loadThreadRecovery, saveThreadRecovery } from './threadRecovery.js'
 import {
   clearMultimodalStateForThread,
@@ -474,7 +477,7 @@ export interface ProductionTurnRunner {
     threadId: string,
     options: OpenJournalOptions,
   ) => Promise<{ logId: string; restored: boolean; restoredMessageCount: number; journalFile: string; artifactsDir: string }>
-  beginTurnPersistence: (threadId: string, runId: string, text: string) => { logId: string } | undefined
+  beginTurnPersistence: (threadId: string, runId: string, text: string, attachments?: AttachmentDescriptor[]) => { logId: string } | undefined
   recordAssistantMessage: (threadId: string, runId: string, messageId: string, text: string) => { ok: boolean; error?: string }
   finalizeTurnPersistence: (
     threadId: string,
@@ -714,7 +717,7 @@ export function createProductionTurnRunner(
     }
   }
 
-  const beginTurnPersistence = (threadId: string, runId: string, text: string): { logId: string } | undefined => {
+  const beginTurnPersistence = (threadId: string, runId: string, text: string, attachments?: AttachmentDescriptor[]): { logId: string } | undefined => {
     const session = getSession(threadId)
     if (!session.journalWriter) return undefined
     if (session.journalPersistenceFailed) {
@@ -722,7 +725,7 @@ export function createProductionTurnRunner(
     }
     resetPendingUserInputOffloads(threadId)
     try {
-      session.journalWriter.appendTurnStarted({ runId, text })
+      session.journalWriter.appendTurnStarted({ runId, text, attachments })
       return { logId: session.logId! }
     } catch (err) {
       session.journalPersistenceFailed = true
@@ -774,7 +777,7 @@ export function createProductionTurnRunner(
 
     if (!session.journalWriter) {
       if (isDirectProviderMode() && working && input.status === 'completed') {
-        session.mutableMessages = working.messages.filter((m) => m.type !== 'progress')
+        session.mutableMessages = serializeSdkAttachmentMedia(working.messages.filter((m) => m.type !== 'progress'))
         session.readFileState = working.readFileState
       }
       return {}
@@ -791,7 +794,9 @@ export function createProductionTurnRunner(
     if (input.status === 'completed') {
       try {
         await flushPendingUserInputOffloads(threadId)
-        const cleanMessages = (working?.messages ?? session.mutableMessages).filter((m) => m.type !== 'progress')
+        const cleanMessages = serializeSdkAttachmentMedia(
+          (working?.messages ?? session.mutableMessages).filter((m) => m.type !== 'progress'),
+        )
         session.journalWriter.commitCompletedTurn({
           runId: input.runId,
           messages: cleanMessages,
@@ -924,7 +929,7 @@ export function createProductionTurnRunner(
   }
 
   const runTurnForThread: TurnRunner = async function* ({
-    threadId, text, images, messageId, skill, skillArgs, abortController, interruptedTurnContext,
+    threadId, text, images, attachments, messageId, skill, skillArgs, abortController, interruptedTurnContext,
   }) {
     // dispatch loop 已 runInThread({threadId}) 包裹本调用 → 内核 accessor（getCwdState 等）路由到本 thread State。
     // LOOM PATCH (multimodal): turn 起点发一帧能力快照（spec 2026-08-04 §5 投递机制）——
@@ -996,6 +1001,20 @@ export function createProductionTurnRunner(
     // 兜底 resize（LOOM PATCH）：客户端（webview/loomx）已压缩到 1MB base64 目标，这里只兜
     // 「宿主漏接压缩」的图——超预算才触发 sharp，常见路径零开销；fail-open 见 inboundImageResize.ts。
     const resizedImages = await resizeInboundImages(images)
+    const attachmentImages: { mediaType: string; data: string }[] = []
+    let attachmentBytes = 0
+    for (const attachment of attachments ?? []) {
+      if (!attachment.mediaType.startsWith('image/')) continue
+      if (getDirectProviderThreadState(threadId)?.modelConfig?.inputCapabilities?.images !== true) {
+        throw new Error('Model image input is not enabled for this session')
+      }
+      for (const part of await requestSdkAttachment(attachment.id, {}, abortController.signal)) {
+        if (part.type !== 'image') throw new Error('Expected a validated image attachment')
+        attachmentBytes += Buffer.byteLength(part.data)
+        if (attachmentBytes > MAX_ATTACHMENT_RESPONSE_BYTES) throw new Error('Images exceed the request budget')
+        attachmentImages.push(part)
+      }
+    }
 
     // 每条新用户任务首次模型请求前扫描并加载行业资料目录（不依赖启动缓存）
     let domainKnowledgeAppendPrompt: string | undefined
@@ -1130,7 +1149,10 @@ export function createProductionTurnRunner(
       return
     }
 
-    const effectiveText = [explicitSkillContextPrefix, text]
+    const inventory = attachments?.length
+      ? 'SDK attachments: ' + JSON.stringify(attachments).replace(/@/g, '\\u0040') + '\nUse Read with attachment_id to inspect a document.'
+      : undefined
+    const effectiveText = [explicitSkillContextPrefix, text, inventory]
       .filter((part): part is string => Boolean(part))
       .join('\n\n')
 
@@ -1153,7 +1175,7 @@ export function createProductionTurnRunner(
     try {
     for await (const message of ask({
       commands: commandsWithMcp,
-      prompt: buildPrompt(effectiveText, resizedImages),
+      prompt: buildPrompt(effectiveText, attachmentImages.length ? [...(resizedImages ?? []), ...attachmentImages] : resizedImages),
       promptUuid: messageId as import('crypto').UUID | undefined,
       interruptedTurnContext,
       cwd,
@@ -1688,19 +1710,20 @@ export function createProductionTurnRunner(
   //（generator .return() 也走 finally），任一路径漏减都会让旧池永不回收（退化成改前的泄漏）。
   const runTurn: TurnRunner = async function* (params) {
     const session = getSession(params.threadId)
+    const dpState = getDirectProviderThreadState(params.threadId)
     const useWorkingCopy = isDirectProviderMode()
     if (useWorkingCopy) {
       session.activeWorking = {
         messages: structuredClone(session.mutableMessages),
         readFileState: cloneFileStateCache(session.readFileState),
       }
+      await restoreSdkAttachmentMedia(session.activeWorking.messages, params.abortController.signal, dpState?.modelConfig?.inputCapabilities)
     }
     const priorAssistantUuids = new Set(
       (session.activeWorking?.messages ?? session.mutableMessages)
         .filter((item) => item.type === 'assistant')
         .map((item) => item.uuid),
     )
-    const dpState = getDirectProviderThreadState(params.threadId)
     if (dpState) {
       dpState.unresolvedSubmitError = undefined
       dpState.turnFatalError = undefined

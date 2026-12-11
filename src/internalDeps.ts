@@ -5,10 +5,12 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { AgentSdkError } from './errors.js'
 import type { WorkspaceBindingInput, WorkspaceHistoryBinding } from './protocol/workspaceScope.js'
 import type { ArtifactVerifyCandidateFile } from './protocol/v1.js'
+import type { AttachmentReadReply, AttachmentReadRequest } from './attachmentProtocol.js'
 import type { AgentErrorCode } from './types.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
 
 export interface InternalSdkDeps {
+  readAttachment?: (request: AttachmentReadRequest, signal: AbortSignal) => Promise<AttachmentReadReply>
   homeDir?: string
   loomRootDir?: string
   runtimePath?: string
@@ -18,6 +20,7 @@ export interface InternalSdkDeps {
   streamBashOutput?: boolean
   workspaceBinding?: WorkspaceBindingInput
   historyWorkspaceBinding?: WorkspaceHistoryBinding
+  expectedLogId?: string | null
   verifySubmittedFiles?: (
     files: ArtifactVerifyCandidateFile[],
   ) => Promise<{ ok: true } | { ok: false; error: string }>

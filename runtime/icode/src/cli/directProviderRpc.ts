@@ -19,6 +19,7 @@ import {
   APP_SERVER_METHODS,
   APP_SERVER_PROTOCOL_VERSION,
   ArtifactVerifyRespondParamsSchema,
+  AttachmentReadRespondParamsSchema,
   InitializeParamsSchema,
   JsonRpcRequestSchema,
   PermissionRespondParamsSchema,
@@ -38,6 +39,7 @@ const PARAM_SCHEMAS = {
   [APP_SERVER_METHODS.turnInterrupt]: TurnInterruptParamsSchema,
   [APP_SERVER_METHODS.permissionRespond]: PermissionRespondParamsSchema,
   [APP_SERVER_METHODS.artifactVerifyRespond]: ArtifactVerifyRespondParamsSchema,
+  [APP_SERVER_METHODS.attachmentReadRespond]: AttachmentReadRespondParamsSchema,
   [APP_SERVER_METHODS.sessionDelete]: SessionDeleteParamsSchema,
 } as const
 

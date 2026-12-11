@@ -1025,6 +1025,27 @@
       border-top: 1px solid var(--border);
     }
 
+    .attachment-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+    .attachment-list[hidden] { display: none; }
+    .attachment-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      min-width: 0;
+      padding: 3px 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-wrap: anywhere;
+      font-size: 12px;
+    }
+    #attachmentDraft { margin-bottom: 8px; }
+    .msg > .attachment-list { margin-top: 6px; }
     .composer-box {
       display: flex;
       align-items: flex-end;
@@ -1178,6 +1199,14 @@
             启用模型思考
           </label>
           <p id="thinkingHint" class="skill-feedback">适用于支持 DeepSeek 思考协议的模型端点，下次启动或继续会话时生效。</p>
+          <label class="checkbox-label">
+            <input id="imageInputCheckbox" type="checkbox" />
+            模型支持图片输入
+          </label>
+          <label class="checkbox-label">
+            <input id="nativePdfCheckbox" type="checkbox" />
+            允许发送原始 PDF
+          </label>
           <label class="field">领域知识目录<input id="dkInput" type="text" placeholder="留空使用默认平台知识" /></label>
           <div class="skill-settings">
             <label class="field">只读技能目录（可选）
@@ -1218,9 +1247,11 @@
           <input id="skillArgsInput" type="text" aria-label="技能参数" placeholder="技能参数（可选）" hidden />
           <p id="activeSkillStatus" class="skill-feedback" role="status"></p>
         </div>
+        <div id="attachmentDraft" class="attachment-list" aria-label="待发送附件" hidden></div>
         <div class="composer-box">
           <textarea id="promptInput" placeholder="输入消息，Enter 发送，Shift+Enter 换行..."></textarea>
           <div class="composer-actions">
+            <button id="attachBtn" class="btn-sm" type="button" disabled title="添加图片、PDF 或 Word（.docx）">添加附件</button>
             <button id="cancelBtn" class="btn-danger-ghost btn-sm" disabled>停止</button>
             <button id="sendBtn" class="btn-primary btn-sm" disabled>发送</button>
           </div>

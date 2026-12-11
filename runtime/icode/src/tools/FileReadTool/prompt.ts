@@ -1,5 +1,4 @@
 import { LOOM_PRODUCT_NAME } from '../../constants/product.js'
-import { isPDFSupported } from '../../utils/pdfUtils.js'
 import { BASH_TOOL_NAME } from '../BashTool/toolName.js'
 
 // Use a string constant for tool names to avoid circular dependencies
@@ -10,7 +9,7 @@ export const FILE_UNCHANGED_STUB =
 
 export const MAX_LINES_TO_READ = 2000
 
-export const DESCRIPTION = 'Read a file from the local filesystem.'
+export const DESCRIPTION = 'Read an authorized local file or an attachment in the current session.'
 
 export const LINE_FORMAT_INSTRUCTION =
   '- Results are returned using cat -n format, with line numbers starting at 1'
@@ -30,19 +29,16 @@ export function renderPromptTemplate(
   maxSizeInstruction: string,
   offsetInstruction: string,
 ): string {
-  return `Reads a file from the local filesystem. You can access any file directly by using this tool.
-Assume this tool is able to read all files on the machine. If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.
+  return `Reads a permitted local file or a session attachment. An unavailable or unauthorized input returns an error.
 
 Usage:
-- The file_path parameter must be an absolute path, not a relative path
+- Supply an absolute file_path or an attachment_id provided with this conversation. Use exactly one.
 - By default, it reads up to ${MAX_LINES_TO_READ} lines starting from the beginning of the file${maxSizeInstruction}
 ${offsetInstruction}
 ${lineFormat}
-- This tool allows ${LOOM_PRODUCT_NAME} to read images (eg PNG, JPG, etc). When reading an image file the contents are presented visually as ${LOOM_PRODUCT_NAME} is a multimodal LLM.${
-    isPDFSupported()
-      ? '\n- This tool can read PDF files (.pdf). For large PDFs (more than 10 pages), you MUST provide the pages parameter to read specific page ranges (e.g., pages: "1-5"). Reading a large PDF without the pages parameter will fail. Maximum 20 pages per request.'
-      : ''
-  }
+- This tool allows ${LOOM_PRODUCT_NAME} to read images when the model supports image input.
+- For a local PDF text read, use pdf_mode: "text" and pages, e.g. "1-5", up to 20 pages per request. To continue within one page, specify that page with offset and limit. For scanned pages use pages with pdf_mode: "image" when image input is enabled.
+- This tool reads DOCX body paragraphs and tables as local text. Use offset and limit for logical lines; a table row is one line. Images appear as numbered placeholders. To inspect an image, read the same file_path or attachment_id with docx_image set to the indicated number.
 - This tool can read Jupyter notebooks (.ipynb files) and returns all cells with their outputs, combining code, text, and visualizations.
 - This tool can only read files, not directories. To read a directory, use an ls command via the ${BASH_TOOL_NAME} tool.
 - You will regularly be asked to read screenshots. If the user provides a path to a screenshot, ALWAYS use this tool to view the file at the path. This tool will work with all temporary file paths.

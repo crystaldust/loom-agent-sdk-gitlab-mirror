@@ -7,6 +7,8 @@ export type {
   AgentSession,
   AgentSessionManager,
   ArtifactFileRef,
+  AttachmentDescriptor,
+  AttachmentInput,
   CompactionPhase,
   CompactionReason,
   CompactionSummary,

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -28,6 +28,7 @@ import { SessionOwner } from '../../src/sessionOwner.js'
 
 const require = createRequire(import.meta.url)
 const exampleDir = join(process.cwd(), 'examples', 'electron')
+const pinnedContainerId = 'a'.repeat(64)
 const mainScript = ts.transpileModule(readFileSync(join(exampleDir, 'main.ts'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText
@@ -90,6 +91,7 @@ async function fixture(
   const listSkills = vi.fn(async (_options: unknown): Promise<SkillsStatus> => ({
     status: 'loaded', directories: [], skills: [], warnings: [], totalSkills: 0, truncated: false,
   }))
+  const pinDockerTarget = vi.fn(async (target: { containerId: string }) => ({ ...target, containerId: pinnedContainerId }))
   const startupExit = Symbol('startup exit')
   const logError = vi.fn()
   const historyPage: { turns: PersistedTurn[]; nextCursor: string | null } = {
@@ -174,6 +176,7 @@ async function fixture(
           },
         }
       : name === './settings' ? settings
+      : name === './document-smoke' ? { checkDocumentUpload: async () => {}, documentSmokeReply: () => undefined }
       : name === './skills-smoke' ? { checkSkillsDemo: async () => {} }
       : name === './app-design' ? appDesign
       : name === './project-design' ? projectDesign
@@ -196,7 +199,7 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
-      : name === './docker-profile' ? { hardwareWorkspaceBinding, readDockerProfile }
+      : name === './docker-profile' ? { hardwareWorkspaceBinding, pinDockerTarget, readDockerProfile }
       : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
@@ -216,7 +219,7 @@ async function fixture(
       },
     },
     __dirname: exampleDistDir,
-    console: { ...console, error: logError }, AbortController, Buffer, Error, setTimeout, clearTimeout,
+    console: { ...console, error: logError }, AbortController, AbortSignal, Buffer, Error, setTimeout, clearTimeout,
   }
   const cleanup = () => {
     create.mockRestore()
@@ -253,6 +256,108 @@ async function fixture(
     cleanup,
   }
 }
+
+it('sends only attachments selected in the active session, retaining the batch after a rejected send', async () => {
+  const send = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ runId: 'attachment-run' })
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+    send, dispose: async () => {},
+  }))
+  try {
+    await f.configure('fixture', { inputCapabilities: { images: true, nativePdf: false } })
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({
+      model: expect.objectContaining({ inputCapabilities: { images: true, nativePdf: false } }),
+    }))
+    const report = join(f.dir, '中文 #1.pdf')
+    const logo = join(f.dir, 'diagram.png')
+    const ignored = join(f.dir, 'removed.docx')
+    const choose = f.handlers.get('agent:selectAttachments')!
+    const remove = f.handlers.get('agent:removeAttachment')!
+    const submit = (ids: string[]) => f.handlers.get('agent:send')!(f.trustedEvent, { text: '核对条款' }, ids)
+    await expect(choose(f.trustedEvent, 'another-instance')).rejects.toThrow('会话已变化')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [report, logo, ignored] })
+    const drafts = await choose(f.trustedEvent, 'instance')
+    expect(drafts).toEqual([report, logo, ignored].map(path => ({ id: expect.any(String), name: basename(path) })))
+    expect(f.showProjectDialog.mock.lastCall?.[1]).toMatchObject({
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ extensions: expect.arrayContaining(['pdf', 'docx', 'png']) }],
+    })
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(choose(f.trustedEvent, 'instance')).resolves.toEqual([])
+    await remove(f.trustedEvent, drafts[2].id)
+    await expect(f.handlers.get('agent:send')!(f.trustedEvent, {
+      text: '核对条款', attachments: [{ kind: 'file', path: ignored }],
+    })).rejects.toThrow('Invalid run input')
+    await expect(submit([drafts[2].id])).rejects.toThrow('附件选择已失效')
+    await expect(submit([report])).rejects.toThrow('附件选择已失效')
+    await expect(submit([drafts[0].id, drafts[0].id])).rejects.toThrow('附件选择无效')
+    const selected = drafts.slice(0, 2).map((item: { id: string }) => item.id)
+    await expect(submit(selected)).rejects.toThrow('busy')
+    expect((await f.bootstrap()).attachmentDrafts).toEqual(drafts.slice(0, 2))
+    await expect(submit(selected)).resolves.toEqual({ runId: 'attachment-run' })
+    expect(send).toHaveBeenLastCalledWith({
+      text: '核对条款',
+      skill: undefined,
+      attachments: [report, logo].map(path => ({ kind: 'file', path, name: basename(path) })),
+    })
+    expect(readdirSync(join(f.dir, 'workspace'))).toEqual([])
+    expect((await f.bootstrap()).attachmentDrafts).toEqual([])
+    await expect(submit(selected)).rejects.toThrow('附件选择已失效')
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('delegates cancellation during attachment admission to the SDK and leaves the selections for retry', async () => {
+  let rejectSend!: (err: Error) => void
+  const send = vi.fn().mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSend = reject }))
+    .mockResolvedValue({ runId: 'retried-run' })
+  const cancel = vi.fn(async () => {
+    rejectSend(new Error('Cancelled during preparation'))
+    return { confirmed: true }
+  })
+  const f = await fixture(async () => ({
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+    send, cancel, dispose: async () => {},
+  }))
+  try {
+    await f.configure('fixture')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [join(f.dir, '验收.docx')] })
+    const [draft] = await f.handlers.get('agent:selectAttachments')!(f.trustedEvent, 'instance')
+    const submit = () => f.handlers.get('agent:send')!(f.trustedEvent, '核对', [draft.id])
+    const pending = submit()
+    expect(await f.handlers.get('agent:cancel')!(f.trustedEvent)).toEqual({ confirmed: true })
+    await expect(pending).rejects.toThrow('Cancelled during preparation')
+    expect(cancel).toHaveBeenCalledOnce()
+    await expect(submit()).resolves.toEqual({ runId: 'retried-run' })
+  } finally {
+    f.cleanup()
+  }
+})
+
+it('rejects a native selection that returns after its session was replaced', async () => {
+  let nextInstance = 'original'
+  const f = await fixture(async () => {
+    const instance = nextInstance
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: instance }),
+      dispose: async () => {},
+    }
+  })
+  let finishPicker!: (result: { canceled: boolean; filePaths: string[] }) => void
+  try {
+    await f.configure('fixture')
+    f.showProjectDialog.mockImplementationOnce(() => new Promise(resolve => { finishPicker = resolve }))
+    const choosing = f.handlers.get('agent:selectAttachments')!(f.trustedEvent, 'original')
+    nextInstance = 'replacement'
+    await f.configure('fixture', { userId: 'different-user' })
+    finishPicker({ canceled: false, filePaths: [join(f.dir, 'old.pdf')] })
+    await expect(choosing).rejects.toThrow('会话已变化')
+    expect((await f.bootstrap()).attachmentDrafts).toEqual([])
+  } finally {
+    f.cleanup()
+  }
+})
 
 describe('Electron Docker startup failure', () => {
   it.each([
@@ -322,11 +427,11 @@ it.each([
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',
     })
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: pinnedContainerId }),
       domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs,
     }))
     expect(f.listSkills).toHaveBeenCalledWith(expect.objectContaining({
-      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: expect.objectContaining({ containerId: 'tb3-demo' }),
+      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: create.mock.calls[0]![0].executionTarget,
     }))
   } finally {
     create.mockRestore()
@@ -1343,7 +1448,7 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
       workspaceRoot: '/ros2_ws',
       outputDir: '/ros2_ws/delivery',
-      executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'tb3-demo' }),
+      executionTarget: expect.objectContaining({ kind: 'docker', containerId: pinnedContainerId }),
       instructions: expect.stringContaining('当前场景为开发模组技能'),
       model: expect.objectContaining({ requestTimeoutMs: 120_000 }),
     }))

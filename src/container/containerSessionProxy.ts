@@ -1,5 +1,8 @@
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { AttachmentStore } from '../attachmentStore.js'
+import { readAttachmentSnapshot } from '../attachmentReader.js'
+import { MAX_CONCURRENT_ATTACHMENT_READS, MAX_NATIVE_PDF_ATTACHMENT_BYTES, NATIVE_PDF_HOST_REFERENCE, SDK_ATTACHMENT_CAPABILITY, type AttachmentReadReply } from '../attachmentProtocol.js'
 import { posix } from 'node:path'
 import { emitStartupProgress, throwIfStartupAborted } from '../appServerClient.js'
 import { normalizeBaseUrl } from '../env.js'
@@ -15,11 +18,14 @@ import { hasExited, waitForExit } from '../processTree.js'
 import {
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
+  BridgeAttachmentStatusResultSchema,
   BridgeContainerToHostFrameSchema,
+  BridgeHistoryAttachmentIdentityResultSchema,
   BridgeInitializeResultSchema,
   BridgeWorkspaceCheckResultSchema,
   DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
   type BridgeArtifactVerifyReqFrame,
+  type BridgeAttachmentReadReqFrame,
   type BridgeResponseFrame,
 } from '../protocol/bridgeV1.js'
 import {
@@ -39,6 +45,7 @@ import { SessionStartupCleanupError } from '../sessionOwner.js'
 import {
   hasPersistedSessionState,
   inspectLatestJournalRunBySessionId,
+  inspectJournalRunForRecovery,
   listPersistedSessions,
   readAccountSessionMessages,
   readSessionMessages,
@@ -98,8 +105,14 @@ interface PendingBridgeRpc {
   reject: (err: Error) => void
 }
 
+class BridgeReplyError extends AgentSdkError {}
+
 interface InFlightHostRun {
   runId?: string
+  preparedRunId?: string
+  preparingAttachments?: boolean
+  attachmentController?: AbortController
+  attachmentPreparation?: Promise<unknown>
   accumulatedText: string
   resolveAdmission: (val: { runId: string }) => void
   rejectAdmission: (err: Error) => void
@@ -115,15 +128,14 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
 const activeContainerPersistedLeases = new Set<string>()
 const activeContainerDeleteLeases = new Set<string>()
 
-function makeContainerLeaseKey(
-  verified: VerifiedDockerTarget,
-  accountKey: string | undefined,
-  sessionId: string,
-): string {
-  const scope = verified.realHostStateDir
+function containerStateKey(verified: VerifiedDockerTarget): string {
+  return verified.realHostStateDir
     ? `hostState:${normalizePathKey(verified.realHostStateDir)}`
     : `container:${verified.lockedContainerId}:${verified.stateHomeDir}`
-  return `${scope}\0${accountKey ?? ''}\0${sessionId}`
+}
+
+function makeContainerLeaseKey(verified: VerifiedDockerTarget, accountKey: string | undefined, sessionId: string): string {
+  return `${containerStateKey(verified)}\0${accountKey ?? ''}\0${sessionId}`
 }
 
 function validateSignal(signal: AbortSignal | undefined, label: string): void {
@@ -237,7 +249,7 @@ function buildBridgeExecEnv(verified: VerifiedDockerTarget): Record<string, stri
   }
 }
 
-function parseBridgeInitialization(raw: unknown): void {
+function parseBridgeInitialization(raw: unknown): readonly string[] {
   const parsed = BridgeInitializeResultSchema.safeParse(raw)
   if (!parsed.success) {
     throw new AgentSdkError('protocol_mismatch', `Invalid bridge/initialize response: ${parsed.error.message}`)
@@ -248,6 +260,7 @@ function parseBridgeInitialization(raw: unknown): void {
       `Container bridge version (${parsed.data.sdkVersion}) does not match host SDK (${SDK_VERSION})`,
     )
   }
+  return parsed.data.capabilities
 }
 
 function verifiedWorkspaceBinding(target: VerifiedDockerTarget): WorkspaceHistoryBinding {
@@ -286,6 +299,8 @@ export class ContainerSessionProxy implements AgentSession {
   private transportDisconnected = false
   private stderrTail = ''
   private leaseReleased = false
+  private snapshotStore?: AttachmentStore
+  private readonly attachmentReads = new Map<string, AbortController>()
 
   private constructor(
     sessionId: string,
@@ -299,6 +314,8 @@ export class ContainerSessionProxy implements AgentSession {
     private readonly writer: PriorityNdjsonWriter,
     private readonly llmProxy: HostLlmProxy | null,
     private readonly hostPlatform: NodeJS.Platform,
+    private readonly supportsAttachments: boolean,
+    private readonly attachmentLogId?: string,
   ) {
     this.sessionId = sessionId
     this.stateSnapshot = structuredClone(initialState)
@@ -423,7 +440,10 @@ export class ContainerSessionProxy implements AgentSession {
         else failBootstrap(new AgentSdkError('runtime_unavailable', `Container stdin failed: ${err.message}`, err))
       })
       const llmProxy = verifiedTarget.networkMode === 'host-proxy'
-        ? new HostLlmProxy(validated.normalizedModel, writer, internalDeps?.fetchImpl)
+        ? new HostLlmProxy(validated.normalizedModel, writer, internalDeps?.fetchImpl, (id, signal) => {
+            if (!proxy) throw new Error('Attachment session is not ready')
+            return proxy.readNativePdfForModel(id, signal)
+          })
         : null
 
       let stderrTail = ''
@@ -584,12 +604,14 @@ export class ContainerSessionProxy implements AgentSession {
         'initialize',
         options.runtimeTimeouts?.initializeMs ?? DEFAULT_BRIDGE_INIT_TIMEOUT_MS,
       )
-      parseBridgeInitialization(rawInit)
+      const bridgeCapabilities = parseBridgeInitialization(rawInit)
 
       // 2. session/create or session/resume (never send real apiKey in host-proxy mode!)
       const modelForContainer: ModelConfig = verifiedTarget.networkMode === 'host-proxy'
         ? { ...validated.normalizedModel, apiKey: 'host-proxy-managed-credential' }
-        : validated.normalizedModel
+        : validated.normalizedModel.inputCapabilities?.nativePdf
+          ? { ...validated.normalizedModel, inputCapabilities: { ...validated.normalizedModel.inputCapabilities, nativePdf: false } }
+          : validated.normalizedModel
 
       const workspaceBindingPayload = validated.persistenceMode !== 'disabled'
         ? {
@@ -631,6 +653,7 @@ export class ContainerSessionProxy implements AgentSession {
       ) as {
         sessionId: string
         initialState: SessionState
+        logId?: string
         turns?: PersistedTurn[]
         nextCursor?: string | null
       }
@@ -651,10 +674,13 @@ export class ContainerSessionProxy implements AgentSession {
         writer,
         llmProxy,
         hostPlatform,
+        bridgeCapabilities.includes(SDK_ATTACHMENT_CAPABILITY),
+        startRaw.logId,
       )
       proxy.nextRpcId = bootRpcSeq
       proxy.stderrTail = stderrTail
       proxy.eventsStaged = internalDeps?.stageEvents === true
+      if (proxy.supportsAttachments && proxy.attachmentLogId) await proxy.reconcileAttachmentSnapshots()
 
       for (const ev of earlyEvents) {
         proxy.stageOrScheduleEarlyEvent(ev)
@@ -790,11 +816,51 @@ export class ContainerSessionProxy implements AgentSession {
     return this.inFlightRun !== null
   }
 
-  send(input: RunInput): Promise<{ runId: string }> {
-    return this.startRun(input)
+  send(input: RunInput, options?: RunOptions): Promise<{ runId: string }> {
+    validateSignal(options?.signal, 'send options.signal')
+    return this.startRun(input, undefined, options?.signal)
   }
 
-  private async startRun(input: RunInput, resolveRun?: (result: RunResult) => void): Promise<{ runId: string }> {
+  private attachmentStore(): AttachmentStore {
+    if (!this.supportsAttachments || (this.stateSnapshot.persistence.mode !== 'disabled' && !this.attachmentLogId)) {
+      throw new AgentSdkError('protocol_mismatch', 'Container does not support SDK attachment storage')
+    }
+    if (!this.snapshotStore) {
+      const store = new AttachmentStore({
+        sessionId: this.sessionId,
+        accountKey: this.accountKey,
+        ...(this.attachmentLogId ? { logId: this.attachmentLogId } : { sessionInstanceId: this.stateSnapshot.sessionInstanceId }),
+      })
+      store.assertNotMounted(this.verifiedTarget.allContainerMounts.filter(mount => mount.type === 'bind').map(mount => mount.source))
+      this.snapshotStore = store
+    }
+    return this.snapshotStore
+  }
+
+  private async reconcileAttachmentSnapshots(): Promise<void> {
+    const store = new AttachmentStore({
+      sessionId: this.sessionId, accountKey: this.accountKey, logId: this.attachmentLogId!,
+    })
+    for (const runId of await store.listPendingRunIds()) {
+      try {
+        const result = await this.readAttachmentRunStatus(runId)
+        if (result.present && result.status === 'completed') await store.complete(runId)
+        else if (!result.present || result.status) await store.discard(runId)
+      } catch {
+        // Keep the snapshot until the authoritative journal can be checked.
+      }
+    }
+  }
+
+  private async readAttachmentRunStatus(runId: string) {
+    const result = await this.callBridgeRpc(BRIDGE_METHODS.attachmentStatus, { runId }, DEFAULT_CONTROL_RPC_TIMEOUT_MS)
+    const parsed = BridgeAttachmentStatusResultSchema.safeParse(result)
+    if (!parsed.success) throw new AgentSdkError('protocol_mismatch', 'Invalid attachment run status from container bridge')
+    return parsed.data
+  }
+
+  private async startRun(input: RunInput, resolveRun?: (result: RunResult) => void, signal?: AbortSignal): Promise<{ runId: string }> {
+    if (signal?.aborted) throw new AgentSdkError('session_closed', 'Send was aborted before starting')
     this.flushEarlyEventsSync()
     if (this.disposePromise || this.stateSnapshot.lifecycle !== 'ready') {
       throw new AgentSdkError(
@@ -815,6 +881,7 @@ export class ContainerSessionProxy implements AgentSession {
       resolveAdmission = resolve
       rejectAdmission = reject
     })
+    void admissionPromise.catch(() => {})
     const runTracker: InFlightHostRun = {
       accumulatedText: '',
       resolveAdmission,
@@ -822,28 +889,81 @@ export class ContainerSessionProxy implements AgentSession {
       resolveRun,
       verifiedArtifactsByContainerPath: new Map(),
       toolOutputRedactor: new ToolOutputRedactor(this.normalizedModel.apiKey),
+      attachmentController: new AbortController(),
       ...(this.normalizedModel.thinking && { thinkingRedactor: new ToolOutputRedactor(this.normalizedModel.apiKey) }),
     }
     this.inFlightRun = runTracker
+    if (input.attachments !== undefined && !Array.isArray(input.attachments)) {
+      this.inFlightRun = null
+      throw new AgentSdkError('invalid_config', 'RunInput.attachments must be an array')
+    }
+    let attachments
+    if (input.attachments?.length) {
+      const runId = randomUUID()
+      const bounded = AbortSignal.any([runTracker.attachmentController!.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])])
+      runTracker.preparingAttachments = true
+      try {
+        const store = this.attachmentStore()
+        runTracker.preparedRunId = runId
+        const preparation = store.prepare(runId, input.attachments, bounded)
+        runTracker.attachmentPreparation = preparation
+        attachments = await preparation
+        bounded.throwIfAborted()
+        if (this.inFlightRun !== runTracker || this.disposePromise || this.transportDisconnected) {
+          throw new AgentSdkError('session_closed', 'Container session ended while preparing attachments')
+        }
+        if (attachments.some(item => item.mediaType.startsWith('image/')) && this.normalizedModel.inputCapabilities?.images !== true) {
+          throw new AgentSdkError('invalid_config', 'Model image input is not enabled for this session')
+        }
+      } catch (error) {
+        await this.snapshotStore?.discard(runId)
+        if (this.inFlightRun === runTracker) this.inFlightRun = null
+        throw error
+      } finally {
+        runTracker.preparingAttachments = false
+      }
+    }
 
+    const onAbort = () => {
+      if (this.inFlightRun === runTracker) void this.cancel().catch(() => {})
+    }
+    if (!resolveRun) signal?.addEventListener('abort', onAbort, { once: true })
     void this.callBridgeRpc(
       BRIDGE_METHODS.sessionSend,
-      input as unknown as Record<string, unknown>,
+      { text: input.text, ...(input.skill ? { skill: input.skill } : {}),
+        ...(attachments ? { runId: runTracker.preparedRunId, attachments } : {}) },
       DEFAULT_TURN_ADMISSION_TIMEOUT_MS + DEFAULT_CONTROL_RPC_TIMEOUT_MS,
     ).then((raw) => {
       const runId = (raw as { runId?: unknown } | undefined)?.runId
-      if (typeof runId !== 'string' || !runId || (runTracker.runId && runTracker.runId !== runId)) {
+      if (typeof runId !== 'string' || !runId || (runTracker.runId && runTracker.runId !== runId)
+          || (runTracker.preparedRunId && runTracker.preparedRunId !== runId)) {
         this.handleTransportFailure('Invalid run identity in the container bridge admission reply')
         return
       }
       runTracker.runId = runId
       runTracker.resolveAdmission({ runId })
-    }, (err: Error) => {
+    }, async (err: Error) => {
       if (this.inFlightRun !== runTracker || runTracker.runId) return
+      if (err instanceof BridgeReplyError && runTracker.preparedRunId) {
+        const runId = runTracker.preparedRunId
+        try {
+          const status = await this.readAttachmentRunStatus(runId)
+          if (!status.present && this.inFlightRun === runTracker && !runTracker.runId) await this.snapshotStore?.discard(runId)
+        } catch {
+          // Without a verified status the published batch remains available for recovery.
+        }
+      }
+      if (this.inFlightRun !== runTracker || runTracker.runId) return
+      runTracker.attachmentController?.abort()
       this.inFlightRun = null
       runTracker.rejectAdmission(err)
     })
-    return admissionPromise
+    if (!resolveRun && signal?.aborted) onAbort()
+    try {
+      return await admissionPromise
+    } finally {
+      if (!resolveRun) signal?.removeEventListener('abort', onAbort)
+    }
   }
 
   async run(input: RunInput, options?: RunOptions): Promise<RunResult> {
@@ -865,7 +985,7 @@ export class ContainerSessionProxy implements AgentSession {
     options?.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
-      await this.startRun(input, resultPromiseResolve)
+      await this.startRun(input, resultPromiseResolve, options?.signal)
       return await resultPromise
     } finally {
       options?.signal?.removeEventListener('abort', onAbort)
@@ -887,6 +1007,11 @@ export class ContainerSessionProxy implements AgentSession {
 
   async cancel(): Promise<{ confirmed: boolean }> {
     this.flushEarlyEventsSync()
+    this.inFlightRun?.attachmentController?.abort()
+    if (this.inFlightRun?.preparingAttachments) {
+      await this.inFlightRun.attachmentPreparation?.catch(() => {})
+      return { confirmed: true }
+    }
     if (this.stateSnapshot.lifecycle !== 'ready') {
       return { confirmed: true }
     }
@@ -927,6 +1052,8 @@ export class ContainerSessionProxy implements AgentSession {
     }
 
     this.llmProxy?.dispose()
+    this.inFlightRun?.attachmentController?.abort()
+    await this.inFlightRun?.attachmentPreparation?.catch(() => {})
 
     try {
       if (!this.procExited && !hasExited(this.proc)) {
@@ -983,6 +1110,7 @@ export class ContainerSessionProxy implements AgentSession {
       }
     }
 
+    if (!this.attachmentLogId) await this.snapshotStore?.discardAll()
     this.writer.close()
     this.releaseLease()
 
@@ -1069,6 +1197,12 @@ export class ContainerSessionProxy implements AgentSession {
       case 'artifact.verify.req':
         this.handleArtifactVerifyReq(frame)
         return
+      case 'attachment.read.req':
+        void this.handleAttachmentReadReq(frame)
+        return
+      case 'attachment.read.cancel':
+        this.attachmentReads.get(frame.requestId)?.abort()
+        return
       case 'llm.req':
         this.llmProxy?.handleRequest(frame)
         return
@@ -1076,6 +1210,68 @@ export class ContainerSessionProxy implements AgentSession {
         this.llmProxy?.handleAbort(frame)
         return
     }
+  }
+
+  private async handleAttachmentReadReq(frame: BridgeAttachmentReadReqFrame): Promise<void> {
+    const tracker = this.inFlightRun
+    const request = frame.request
+    if (frame.sessionId !== this.sessionId || tracker?.runId !== request.runId || !tracker.attachmentController
+      || tracker.attachmentController.signal.aborted || this.attachmentReads.has(request.requestId)) return
+    if (this.attachmentReads.size >= MAX_CONCURRENT_ATTACHMENT_READS) {
+      this.writer.writeControl({ kind: 'attachment.read.res', requestId: request.requestId,
+        reply: { ok: false, error: 'Too many concurrent attachment reads. Retry after another read finishes.' } })
+      return
+    }
+    const controller = new AbortController()
+    this.attachmentReads.set(request.requestId, controller)
+    const signal = AbortSignal.any([controller.signal, tracker.attachmentController.signal])
+    let reply: AttachmentReadReply
+    try {
+      const resolved = await this.attachmentStore().resolve(request.attachmentId, request.runId)
+      if (!resolved) throw new Error('Attachment is unavailable in this session')
+      if (request.selection.pdf_mode === 'native') {
+        this.assertNativePdfRoute(resolved.descriptor)
+        if (request.selection.offset !== undefined || request.selection.limit !== undefined ||
+          request.selection.pages !== undefined || request.selection.docx_image !== undefined) {
+          throw new Error('Native PDF reads require the whole document')
+        }
+        reply = { ok: true, content: [{ type: 'document', data: NATIVE_PDF_HOST_REFERENCE + request.attachmentId,
+          encodedBytes: Math.ceil(resolved.descriptor.size / 3) * 4 }] }
+      } else {
+        reply = await readAttachmentSnapshot(resolved.path, request.selection, signal)
+      }
+      if (reply.ok && reply.content.some(item => item.type === 'image') && this.normalizedModel.inputCapabilities?.images !== true) {
+        throw new Error('Model image input is not enabled for this session')
+      }
+    } catch (error) {
+      reply = { ok: false, error: scrubApiKey(errorMessage(error), this.normalizedModel.apiKey).slice(0, 2048) || 'Attachment read failed' }
+    } finally {
+      this.attachmentReads.delete(request.requestId)
+    }
+    if (this.inFlightRun !== tracker || signal.aborted) return
+    this.writer.writeBulk({ kind: 'attachment.read.res', requestId: request.requestId, reply })
+  }
+
+  private assertNativePdfRoute(attachment: { mediaType: string; size: number }): void {
+    if (attachment.mediaType !== 'application/pdf' || this.normalizedModel.inputCapabilities?.nativePdf !== true
+      || this.verifiedTarget.networkMode !== 'host-proxy') {
+      throw new Error('Native PDF requires a PDF attachment, endpoint support, and Docker host-proxy mode')
+    }
+    if (attachment.size > MAX_NATIVE_PDF_ATTACHMENT_BYTES) throw new Error('Native PDF exceeds the attachment response budget')
+  }
+
+  private async readNativePdfForModel(attachmentId: string, signal: AbortSignal): Promise<string> {
+    const tracker = this.inFlightRun
+    if (!tracker?.runId || !tracker.attachmentController) throw new Error('Attachment run is unavailable')
+    const resolved = await this.attachmentStore().resolve(attachmentId, tracker.runId)
+    if (!resolved) throw new Error('Attachment is unavailable in this session')
+    this.assertNativePdfRoute(resolved.descriptor)
+    const content = await readAttachmentSnapshot(resolved.path, { pdf_mode: 'native' },
+      AbortSignal.any([signal, tracker.attachmentController.signal]))
+    if (!content.ok) throw new Error(content.error)
+    const document = content.content.find(item => item.type === 'document')
+    if (!document) throw new Error('Attachment did not return a native PDF')
+    return document.data
   }
 
   private handleBridgeResponse(frame: BridgeResponseFrame): void {
@@ -1086,7 +1282,7 @@ export class ContainerSessionProxy implements AgentSession {
       pending.resolve(frame.result)
     } else {
       pending.reject(
-        new AgentSdkError(
+        new BridgeReplyError(
           (frame.error?.code as AgentErrorCode) ?? 'runtime_crashed',
           scrubApiKey(frame.error?.message ?? 'Container bridge request failed', this.normalizedModel.apiKey),
         ),
@@ -1196,7 +1392,23 @@ export class ContainerSessionProxy implements AgentSession {
     this.emitLocalEvent(event)
   }
 
-  private emitLocalEvent(event: AgentEvent): void {
+  private emitLocalEvent(event: AgentEvent, attachmentFinalized = false): void {
+    if (!attachmentFinalized && event.type === 'run.completed') {
+      const tracker = this.inFlightRun
+      tracker?.attachmentController?.abort()
+      if (tracker?.preparedRunId === event.runId && this.snapshotStore) {
+        const completed = event
+        const finalize = event.result.status === 'completed'
+          ? this.snapshotStore.complete(event.runId)
+          : this.snapshotStore.discard(event.runId)
+        void finalize.then(() => this.emitLocalEvent(completed, true), error => {
+          this.emitLocalEvent({ ...completed, result: { ...completed.result, status: 'failed', error: {
+            code: 'session_persistence_failed', message: scrubApiKey(errorMessage(error), this.normalizedModel.apiKey),
+          } } }, true)
+        })
+        return
+      }
+    }
     if (event.type === 'tool.progress' && event.toolName === 'Bash') {
       const tracker = this.inFlightRun
       if (tracker?.runId !== event.runId) return
@@ -1239,7 +1451,8 @@ export class ContainerSessionProxy implements AgentSession {
         }
         break
       case 'run.state': {
-        if (!this.inFlightRun || (this.inFlightRun.runId && this.inFlightRun.runId !== event.runId)) break
+        if (!this.inFlightRun || (this.inFlightRun.runId && this.inFlightRun.runId !== event.runId)
+          || (this.inFlightRun.preparedRunId && this.inFlightRun.preparedRunId !== event.runId)) break
         this.inFlightRun.runId = event.runId
         this.inFlightRun.resolveAdmission({ runId: event.runId })
         const mappedStatus = event.status === 'started' ? 'running' : event.status
@@ -1503,15 +1716,31 @@ export class ContainerSessionProxy implements AgentSession {
   }
 
   private reconcileRunOnDisconnect(tracker: InFlightHostRun, crashReason: string): void {
-    const knownRunId = tracker.runId ?? this.stateSnapshot.activeRun?.runId
+    tracker.attachmentController?.abort()
+    let knownRunId = tracker.runId ?? this.stateSnapshot.activeRun?.runId
+    const candidateRunId = knownRunId ?? tracker.preparedRunId
     const isPersisted = this.stateSnapshot.persistence.mode !== 'disabled'
-    if (knownRunId) this.discardIncompleteThinking(knownRunId)
+    let inspected: ReturnType<typeof inspectJournalRunForRecovery> | undefined
 
-    // Three-state journal reconciliation when hostStateDir is mounted
-    if (isPersisted && this.verifiedTarget.realHostStateDir && knownRunId) {
+    if (isPersisted && this.verifiedTarget.realHostStateDir && candidateRunId) {
       const sdkPaths = deriveSdkStoragePathsFromLoomRoot(this.verifiedTarget.realHostStateDir, this.accountKey)
-      const inspected = inspectLatestJournalRunBySessionId(sdkPaths, this.sessionId, knownRunId)
+      inspected = this.attachmentLogId
+        ? inspectJournalRunForRecovery(sdkPaths, this.sessionId, this.attachmentLogId, candidateRunId)
+        : inspectLatestJournalRunBySessionId(sdkPaths, this.sessionId, candidateRunId)
+      if (inspected.matchingLog && inspected.hasTurnStarted) knownRunId ??= candidateRunId
+      if (tracker.preparedRunId && inspected.matchingLog && (!inspected.hasTurnStarted || inspected.turnFinishedStatus)) {
+        const settle = inspected.turnFinishedStatus === 'completed'
+          ? this.snapshotStore?.complete(candidateRunId)
+          : this.snapshotStore?.discard(candidateRunId)
+        void settle?.catch(() => {})
+      }
+    }
 
+    if (knownRunId) {
+      this.discardIncompleteThinking(knownRunId)
+      tracker.resolveAdmission({ runId: knownRunId })
+    }
+    if (knownRunId && inspected) {
       const terminalStatus = inspected.turnFinishedStatus ?? 'interrupted'
       const verifiedFiles: ArtifactFileRef[] = terminalStatus === 'completed'
         ? Array.from(new Map(
@@ -1641,6 +1870,7 @@ async function runOneShotBridgeCommand<T>(options: {
   workspaceRoot?: string
   outputDir?: string
   verifiedTarget?: VerifiedDockerTarget
+  beforeDelete?: (readIdentity?: () => Promise<unknown>) => Promise<false | { expectedLogId?: string | null }>
 }): Promise<{ result: T; verified: VerifiedDockerTarget }> {
   const { target, method, params, timeoutMs, signal, internalDeps } = options
   const workspaceCheck = method === BRIDGE_METHODS.workspaceCheck
@@ -1763,13 +1993,24 @@ async function runOneShotBridgeCommand<T>(options: {
       { protocolVersion: BRIDGE_PROTOCOL_VERSION, sdkVersion: SDK_VERSION, networkMode: 'direct' },
       Math.min(timeoutMs, DEFAULT_BRIDGE_INIT_TIMEOUT_MS),
     )
-    parseBridgeInitialization(initialization)
+    const capabilities = parseBridgeInitialization(initialization)
     const scopedParams = typeof params === 'function'
       ? params(verified)
       : options.workspaceRoot === undefined
         ? params
         : { ...params, workspaceBinding: verifiedWorkspaceBinding(verified) }
-    const out = await sendRpc(method, scopedParams, timeoutMs) as T
+    let extra: { expectedLogId?: string | null } = {}
+    if (options.beforeDelete) {
+      const readIdentity = capabilities.includes(SDK_ATTACHMENT_CAPABILITY)
+        ? () => sendRpc(BRIDGE_METHODS.historyAttachmentIdentity, scopedParams, timeoutMs) : undefined
+      const next = await options.beforeDelete(readIdentity)
+      if (next === false) {
+        completed = true
+        return { result: { deleted: false } as T, verified }
+      }
+      extra = next
+    }
+    const out = await sendRpc(method, { ...scopedParams, ...extra }, timeoutMs) as T
     completed = true
     return { result: out, verified }
   } finally {
@@ -1978,6 +2219,10 @@ export async function deleteContainerPersistedSession(
   activeContainerDeleteLeases.add(leaseKey)
 
   try {
+    const scope = { sessionId, accountKey, deletionNamespace: containerStateKey(verified) }
+    const pending = await AttachmentStore.pendingDeletions(scope)
+    const cleanup = new Set<string>()
+    let markedLogId: string | undefined
     const { result } = await runOneShotBridgeCommand<{ deleted: boolean }>({
       target: options.executionTarget,
       workspaceRoot,
@@ -1989,8 +2234,25 @@ export async function deleteContainerPersistedSession(
       },
       timeoutMs: DEFAULT_SESSION_DELETE_TIMEOUT_MS,
       internalDeps: { ...internalDeps, adapter },
+      beforeDelete: async (readIdentity) => {
+        if (!readIdentity) {
+          if (pending.length > 0) throw new AgentSdkError('protocol_mismatch', 'Container bridge does not support conditional attachment deletion')
+          return {}
+        }
+        const identity = BridgeHistoryAttachmentIdentityResultSchema.safeParse(await readIdentity())
+        if (!identity.success) throw new AgentSdkError('protocol_mismatch', 'Invalid container attachment journal identity')
+        if (!identity.data.inScope) return false
+        const { logId } = identity.data
+        for (const oldLogId of pending) {
+          if (oldLogId !== logId) cleanup.add(oldLogId)
+        }
+        if (logId && await new AttachmentStore({ ...scope, logId }).markDeletion()) markedLogId = logId
+        return { expectedLogId: logId }
+      },
     })
-    return result.deleted
+    if (result.deleted && markedLogId) cleanup.add(markedLogId)
+    for (const logId of cleanup) await new AttachmentStore({ ...scope, logId }).discardAll()
+    return result.deleted || cleanup.size > 0
   } finally {
     activeContainerDeleteLeases.delete(leaseKey)
   }

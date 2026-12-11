@@ -41,6 +41,9 @@ import {
   type DirectProviderPersistenceMode,
 } from './directProviderState.js'
 import { validateDirectProviderRpc } from './directProviderRpc.js'
+import { resolveSdkAttachment, withSdkAttachmentAccess } from './sdkAttachmentAccess.js'
+import { SDK_ATTACHMENT_CAPABILITY, type AttachmentReadReply } from '../../../../src/attachmentProtocol.js'
+import type { AttachmentDescriptor } from '../../../../src/types.js'
 import {
   deletePersistedSessionUnderLock,
   SessionBusyError,
@@ -114,6 +117,7 @@ export type TurnRunner = (input: {
   text: string
   messageId?: string
   images?: { mediaType: string; data: string }[]
+  attachments?: AttachmentDescriptor[]
   skill?: string
   skillArgs?: string
   abortController: AbortController
@@ -212,7 +216,7 @@ export async function runAppServerDispatch(
       threadId: string,
       options: OpenJournalOptions,
     ) => Promise<{ logId: string; restored: boolean; restoredMessageCount: number; journalFile: string; artifactsDir: string }>
-    onBeginTurnPersistence?: (threadId: string, runId: string, text: string) => { logId: string } | undefined
+    onBeginTurnPersistence?: (threadId: string, runId: string, text: string, attachments?: AttachmentDescriptor[]) => { logId: string } | undefined
     onRecordAssistantMessage?: (threadId: string, runId: string, messageId: string, text: string) => { ok: boolean; error?: string }
     onFinalizeTurnPersistence?: (
       threadId: string,
@@ -333,6 +337,7 @@ export async function runAppServerDispatch(
                   SDK_SERVER_CAPABILITY_OBSERVABILITY,
                   SDK_SERVER_CAPABILITY_THINKING,
                   SDK_SERVER_CAPABILITY_SUBMISSION_VALIDATION,
+                  SDK_ATTACHMENT_CAPABILITY,
                 ]
               : [...AppServerV1.KNOWN_SERVER_CAPABILITIES],
           }
@@ -857,6 +862,7 @@ export async function runAppServerDispatch(
           const images = Array.isArray(req.params?.images)
             ? (req.params.images as { mediaType: string; data: string }[])
             : undefined
+          const attachments = req.params?.attachments as AttachmentDescriptor[] | undefined
           const rt = runtimes.get(threadId)
           if (rt === undefined) {
             fail(id, 'unknown_thread', `thread not found: ${threadId}`)
@@ -878,7 +884,7 @@ export async function runAppServerDispatch(
             }
             try {
               runInThread({ threadId }, () => {
-                options.onBeginTurnPersistence?.(threadId, runId, text)
+                options.onBeginTurnPersistence?.(threadId, runId, text, attachments)
               })
             } catch (err) {
               rt.journalPersistenceFailed = true
@@ -918,7 +924,14 @@ export async function runAppServerDispatch(
 
           // turn 异步跑（不阻塞 dispatch loop，使并发 thread + interrupt 可工作）。事件标 threadId 流出，
           // turn 结束回 turn/send 的 ack。turn 执行整体包 runInThread → 内核 accessor 自动读本 thread State。
-          const p = runInThread({ threadId, turnGeneration }, async () => {
+          const p = runInThread({ threadId, turnGeneration }, () => withSdkAttachmentAccess({
+            threadId,
+            runId,
+            publish: request => {
+              if (rt.activeTurn !== activeTurn || activeTurn.sealing) throw new Error('Attachment run has ended')
+              io.write({ method: 'event', params: { threadId, event: { type: 'attachment_read_request', ...request } } })
+            },
+          }, async () => {
             let pendingResultEvent: (Record<string, unknown> & {
               type: 'result'
               subtype?: string
@@ -1002,7 +1015,7 @@ export async function runAppServerDispatch(
               }
               rt.normalizer.resetForNewTurn(runId)
               for await (const ev of runTurn({
-                threadId, text, images, messageId, skill, skillArgs, abortController: rt.abortController,
+                threadId, text, images, attachments, messageId, skill, skillArgs, abortController: rt.abortController,
                 interruptedTurnContext: rt.interruptedRequests && formatInterruptedRequests(rt.interruptedRequests),
               })) {
                 flushThreadSdkEvents()
@@ -1135,7 +1148,7 @@ export async function runAppServerDispatch(
               if (failureMessage !== undefined && !activeTurn.cancelAccepted && !activeTurn.interruptedByShutdown) fail(id, 'turn_failed', failureMessage)
               else if (id !== undefined) io.write({ id, result: { ok: true } })
             }
-          })
+          }))
           activeTurn.donePromise = p
           rt.turnDone = p
           inflight.add(p)
@@ -1173,6 +1186,7 @@ export async function runAppServerDispatch(
               accountKey: typeof req.params?.accountKey === 'string' ? req.params.accountKey : undefined,
               sessionId: String(req.params?.sessionId ?? ''),
               workspaceBinding: req.params?.workspaceBinding as Parameters<typeof deletePersistedSessionUnderLock>[0]['workspaceBinding'],
+              expectedLogId: req.params?.expectedLogId as string | null | undefined,
             })
             if (id !== undefined) io.write({ id, result })
           } catch (err) {
@@ -1224,6 +1238,12 @@ export async function runAppServerDispatch(
           const accepted = options.onPermissionRespond?.(threadId, requestId, decision, updatedInput, updatedPermissions)
           const result: AppServerV1.OkResult = { ok: accepted !== false }
           if (id !== undefined) io.write({ id, result })
+          break
+        }
+
+        case SDK_APP_SERVER_METHODS.attachmentReadRespond: {
+          const ok = resolveSdkAttachment(String(req.params?.threadId), String(req.params?.requestId), req.params?.reply as AttachmentReadReply)
+          if (id !== undefined) io.write({ id, result: { ok } })
           break
         }
 
@@ -1476,7 +1496,7 @@ export async function runAppServerDaemon(
     threadId: string,
     options: OpenJournalOptions,
   ) => Promise<{ logId: string; restored: boolean; restoredMessageCount: number; journalFile: string; artifactsDir: string }>) | undefined
-  let onBeginTurnPersistence: ((threadId: string, runId: string, text: string) => { logId: string } | undefined) | undefined
+  let onBeginTurnPersistence: ((threadId: string, runId: string, text: string, attachments?: AttachmentDescriptor[]) => { logId: string } | undefined) | undefined
   let onRecordAssistantMessage: ((threadId: string, runId: string, messageId: string, text: string) => { ok: boolean; error?: string }) | undefined
   let onFinalizeTurnPersistence: ((
     threadId: string,

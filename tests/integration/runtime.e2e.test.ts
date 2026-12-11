@@ -1,7 +1,10 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
+import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate'
 import { afterEach, describe, expect, it } from 'vitest'
 import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { readDiagramSkillRestrictions } from '../../examples/electron/diagram-availability.js'
@@ -248,6 +251,448 @@ afterEach(() => {
 })
 
 describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () => {
+  const docxSample = readFileSync(new URL('../../examples/electron/tests/fixtures/到货 验收.docx', import.meta.url))
+  const signedSample = readFileSync(new URL('../../examples/electron/tests/fixtures/到货验收（签章样本）.docx', import.meta.url))
+  function docxWithParagraphs(paragraphs: string[]) {
+    const parts = unzipSync(docxSample)
+    const body = paragraphs.map(s => '<w:p><w:r><w:t>' + s + '</w:t></w:r></w:p>').join('')
+    parts['word/document.xml'] = strToU8(strFromU8(parts['word/document.xml']!).replace(/<w:body>[\s\S]*?<\/w:body>/, '<w:body>' + body + '</w:body>'))
+    return Buffer.from(zipSync(parts))
+  }
+
+  async function runDocxRead(bytes: Buffer, prompt: (filename: string, path: string) => string, input: { offset?: number; limit?: number; docx_image?: number } = {}, readImage = false, filename = '到货 验收.DOCX') {
+    const workspace = makeTempDir('loom-docx-')
+    const filePath = join(workspace, filename)
+    writeFileSync(filePath, bytes)
+    const requests: Record<string, unknown>[] = []
+    const routes: string[] = []
+    const server = createServer(async (req, res) => {
+      routes.push(req.url?.split('?')[0] ?? '')
+      requests.push(await readJsonBody(req))
+      if (requests.length === 1) sendAnthropicSseToolUse(res, [{ id: 'read_docx', name: 'Read', input: { file_path: filePath, ...input } }])
+      else if (readImage && requests.length === 2) {
+        const block = JSON.stringify(requests[1]!.messages).match(/未读取：docx_image=(\d+)/)
+        if (block) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_seal', name: 'Read', input: { file_path: filePath, docx_image: Number(block[1]) } }])
+          return
+        }
+        sendAnthropicSseText(res, '未找到图片标记。')
+      } else sendAnthropicSseText(res, '已核对。')
+    })
+    let session: AgentSession | undefined
+    try {
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+      session = await SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled', onEvent: () => {},
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-flash', apiKey: 'sk-test-docx', maxContextTokens: 64000, maxOutputTokens: 2048,
+          inputCapabilities: { images: true } },
+      }, { homeDir: makeTempDir('loom-docx-home-'), runtimePath: HOST_RUNTIME })
+      const result = await session.run({ text: prompt(filename, filePath) })
+      expect(result.status).toBe('completed')
+      expect(routes).toEqual(Array(readImage ? 3 : 2).fill('/anthropic/v1/messages'))
+      for (const [index, request] of requests.entries()) {
+        const messages = JSON.stringify(request.messages)
+        expect(messages).not.toMatch(/"type":"document"|"file_id":/)
+        if (index < 2) expect(messages).not.toContain('"type":"image"')
+        expect(messages).not.toContain(bytes.toString('base64'))
+      }
+      const first = JSON.stringify(requests[0]!.messages)
+      const turns = requests[1]!.messages as { content: { tool_use_id?: string; content?: unknown; is_error?: boolean }[] }[]
+      const toolResult = turns.flatMap(turn => turn.content).find(block => block.tool_use_id === 'read_docx')
+      expect(toolResult).toBeDefined()
+      const text = typeof toolResult?.content === 'string' ? toolResult.content :
+        (toolResult?.content as { text?: string }[]).map(block => block.text).join('\n')
+      return { first, text, isError: toolResult?.is_error === true, requests }
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  }
+
+  it.each(['direct', 'mention'])('returns local DOCX paragraphs and table rows through %s Read', async mode => {
+    const { first, text, isError } = await runDocxRead(docxSample, (name, path) => mode === 'mention' ? `请阅读 @"${name}"` : '请读取 ' + path)
+    expect(isError).toBe(false)
+    expect(first.includes('Referenced DOCX:')).toBe(mode === 'mention')
+    if (mode === 'mention') expect(first).toContain('Use Read')
+    expect(first).not.toMatch(/青松仓库|十七件/)
+    expect(text).toMatch(/本次验收地点为青松仓库。[\s\S]*物料\t到货数量[\s\S]*蓝色阀门\t十七件[\s\S]*铜制接头\t三十二件[\s\S]*验收人已完成数量复核。/)
+  })
+
+  it.each(['表格里的蓝色阀门到货多少件？', '验收印章上写了什么？'])('sends only the requested DOCX evidence for %s', async question => {
+    const visual = question.includes('印章')
+    const { first, text, isError, requests } = await runDocxRead(signedSample, name => question + ' @"' + name + '"', {}, visual)
+    expect(first).toContain('Referenced DOCX:')
+    expect(first).not.toMatch(/十七件|松岚验收专用章|docx_image=1/)
+    expect(isError).toBe(false)
+    expect(text).toContain('蓝色阀门\t十七件')
+    expect(text).toContain('验收签章：[内嵌图片，未读取：docx_image=1]')
+    expect(text).not.toContain('松岚验收专用章')
+    if (visual) {
+      const turns = requests[2]!.messages as { content: { tool_use_id?: string; content?: unknown }[] }[]
+      const result = turns.flatMap(turn => turn.content).find(block => block.tool_use_id === 'read_seal')
+      const png = unzipSync(signedSample)['word/media/image1.png']!
+      expect(result?.content).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from(png).toString('base64') } }])
+      expect(JSON.stringify(turns).match(/"type":"image"/g)).toHaveLength(1)
+    }
+  })
+
+  it('sends an embedded DOCX JPEG as image/jpeg', async () => {
+    const jpeg = readFileSync(new URL('../fixtures/embedded-image.jpg', import.meta.url))
+    const parts = unzipSync(signedSample)
+    delete parts['word/media/image1.png']
+    parts['word/media/image1.jpeg'] = jpeg
+    const rels = 'word/_rels/document.xml.rels'
+    parts[rels] = strToU8(strFromU8(parts[rels]!).replace('media/image1.png', 'media/image1.jpeg'))
+    parts['[Content_Types].xml'] = strToU8(strFromU8(parts['[Content_Types].xml']!).replace('</Types>', '<Override PartName="/word/media/image1.jpeg" ContentType="image/jpeg"/></Types>'))
+    const { requests } = await runDocxRead(Buffer.from(zipSync(parts)), name => '查看图片 @"' + name + '"', {}, true)
+    expect(JSON.stringify(requests[2]!.messages)).toContain('"media_type":"image/jpeg"')
+    expect(JSON.stringify(requests[2]!.messages)).toContain(jpeg.toString('base64'))
+  })
+
+  it('keeps explicitly hidden DOCX notes and drawings out of model requests', async () => {
+    const parts = unzipSync(signedSample)
+    const xml = strFromU8(parts['word/document.xml']!)
+    const drawing = xml.match(/<w:drawing>[\s\S]*?<\/w:drawing>/)![0]
+    const jpeg = readFileSync(new URL('../fixtures/embedded-image.jpg', import.meta.url))
+    parts['word/media/hidden.jpeg'] = jpeg
+    const rels = 'word/_rels/document.xml.rels'
+    parts[rels] = strToU8(strFromU8(parts[rels]!).replace('</Relationships>',
+      '<Relationship Id="hiddenImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hidden.jpeg"/></Relationships>'))
+    parts['[Content_Types].xml'] = strToU8(strFromU8(parts['[Content_Types].xml']!).replace('</Types>',
+      '<Override PartName="/word/media/hidden.jpeg" ContentType="image/jpeg"/></Types>'))
+    const hiddenDrawing = drawing.replace(/r:embed="[^"]+"/, 'r:embed="hiddenImage"')
+    expect(hiddenDrawing).not.toBe(drawing)
+    parts['word/document.xml'] = strToU8(xml.replace(drawing,
+      '<w:rPr><w:vanish/></w:rPr><w:t>内部验收备注</w:t>' + hiddenDrawing + '</w:r><w:r>' + drawing))
+    const { text, requests } = await runDocxRead(Buffer.from(zipSync(parts)), name => '请看印章 @"' + name + '"', {}, true)
+    expect(text.match(/未读取：docx_image=\d+/g)).toEqual(['未读取：docx_image=1'])
+    const messages = JSON.stringify(requests.map(request => request.messages))
+    expect(messages).not.toContain('内部验收备注')
+    expect(messages).not.toContain(jpeg.toString('base64'))
+    expect(JSON.stringify(requests[2]!.messages)).toContain(Buffer.from(parts['word/media/image1.png']!).toString('base64'))
+  })
+
+  it('returns a local Read error instead of sending a truncated DOCX image', async () => {
+    const parts = unzipSync(signedSample)
+    const part = 'word/media/image1.png'
+    parts[part] = parts[part]!.subarray(0, -12)
+    const { isError, text } = await runDocxRead(Buffer.from(zipSync(parts)), name => '请核对验收印章：' + name, { docx_image: 1 })
+    expect(isError).toBe(true)
+    expect(text).toContain('incomplete embedded DOCX image')
+  })
+
+  it('rejects DOCX image selection combined with line selection', async () => {
+    const { isError, text } = await runDocxRead(signedSample, name => '查看图片 ' + name, { offset: 1, docx_image: 1 })
+    expect(isError).toBe(true)
+    expect(text).toContain('without line or page options')
+  })
+
+  it('returns a numbered blank DOCX paragraph', async () => {
+    const { text, isError } = await runDocxRead(docxWithParagraphs(['', '第二段']), name => '请读取 ' + name, { offset: 1, limit: 1 })
+    expect(isError).toBe(false)
+    expect(text).toBe('1\t')
+  })
+
+  it.each(['inside', 'outside'])('retains the DOCX line range %s the quotes in the reference sent to the model', async position => {
+    const { first, text } = await runDocxRead(docxSample, name => position === 'inside' ? `请阅读 @"${name}#L4-5"` : `请阅读 @"${name}"#L4-5`, { offset: 4, limit: 2 })
+    expect(first).toContain('Use Read with offset 4 and limit 2')
+    expect(first).not.toMatch(/青松仓库|十七件/)
+    expect(text).toContain('4\t蓝色阀门\t十七件')
+    expect(text).not.toContain('青松仓库')
+  })
+
+  it('keeps the quoted DOCX filename literal and attaches only the selected document', async () => {
+    const { first } = await runDocxRead(docxSample, (name, path) => {
+      for (const other of ['清单', '备忘.txt', 'notes.txt']) writeFileSync(join(path, '..', other), 'unrelated attachment text')
+      return '请阅读 @"' + name + '"#L4-5@notes.txt'
+    }, { offset: 4, limit: 2 }, false, '清单#1 @备忘.txt 附件.docx')
+    expect(first).not.toContain('unrelated attachment text')
+    expect(first).toContain('Referenced DOCX:')
+    expect(first).toContain('清单#1 @备忘.txt 附件.docx')
+    expect(first).toContain('Use Read with offset 4 and limit 2')
+  })
+
+  it('resolves legacy quoted line ranges only when the literal filename is absent', async () => {
+    const { first } = await runDocxRead(docxSample, (_name, path) => {
+      const write = (name: string, body: string) => writeFileSync(join(path, '..', name), body)
+      write('old range.txt', ['skip-before', 'legacy-second', 'legacy-third', 'skip-after'].join('\n'))
+      write('both names.txt', 'wrong-fallback')
+      write('both names.txt#L2', 'exact-literal-wins')
+      write('outer range.txt#L2', 'skip-outer-first\nouter-second')
+      write('no fallback.txt', 'wrong-heading-fallback')
+      let dangling = ''
+      if (process.platform !== 'win32') {
+        write('dangling.txt', 'wrong-link-fallback')
+        symlinkSync('missing.txt', join(path, '..', 'dangling.txt#L1'))
+        dangling = ' @"dangling.txt#L1"'
+      }
+      return '请核对 @"old range.txt#L2-3" @"both names.txt#L2" @"outer range.txt#L2"#L2 @"no fallback.txt#heading"' + dangling
+    })
+    expect(first).toContain('legacy-second')
+    expect(first).toContain('legacy-third')
+    expect(first).toContain('exact-literal-wins')
+    expect(first).toContain('outer-second')
+    expect(first).not.toMatch(/skip-before|skip-after|wrong-fallback|skip-outer-first|wrong-heading-fallback|wrong-link-fallback/)
+  })
+
+  it('enforces the DOCX token budget on the numbered tool result', async () => {
+    // The 2,000 raw lines fit within the local 25,000-token estimate. After
+    // numbering them, the string returned to the model exceeds that same budget.
+    const row = 'Inventory item checked in the receiving warehouse'
+    const { text, isError } = await runDocxRead(docxWithParagraphs(Array(2000).fill(row)), name => '请读取 ' + name)
+    expect(isError).toBe(true)
+    expect(text).toContain('exceeds maximum allowed tokens')
+    expect(text).not.toContain(row)
+  })
+
+  it('shows the continuation offset for a DOCX beyond the default line range', async () => {
+    const { text, isError } = await runDocxRead(docxWithParagraphs([...Array(2000).fill('库存'), '最后一行']), name => '请读取 ' + name)
+    expect(isError).toBe(false)
+    expect(text).toContain('2000\t库存')
+    expect(text).not.toContain('最后一行')
+    expect(text).toContain('offset 2001')
+  })
+
+  it('only adds authorized PDF and DOCX reference metadata without probing PDF pages', async () => {
+    const homeDir = realpathSync(makeTempDir('loom-doc-reference-'))
+    const workspaceRoot = join(homeDir, 'workspace')
+    const commandDir = join(homeDir, 'commands')
+    mkdirSync(workspaceRoot)
+    mkdirSync(commandDir)
+    const pdf = readFileSync(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
+    const docx = readFileSync(new URL('../../examples/electron/tests/fixtures/到货 验收.docx', import.meta.url))
+    const deniedPdf = join(homeDir, 'outside.pdf')
+    const deniedDocx = join(homeDir, 'outside.docx')
+    for (const [path, bytes] of [
+      [join(workspaceRoot, 'allowed.pdf'), pdf], [join(workspaceRoot, 'allowed.docx'), docx],
+      [deniedPdf, pdf], [deniedDocx, docx],
+    ] as const) writeFileSync(path, bytes)
+
+    const probeMarker = join(homeDir, 'pdfinfo-ran')
+    if (process.platform !== 'win32') {
+      writeFileSync(join(commandDir, 'pdfinfo'), '#!/bin/sh\ntouch "$SDK_TEST_PDFINFO_MARKER"\nprintf "Pages: 123\n"\n', { mode: 0o700 })
+    }
+    const requests: Record<string, unknown>[] = []
+    const server = createServer(async (req, res) => {
+      requests.push(await readJsonBody(req))
+      sendAnthropicSseText(res, 'References checked.')
+    })
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot, persistence: 'disabled', onEvent: () => {},
+        model: {
+          protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+          model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64_000, maxOutputTokens: 1024,
+        },
+      }, {
+        homeDir, runtimePath: HOST_RUNTIME,
+        baseEnv: { ...process.env, PATH: [commandDir, process.env.PATH].join(delimiter), SDK_TEST_PDFINFO_MARKER: probeMarker },
+      })
+      const text = `Compare @allowed.pdf @allowed.docx @"${deniedPdf}" @"${deniedDocx}"`
+      expect((await session.run({ text })).status).toBe('completed')
+      expect(requests).toHaveLength(1)
+      const messages = JSON.stringify(requests[0]!.messages)
+      expect(messages.match(/Referenced PDF:/g)).toHaveLength(1)
+      expect(messages.match(/Referenced DOCX:/g)).toHaveLength(1)
+      expect(messages).toMatch(/Referenced PDF: [^"]*allowed\.pdf/)
+      expect(messages).toMatch(/Referenced DOCX: [^"]*allowed\.docx/)
+      expect(messages).not.toContain('NATIVE-PDF-7319')
+      expect(messages).not.toContain('青松仓库')
+      expect(existsSync(probeMarker)).toBe(false)
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('cancels the attachment PDF renderer and removes its output directory', async () => {
+    const root = realpathSync(makeTempDir('loom-pdf-render-cancel-'))
+    const command = join(root, 'pdftoppm')
+    const marker = join(root, 'renderer-active')
+    writeFileSync(command, `#!/bin/sh
+if [ "$1" = "-v" ]; then echo 'pdftoppm version fixture' >&2; exit 0; fi
+for output do :; done
+printf '%s\\n%s\\n' "$$" "$(dirname "$output")" > "$SDK_TEST_RENDER_MARKER"
+while :; do sleep 0.1; done
+`, { mode: 0o700 })
+    const pdf = realpathSync(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
+    const reader = spawn(HOST_RUNTIME, ['--sdk-read-attachment', pdf], {
+      env: { ...process.env, PATH: [root, process.env.PATH].join(delimiter), TMPDIR: root,
+        LOOM_SDK_ATTACHMENT_READER: '1', SDK_TEST_RENDER_MARKER: marker },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const done = once(reader, 'close')
+    const chunks: Buffer[] = []
+    reader.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    reader.stdin.on('error', () => {})
+    reader.stdin.end(JSON.stringify({ pages: '1', pdf_mode: 'image' }))
+    try {
+      await expect.poll(() => existsSync(marker) && readFileSync(marker, 'utf8').endsWith('\n'), { timeout: 4000 }).toBe(true)
+      const [pid, outputDir] = readFileSync(marker, 'utf8').trimEnd().split('\n')
+      expect(existsSync(outputDir!)).toBe(true)
+      expect(reader.kill('SIGTERM')).toBe(true)
+      await expect.poll(() => reader.exitCode !== null || reader.signalCode !== null, { timeout: 2500 }).toBe(true)
+      expect(await done).toEqual([0, null])
+      expect(JSON.parse(Buffer.concat(chunks).toString('utf8'))).toMatchObject({ ok: false })
+      expect(existsSync(outputDir!)).toBe(false)
+      expect(() => process.kill(Number(pid), 0)).toThrow('ESRCH')
+    } finally {
+      if (reader.exitCode === null && reader.signalCode === null) reader.kill('SIGKILL')
+      await done
+    }
+  })
+
+  const pdfCases = [
+    { model: 'deepseek-flash', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
+    { model: 'deepseek-flash', sample: '中文 CID 字体.pdf', mode: 'CJK text', expectedText: '采购合同审批' },
+    { model: 'opaque-gateway-alias', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
+    { model: 'native-pdf-model', sample: '文字 样本.pdf', mode: 'document' },
+    { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'empty text layer' },
+    { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'page image' },
+  ]
+  for (const { model, sample, mode, expectedText } of pdfCases) {
+    const popplerError = mode === 'page image' ? spawnSync('pdftoppm', ['-v']).error as NodeJS.ErrnoException | undefined : undefined
+    it.skipIf(popplerError?.code === 'ENOENT')(`reads referenced PDF as ${mode} for ${model}`, async () => {
+      const workspace = makeTempDir('loom-pdf-mention-')
+      const pdf = readFileSync(new URL(`../../examples/electron/tests/fixtures/${sample}`, import.meta.url))
+      const filename = 'sample document.PDF'
+      const filePath = join(workspace, filename)
+      writeFileSync(filePath, pdf)
+
+      const requests: Record<string, unknown>[] = []
+      const routes: string[] = []
+      const server = createServer(async (req, res) => {
+        routes.push(req.url ?? '')
+        requests.push(await readJsonBody(req))
+        if (model === 'deepseek-flash' && JSON.stringify(requests.at(-1)?.messages).includes('"type":"document"')) {
+          res.writeHead(400).end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Only file and text document sources are supported.' } }))
+        } else if (requests.length === 1) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_pdf', name: 'Read', input: {
+            file_path: filePath, ...(mode === 'document' ? { pdf_mode: 'native' } : {}),
+          } }])
+        } else if (mode === 'page image' && requests.length === 2) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_page', name: 'Read', input: { file_path: filePath, pages: '2' } }])
+        } else if (mode === 'page image' && requests.length === 3) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_out_of_range', name: 'Read', input: { file_path: filePath, pages: '2-3', pdf_mode: 'image' } }])
+        } else {
+          sendAnthropicSseText(res, '已读取。')
+        }
+      })
+      let session: AgentSession | undefined
+      try {
+        await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+        session = await SessionOwner.create({
+          workspaceRoot: workspace, persistence: 'disabled',
+          model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+            model, apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048,
+            inputCapabilities: { images: true, ...(mode === 'document' ? { nativePdf: true } : {}) } },
+          onEvent: () => {},
+        }, { homeDir: makeTempDir('loom-pdf-home-'), runtimePath: HOST_RUNTIME })
+        const result = await session.run({ text: `请阅读 @"${filename}"` })
+        expect(result.status).toBe('completed')
+        expect(requests).toHaveLength(mode === 'page image' ? 4 : 2)
+        expect(routes.every(route => route.split('?')[0] === '/anthropic/v1/messages')).toBe(true)
+        const first = JSON.stringify(requests[0]!.messages)
+        expect(first).toContain('Referenced PDF:')
+        expect(first).toContain('Use Read')
+        expect(first).not.toContain('PDF file read:')
+        expect(first).not.toMatch(/\d+ pages, /)
+        if (expectedText) expect(first).not.toContain(expectedText)
+        expect(first).not.toMatch(/"type":"(?:document|image)"/)
+        expect(first).not.toContain(pdf.toString('base64'))
+        if (mode !== 'document') {
+          const readMessages = JSON.stringify(requests[1]!.messages)
+          expect(readMessages).not.toContain(pdf.toString('base64'))
+          if (expectedText) {
+            expect(readMessages).toContain(expectedText)
+          } else {
+            expect(readMessages).toContain('[Page 1/2]')
+            expect(readMessages).toContain('[Page 2/2]')
+            expect(readMessages.match(/No extractable text/g)).toHaveLength(2)
+            expect(readMessages).toContain('visual inspection')
+            expect(readMessages).not.toContain('"type":"image"')
+            if (mode === 'page image') {
+              // Render the requested page independently with the locally installed Poppler.
+              const expected = execFileSync('pdftoppm', ['-f', '2', '-l', '2', '-singlefile', '-jpeg', '-r', '100', '-scale-to', '2000', filePath])
+              const turns = requests[2]!.messages as { role: string; content: { type: string }[] }[]
+              const images = turns.filter(turn => turn.role === 'user').flatMap(turn => turn.content).filter(b => b.type === 'image')
+              expect(images).toMatchObject([{ type: 'image', source: {
+                type: 'base64', media_type: 'image/jpeg', data: expected.toString('base64'),
+              } }])
+              const finalMessages = requests[3]!.messages as {
+                role: string; content: { type: string; tool_use_id?: string; content?: string; is_error?: boolean }[]
+              }[]
+              const finalBlocks = finalMessages.filter(turn => turn.role === 'user').flatMap(turn => turn.content)
+              expect(finalBlocks.filter(block => block.type === 'image')).toHaveLength(1)
+              expect(finalBlocks.find(block => block.tool_use_id === 'read_out_of_range')).toMatchObject({
+                type: 'tool_result', is_error: true, content: expect.stringContaining('exceeds the PDF page count'),
+              })
+            }
+          }
+          return
+        }
+        expect(requests[1]!.messages).toEqual(expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: expect.arrayContaining([
+            expect.objectContaining({ type: 'document', source: {
+              type: 'base64', media_type: 'application/pdf', data: pdf.toString('base64'),
+            } }),
+          ]) }),
+        ]))
+      } finally {
+        await session?.dispose()
+        server.close()
+      }
+    })
+  }
+
+  it.each([
+    ['pdf-text-budget.pdf', 'PDF text exceeds the Read budget', 'Monthly inventory report'],
+    // The second page's 2,000 rows fit the token budget until Read adds line numbers.
+    ['pdf-numbered-budget.pdf', 'exceeds maximum allowed tokens', 'Inventory item checked'],
+  ])('can read a smaller PDF page after the text budget is exceeded in %s', async (fixture, expectedError, row) => {
+    const workspace = makeTempDir('loom-pdf-budget-')
+    const pdf = readFileSync(new URL(`../fixtures/${fixture}`, import.meta.url))
+    const filePath = join(workspace, 'report.pdf')
+    writeFileSync(filePath, pdf)
+    const requests: Record<string, unknown>[] = []
+    const server = createServer(async (req, res) => {
+      requests.push(await readJsonBody(req))
+      const page = ['2', '1'][requests.length - 1]
+      if (page) {
+        sendAnthropicSseToolUse(res, [{ id: 'page_' + page, name: 'Read', input: { file_path: filePath, pages: page, pdf_mode: 'text' } }])
+      } else {
+        sendAnthropicSseText(res, '已读取摘要。')
+      }
+    })
+    let session: AgentSession | undefined
+    try {
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+      session = await SessionOwner.create({
+        workspaceRoot: workspace, persistence: 'disabled',
+        model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
+          model: 'deepseek-flash', apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048 },
+        onEvent: () => {},
+      }, { homeDir: makeTempDir('loom-pdf-home-'), runtimePath: HOST_RUNTIME })
+      expect((await session.run({ text: '请阅读 @report.pdf' })).status).toBe('completed')
+      expect(requests).toHaveLength(3)
+      function toolResult(turn: number, id: string) {
+        const messages = requests[turn]!.messages as { content: { type: string; tool_use_id?: string; is_error?: boolean }[] }[]
+        return messages.flatMap(message => message.content).find(block => block.type === 'tool_result' && block.tool_use_id === id)
+      }
+      const failure = toolResult(1, 'page_2')
+      expect(failure?.is_error).toBe(true)
+      expect(JSON.stringify(failure)).toContain(expectedError)
+      expect(JSON.stringify(failure)).not.toContain(row)
+      expect(JSON.stringify(toolResult(2, 'page_1'))).toContain('Read recovery summary.')
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
   it.each([
     ['assistant', '常驻助手'],
     ['drawing', '业务项目绘图'],

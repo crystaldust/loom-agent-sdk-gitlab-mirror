@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createServer, type ServerResponse } from 'node:http'
 import { describe, expect, it } from 'vitest'
+import { SDK_ATTACHMENT_CAPABILITY } from '../../src/attachmentProtocol.js'
 import { buildIsolatedRuntimeEnv } from '../../src/env.js'
 import { DETACH_FOR_PROCESS_GROUP, terminateProcessTree } from '../../src/processTree.js'
 import { DEFAULT_CONTROL_RPC_TIMEOUT_MS, DEFAULT_INITIALIZE_TIMEOUT_MS } from '../../src/protocol/v1.js'
@@ -130,7 +131,7 @@ describe('Direct-provider private RPC bridge', { timeout: DEFAULT_INITIALIZE_TIM
         protocolVersion: 'v1',
         capabilities: [
           'thread-api', 'session-journal-v1', 'sdk-skills-v1', 'sdk-observability-v1', 'sdk-thinking-v1',
-          'sdk-submission-validation-v1',
+          'sdk-submission-validation-v1', SDK_ATTACHMENT_CAPABILITY,
         ],
       })
       expect((await f.start()).result?.threadId).toBe('fixture-thread')

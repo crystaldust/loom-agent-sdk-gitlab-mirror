@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './workspaceScope.js'
 import { normalizeBaseUrl } from '../env.js'
 import { MAX_SKILL_ARGS_BYTES, MAX_SKILLS_DIRS, SKILL_NAME_PATTERN } from '../skillsStore.js'
+import { AttachmentListSchema, AttachmentReadReplySchema, AttachmentReadRequestSchema } from '../attachmentProtocol.js'
 
 export const APP_SERVER_PROTOCOL_VERSION = 'v1' as const
 
@@ -13,6 +14,7 @@ export const APP_SERVER_METHODS = {
   turnInterrupt: 'turn/interrupt',
   permissionRespond: 'permission/respond',
   artifactVerifyRespond: 'artifact/verifyRespond',
+  attachmentReadRespond: 'attachment/readRespond',
   sessionDelete: 'session/delete',
 } as const
 
@@ -71,6 +73,7 @@ export const ModelConfigSchema = z.object({
   maxContextTokens: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive(),
   thinking: z.boolean().optional(),
+  inputCapabilities: z.strictObject({ images: z.boolean().optional(), nativePdf: z.boolean().optional() }).optional(),
   requestTimeoutMs: TimeoutMsSchema.optional(),
   timeouts: z.object({
     responseHeadersMs: TimeoutMsSchema.optional(),
@@ -216,6 +219,7 @@ export const TurnSendParamsSchema = z.object({
   threadId: z.string().min(1),
   text: z.string().refine(value => value.trim().length > 0, 'Expected non-empty text'),
   messageId: z.string().min(1),
+  attachments: AttachmentListSchema.optional(),
   skill: z.string().regex(SKILL_NAME_PATTERN).optional(),
   skillArgs: z.string().refine(value => Buffer.byteLength(value, 'utf8') <= MAX_SKILL_ARGS_BYTES, 'skillArgs too large').optional(),
 }).strict().superRefine((params, ctx) => {
@@ -239,6 +243,7 @@ export const SessionDeleteParamsSchema = z.object({
   sessionId: z.string().min(1),
   accountKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   workspaceBinding: WorkspaceHistoryBindingSchema.optional(),
+  expectedLogId: z.string().min(1).max(256).nullable().optional(),
 }).strict()
 export type SessionDeleteParams = z.infer<typeof SessionDeleteParamsSchema>
 
@@ -262,6 +267,16 @@ export const ArtifactVerifyRespondParamsSchema = z.object({
   error: z.string().optional(),
 }).strict()
 export type ArtifactVerifyRespondParams = z.infer<typeof ArtifactVerifyRespondParamsSchema>
+
+export const AttachmentReadRespondParamsSchema = z.strictObject({
+  threadId: z.string().min(1),
+  requestId: z.string().uuid(),
+  reply: AttachmentReadReplySchema,
+})
+export type AttachmentReadRespondParams = z.infer<typeof AttachmentReadRespondParamsSchema>
+export const AttachmentReadRequestEventSchema = AttachmentReadRequestSchema.extend({
+  type: z.literal('attachment_read_request'),
+})
 
 export const OkResultSchema = z.object({
   ok: z.boolean(),
@@ -586,6 +601,7 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   SubmitResultCandidateEventSchema,
   SubmitResultFailedEventSchema,
   ArtifactVerifyRequestEventSchema,
+  AttachmentReadRequestEventSchema,
   SubmissionValidateRequestEventSchema,
   TurnAcceptedEventSchema,
   TurnFinishedEventSchema,

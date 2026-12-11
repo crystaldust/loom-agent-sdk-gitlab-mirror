@@ -30,7 +30,7 @@ npm run version:sync            # 将锁文件、文档与 Electron 示例引用
 npm test                        # 运行全量 Vitest（需已存在 pack:delivery 产出）
 npm run test:unit               # 运行 tests/unit/（含依赖 pack:delivery 的交付与品牌门禁；定向单测可用 npx vitest run tests/unit/<file>）
 npm run test:integration        # 运行 tests/integration/（加载 dist/runtime/<platform>-<arch>/ 宿主 Runtime）
-npm --prefix examples/electron run start:smoke         # 运行 Electron 界面冒烟及硬件项目导入回归
+npm --prefix examples/electron run start:smoke # 运行 Electron 聊天、绘图和附件冒烟
 npm --prefix examples/electron run start:smoke:diagram # 构建示例并用 Mock 验证 Skill、结构化结果与 React Flow 布局
 npm --prefix examples/electron run test:hardware # 验证 ZIP 和目录导入、Artifact 物化和路径边界
 npm --prefix examples/electron run start:docker # 导入硬件 ZIP 并准备本机 Docker 开发环境
@@ -40,6 +40,14 @@ npm --prefix examples/electron run docker:check -- /path/to/docker-profile.json 
 ```
 
 集成测试要求先构建当前平台 Runtime。Windows 使用 `loom-runtime.exe`，测试显式跳过 Windows 禁用的 Bash 和 POSIX 专属场景。Linux 集成测试额外覆盖强制终止 Runtime 后 Bash 进程组的回收。
+
+PDF 回归使用五份合成样本。[文字样本](examples/electron/tests/fixtures/文字%20样本.pdf)含校验串 `NATIVE-PDF-7319 page 1`。[中文 CID 字体样本](examples/electron/tests/fixtures/中文%20CID%20字体.pdf)使用预定义字符映射，正文应为“采购合同审批”。[扫描样本](examples/electron/tests/fixtures/扫描%20样本.pdf)没有文字层，第一页是横向蓝色矩形，第二页是纵向红色圆形。可手动上传并询问第二页的图形，检查模型是否读到了指定页。[文字预算样本](tests/fixtures/pdf-text-budget.pdf)的第二页含超过 256 KiB 的库存明细，第一页只有一句摘要，用于验证超限后同一会话可以继续读取其他页。[行号预算样本](tests/fixtures/pdf-numbered-budget.pdf)的第二页含 2,000 行库存明细，原文低于 25,000 token 的本地估算上限，加入行号后超限。测试检查模型只收到超限错误，仍能读取第一页摘要。
+
+定向运行 `npx vitest run tests/integration/runtime.e2e.test.ts -t PDF` 可检查真实 Runtime 发给本地模拟端点的引用、正文、原生文档、指定页 JPEG 及超限后的工具结果。标准 Electron 冒烟从上传按钮发送工作区外的文字样本和扫描样本，模拟系统文件选择结果和模型回复。缺少 Poppler 的 `pdftoppm` 时仅跳过页图用例，文字提取和扫描件无文字层提示仍由集成测试验证。测试不调用 Files API，也不需要模型凭证。
+
+Word 回归使用[到货验收样本](examples/electron/tests/fixtures/到货%20验收.docx)。运行 `npx vitest run tests/integration/runtime.e2e.test.ts -t DOCX` 可查看直接 Read 与带引号的 @ 引用两条路径的断言。首轮无正文，随后工具结果应包含“青松仓库”和对应表格行。[中文签章样本](examples/electron/tests/fixtures/到货验收（签章样本）.docx) 用同一文件分别问数量和印章，测试检查每轮请求，确认仅视觉追问返回图片块，并比对图片字节。标准 Electron 冒烟也会从上传按钮发送普通到货验收样本。单元测试覆盖按行读取、字节预算、解压上限、异常包与取消。
+
+本机 SDK 附件回归使用 `npx vitest run tests/integration/sdkAttachments.e2e.test.ts`，覆盖图片和文档混合输入、原件删除后的按 ID 读取、历史和恢复。打包后可用 `LOOM_TEST_PDF_DOCKER_IMAGE=<本地镜像> npx vitest run tests/integration/dockerPdfUpload.test.ts` 运行真实 Docker 附件回归，覆盖宿主快照、Bridge 按需读取、跨会话恢复及账户隔离。选择带有 sh 和 coreutils 的本地 Linux x64 镜像，测试使用现有镜像并在未指定镜像时跳过。
 
 Electron Docker 接入、TB3 镜像挂载和无界面仿真步骤见 [TB3 Docker 快速上手](examples/electron/docs/tb3-docker-quickstart.md)。
 

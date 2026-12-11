@@ -17,12 +17,18 @@
 首次安装和每次替换 SDK 时，在示例目录显式安装配套的本地归档。该命令同时安装 Demo 依赖。
 
 ```bash
-npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.13.tgz
+npm install --no-save --package-lock=false /path/to/loom-agent-sdk-0.4.14.tgz
 ```
 
 从 SDK 仓库运行示例时，配套归档生成在仓库的 `dist/delivery/`，也可以在示例目录执行 `npm ci`。
 
 ## 运行方式
+
+会话就绪后，点击「添加附件」，可同时选择图片、PDF 和 Word（.docx）。待发送列表中的附件可逐个移除。输入问题并发送后，主进程将本轮选择交给 SDK，历史消息展示该轮提交的附件名称。
+
+SDK 在发送时校验附件，在宿主保留该次发送的快照。Docker 会话通过 SDK 按需读取附件，即使容器中有同名文件也能读到本次所选的内容。文档默认用 Read 在 Runtime 提取正文和表格。扫描页和内嵌图片由模型按需读取。
+
+在「配置」中按实际端点能力设置「模型支持图片输入」和「允许发送原始 PDF」。图片输入和 PDF 页面图像需要支持视觉的端点，PDF 页面图像还需要 Poppler 的 pdftoppm。原始 PDF 仅在启用且端点支持时发送。端点能力在启动或继续会话时生效。
 
 ### 1. 内置 Mock SSE 模式（无需外部 Key）
 

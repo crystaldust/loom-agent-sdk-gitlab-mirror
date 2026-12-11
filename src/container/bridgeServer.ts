@@ -5,14 +5,18 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import { join, posix } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import { z } from 'zod'
+import { MAX_CONCURRENT_ATTACHMENT_READS, SDK_ATTACHMENT_CAPABILITY, type AttachmentReadReply, type AttachmentReadRequest } from '../attachmentProtocol.js'
 import { AgentSdkError, errorMessage, scrubApiKey } from '../errors.js'
-import { realpathCanonical } from '../internalDeps.js'
+import { deriveSdkStoragePaths, inspectHomeDirReadOnly, realpathCanonical, validateSessionIdInput } from '../internalDeps.js'
 import {
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
+  BridgeAttachmentSendParamsSchema,
   BridgeHostToContainerFrameSchema,
   BridgeInitializeParamsSchema,
   BridgeWorkspaceCheckParamsSchema,
+  BridgeHistoryDeleteParamsSchema,
   BridgeHistoryListParamsSchema,
   BridgeHistoryMessagesParamsSchema,
   BridgeHistorySessionParamsSchema,
@@ -23,6 +27,7 @@ import {
   MAX_CONCURRENT_LLM_REQUESTS,
   MAX_LLM_REQUEST_BODY_BYTES,
   type BridgeArtifactVerifyResFrame,
+  type BridgeAttachmentReadResFrame,
   type BridgeLlmResChunkFrame,
   type BridgeLlmResEndFrame,
   type BridgeLlmResErrFrame,
@@ -32,10 +37,10 @@ import {
 import type { ArtifactVerifyCandidateFile } from '../protocol/v1.js'
 import { validateExecutableFile } from '../runtimeResolver.js'
 import { deletePersistedSessionState, SessionOwner } from '../sessionOwner.js'
-import { hasPersistedSessionState, listPersistedSessions, readSessionMessages } from '../sessionStore.js'
+import { hasPersistedSessionState, listPersistedSessions, readPersistedSessionLogId, readSessionMessages } from '../sessionStore.js'
 import { SKILL_CATALOG_WAIT_MS, scanSkillCatalog } from '../skillCatalog.js'
 import { listLocalSkills, MAX_SKILLS_DIRS } from '../skillsStore.js'
-import type { AgentSession, InteractionResponse, RunInput, SkillsStatus } from '../types.js'
+import type { InteractionResponse, RunInput, SkillsStatus } from '../types.js'
 import { checkWorkspacePaths } from './workspaceCheck.js'
 import { SDK_VERSION } from '../version.js'
 import { DEFAULT_CONTAINER_BUNDLE_MOUNT_PATH } from './mountUtils.js'
@@ -57,6 +62,8 @@ const FORWARDED_LLM_REQUEST_HEADERS = new Set([
   'x-stainless-runtime-version',
 ])
 const MAX_SETUP_STDERR_CHARS = 2048
+const HOST_ATTACHMENT_READ_TIMEOUT_MS = 30_000
+const AttachmentStatusParamsSchema = z.strictObject({ runId: z.string().uuid() })
 
 interface ActiveProxyStream {
   res: ServerResponse
@@ -231,7 +238,7 @@ export class ContainerBridgeServer {
   private runtimePath = ''
   private ripgrepPath = ''
 
-  private session: AgentSession | null = null
+  private session: SessionOwner | null = null
   private proxyServer: Server | null = null
   private proxyPort: number | null = null
   private readonly proxyToken = randomBytes(32).toString('hex')
@@ -240,6 +247,7 @@ export class ContainerBridgeServer {
     string,
     { resolve: (res: { ok: true } | { ok: false; error: string }) => void; timer: ReturnType<typeof setTimeout> }
   >()
+  private readonly pendingAttachmentReads = new Map<string, (reply: AttachmentReadReply) => void>()
 
   constructor(private readonly opts: BridgeServerOptions) {
     this.writer = new PriorityNdjsonWriter(opts.output, () => {
@@ -270,6 +278,9 @@ export class ContainerBridgeServer {
         clearTimeout(pending.timer)
         this.pendingArtifactVerifies.delete(reqId)
         pending.resolve({ ok: false, error: 'Bridge shutting down' })
+      }
+      for (const finish of this.pendingAttachmentReads.values()) {
+        finish({ ok: false, error: 'Bridge shutting down' })
       }
       for (const [reqId, active] of this.activeLlmStreams) {
         this.activeLlmStreams.delete(reqId)
@@ -470,6 +481,45 @@ export class ContainerBridgeServer {
     })
   }
 
+  private requestHostAttachmentRead(
+    sessionId: string,
+    request: AttachmentReadRequest,
+    signal: AbortSignal,
+  ): Promise<AttachmentReadReply> {
+    if (this.shuttingDown || signal.aborted || this.session?.sessionId !== sessionId) {
+      return Promise.resolve({ ok: false, error: 'Attachment read is unavailable for this session' })
+    }
+    const { requestId } = request
+    if (this.pendingAttachmentReads.has(requestId)) {
+      return Promise.resolve({ ok: false, error: 'Attachment request is already pending' })
+    }
+    if (this.pendingAttachmentReads.size >= MAX_CONCURRENT_ATTACHMENT_READS) {
+      return Promise.resolve({ ok: false, error: 'Too many concurrent attachment reads. Try again.' })
+    }
+    return new Promise((resolve) => {
+      const finish = (reply: AttachmentReadReply) => {
+        this.pendingAttachmentReads.delete(requestId)
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        resolve(reply)
+      }
+      const cancel = (error: string) => {
+        finish({ ok: false, error })
+        this.writer.writeControl({ kind: 'attachment.read.cancel', requestId })
+      }
+      const onAbort = () => cancel('Attachment read was cancelled')
+      const timer = setTimeout(() => cancel('Host attachment read timed out'), HOST_ATTACHMENT_READ_TIMEOUT_MS)
+      timer.unref()
+      this.pendingAttachmentReads.set(requestId, finish)
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.writer.writeControl({ kind: 'attachment.read.req', sessionId, request })
+    })
+  }
+
+  private handleAttachmentReadRes(frame: BridgeAttachmentReadResFrame): void {
+    this.pendingAttachmentReads.get(frame.requestId)?.(frame.reply)
+  }
+
   private async handleLine(line: string): Promise<void> {
     if (this.shuttingDown) return
     let parsedJson: unknown
@@ -492,6 +542,9 @@ export class ContainerBridgeServer {
         return
       case 'artifact.verify.res':
         this.handleArtifactVerifyRes(frame)
+        return
+      case 'attachment.read.res':
+        this.handleAttachmentReadRes(frame)
         return
       case 'llm.res.head':
         this.handleLlmHead(frame)
@@ -579,7 +632,7 @@ export class ContainerBridgeServer {
         this.replyOk(req.id, {
           protocolVersion: BRIDGE_PROTOCOL_VERSION,
           sdkVersion: SDK_VERSION,
-          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1'],
+          capabilities: ['session-v1', 'history-v1', 'skills-v1', 'llm-tunnel-v1', 'artifact-verify-v1', SDK_ATTACHMENT_CAPABILITY],
           platform: process.platform,
           arch: process.arch,
           ...(typeof process.getuid === 'function' ? { uid: process.getuid() } : {}),
@@ -650,13 +703,16 @@ export class ContainerBridgeServer {
               streamBashOutput: true,
               ...(p.workspaceBinding ? { workspaceBinding: p.workspaceBinding } : {}),
               verifySubmittedFiles: (files) => this.requestHostArtifactVerify(resolvedSessionId || 'pending', files),
+              readAttachment: (request, signal) => this.requestHostAttachmentRead(resolvedSessionId, request, signal),
             },
           )
           resolvedSessionId = created.sessionId
           this.session = created
+          const logId = created.getAttachmentLogId()
           this.replyOk(req.id, {
             sessionId: created.sessionId,
             initialState: created.getState(),
+            ...(logId ? { logId } : {}),
           })
           return
         }
@@ -709,22 +765,40 @@ export class ContainerBridgeServer {
               streamBashOutput: true,
               workspaceBinding: p.workspaceBinding,
               verifySubmittedFiles: (files) => this.requestHostArtifactVerify(p.sessionId, files),
+              readAttachment: (request, signal) => this.requestHostAttachmentRead(p.sessionId, request, signal),
             },
           )
           this.session = resumed.session
+          const logId = resumed.session.getAttachmentLogId()
           this.replyOk(req.id, {
             sessionId: resumed.session.sessionId,
             initialState: resumed.session.getState(),
             turns: resumed.turns,
             nextCursor: resumed.nextCursor,
+            ...(logId ? { logId } : {}),
           })
           return
         }
 
         case BRIDGE_METHODS.sessionSend: {
           if (!this.session) throw new AgentSdkError('session_closed', 'No active session in bridge')
+          if (req.params && ('runId' in req.params || 'attachments' in req.params)) {
+            const parsed = BridgeAttachmentSendParamsSchema.safeParse(req.params)
+            if (!parsed.success) throw new AgentSdkError('protocol_mismatch', 'Invalid attachment send params')
+            const { runId, attachments, ...input } = parsed.data
+            this.replyOk(req.id, await this.session.sendWithAttachmentDescriptors(input, runId, attachments))
+            return
+          }
           const out = await this.session.send(req.params as unknown as RunInput)
           this.replyOk(req.id, out)
+          return
+        }
+
+        case BRIDGE_METHODS.attachmentStatus: {
+          if (!this.session) throw new AgentSdkError('session_closed', 'No active session in bridge')
+          const parsed = AttachmentStatusParamsSchema.safeParse(req.params)
+          if (!parsed.success) throw new AgentSdkError('protocol_mismatch', 'Invalid attachment status params')
+          this.replyOk(req.id, this.session.getAttachmentRunStatus(parsed.data.runId))
           return
         }
 
@@ -782,13 +856,26 @@ export class ContainerBridgeServer {
           return
         }
 
+        case BRIDGE_METHODS.historyAttachmentIdentity: {
+          const { workspaceBinding, sessionId: rawSessionId, userId } = BridgeHistorySessionParamsSchema.parse(req.params)
+          const sessionId = validateSessionIdInput(rawSessionId)
+          const home = inspectHomeDirReadOnly(this.verifiedHomeDir, true, 'session_recovery_failed')
+          const paths = home ? deriveSdkStoragePaths(home, userId) : null
+          const existing = paths ? readPersistedSessionLogId(paths, sessionId) : undefined
+          const logId = paths && existing ? readPersistedSessionLogId(paths, sessionId, workspaceBinding) : undefined
+          const inScope = !existing || logId === existing
+          this.replyOk(req.id, { logId: inScope ? (logId ?? null) : null, inScope })
+          return
+        }
+
         case BRIDGE_METHODS.historyDelete: {
-          const { workspaceBinding, ...p } = BridgeHistorySessionParamsSchema.parse(req.params)
+          const { workspaceBinding, expectedLogId, ...p } = BridgeHistoryDeleteParamsSchema.parse(req.params)
           const deleted = await deletePersistedSessionState(p, {
             homeDir: this.verifiedHomeDir,
             runtimePath: this.runtimePath,
             ripgrepPath: this.ripgrepPath,
             historyWorkspaceBinding: workspaceBinding,
+            expectedLogId,
           })
           this.replyOk(req.id, { deleted })
           return

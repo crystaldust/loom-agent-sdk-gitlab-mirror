@@ -4,7 +4,7 @@
 
 ## 1. 任务输入规范
 
-`send()` 和 `run()` 接收文本指令，并在会话配置了 `skillsDirs` 时支持可选的显式技能触发 `skill`。
+`send()` 和 `run()` 接收文本指令及可选的本机附件。会话配置了 `skillsDirs` 后，也可以通过 `skill` 显式触发技能。
 
 ```ts
 export interface SkillInvocationInput {
@@ -15,13 +15,18 @@ export interface SkillInvocationInput {
 export interface RunInput {
   text: string
   skill?: string | SkillInvocationInput
+  attachments?: readonly AttachmentInput[]
 }
+
+export type AttachmentInput =
+  | { kind: 'file'; path: string; name?: string }
+  | { kind: 'bytes'; bytes: Uint8Array; name: string }
 
 export interface RunOptions {
   signal?: AbortSignal
 }
 
-// AgentSession['send']: (input: RunInput) => Promise<{ runId: string }>
+// AgentSession['send']: (input: RunInput, options?: RunOptions) => Promise<{ runId: string }>
 // AgentSession['run']:  (input: RunInput, options?: RunOptions) => Promise<RunResult>
 ```
 
@@ -29,10 +34,24 @@ export interface RunOptions {
 |---|---|
 | 文本非空校验 | input 必须为对象且 input.text 经 trim() 后长度 > 0，否则 reject AgentSdkError('invalid_config') |
 | 显式技能触发（可选） | input.skill 支持技能名字符串或 { name, args? }（name 匹配 ^[a-z0-9][a-z0-9._-]{0,63}$，args 上限 16 KiB UTF-8）；须先配置 skillsDirs（否则 invalid_config），命中后当轮注入 SKILL.md 正文，历史仅留用户原文，目标缺失或异常以 skills_unavailable 失败 |
-| 取消信号（仅 run 可选） | options.signal 须为合法 AbortSignal（否则 invalid_config）；预取消直接返回 status 为 cancelled 的空结果且不发事件；在途触发时按当前 runId 联动 session.cancel() 并在结束后自动解绑监听 |
+| 取消信号（可选） | options.signal 为 AbortSignal。send 监听到接纳，run 监听到轮次结束。准备阶段的取消停止整批快照，接纳后仍可调用 session.cancel() |
 | 多轮上下文 | 同一 AgentSession 内连续调用 send() 或 run() 时，Runtime 自动保留本会话内存消息历史，实现多轮连续对话与工具协作 |
-| 本机文件输入 | 不提供二进制附件上传 API、attachmentId 或远端文件传输；需要 Agent 读取本地文件时，直接在 text 中给出 workspaceRoot 或已配置目录内的文件路径即可 |
+| 本机附件输入 | 支持 PNG、JPEG、GIF、WebP、PDF、DOCX。传宿主绝对路径或 Uint8Array，SDK 按内容识别格式并整批建立快照。每轮最多 12 件和 128 MiB，单件图片最多 20 MiB，单份文档最多 100 MiB |
 | 跨进程历史恢复 | 默认 create_or_resume 自动将每轮对话与模型检查点写入 ~/.loom/projects/agent-sdk/；重开传入同一 sessionId（或使用 resume_only）即可接续模型上下文与历史正文，无需宿主拼接摘要；临时会话可传 disabled 关闭主存档 |
+
+```ts
+const result = await session.run({
+  text: '核对验收表里的数量，并说明照片中能看到的设备型号。',
+  attachments: [
+    { kind: 'file', path: '/opt/incoming/验收表.docx' },
+    { kind: 'file', path: '/opt/incoming/设备照片.jpg' },
+  ],
+})
+```
+
+配置 `ModelConfig.inputCapabilities.images: true` 后，独立图片会进入首轮模型输入，文档页图和内嵌图片由 `Read` 按需读取。PDF 与 DOCX 首轮仅发送附件描述，后续通过 `Read` 的 `attachment_id` 取内容。原生 PDF 输入需声明 `inputCapabilities.nativePdf: true`，并由 `Read` 显式选择 `pdf_mode: 'native'`。Docker 的 `direct` 模式支持本地文字和图像，原生 PDF 由 `host-proxy` 模式处理。端点的实际能力由接入方确认。 [Read 参数](06-tools-and-permissions.md#41-read--读取文件图像pdfword-与-notebook)
+
+用户消息事件与历史可带有 `attachments`，每项含 `id`、`name`、`mediaType` 和 `size`。持久化历史另返回 `available`，反映该附件所在轮次是否成功完成。完成轮次的 ID 可以在同一会话中再次读取，并可随持久化会话恢复。模型缺少历史媒体所需能力、快照不可读或达到重放预算时，本轮会用文本提示代替相应历史媒体，保留附件引用供后续轮次使用。业务工作区中的现有文件仍可通过 `Read(file_path)` 访问，遵循工作区工具权限。
 
 > 注意：
 > - 请勿在 `send({ text })` / `run({ text })` 中拼接大段行业文档全文。领域文档应放入 `domainKnowledgeDir`，由 Runtime 在每次请求前按预算自动索引、预载入口并通过 `Read` / `Grep` / `Glob` 按需查阅。
