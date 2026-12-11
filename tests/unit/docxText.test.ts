@@ -43,6 +43,19 @@ it('follows the internal main part with strict namespaces, UTF-16 and escaped XM
   const path = docx(paragraph('甲&amp;乙') + '<x:del>' + paragraph('已删除') + '</x:del>' + paragraph('尾段'), { utf16: true })
   await expect(read(path)).resolves.toMatchObject({ content: '甲&乙\n尾段' })
 })
+it('honors direct run vanish values and ignores historical or foreign properties', async () => {
+  const run = (properties: string, content: string) =>
+    '<x:r><x:rPr>' + properties + '</x:rPr>' + content + '</x:r>'
+  const hidden = ['<x:vanish/>', '<x:vanish xmlns:other="urn:other" other:val="off"/>',
+    ...['1', 'true', 'on'].map(v => '<x:vanish x:val="' + v + '"/>')]
+  const visible = [...['0', 'false', 'off'].map(v => '<x:vanish x:val="' + v + '"/>'),
+    '<x:rPrChange x:id="1" x:author="test"><x:rPr><x:vanish/></x:rPr></x:rPrChange>',
+    '<other:vanish xmlns:other="urn:other"/>']
+  const body = '<x:p><x:pPr><x:rPr><x:vanish/></x:rPr></x:pPr>' +
+    hidden.map(prop => run(prop, '<x:t>内部备注</x:t><x:tab/><x:br/>')).join('') +
+    visible.map(prop => run(prop, '<x:t>公开</x:t>')).join('') + '</x:p>'
+  expect(await read(docx(body))).toMatchObject({ content: '公开'.repeat(visible.length), totalLines: 1 })
+})
 it('distinguishes paragraph tab stops from tabs in visible runs', async () => {
   const p = '<x:p><x:pPr><x:tabs><x:tab x:pos="720"/></x:tabs></x:pPr><x:r><x:t>甲</x:t><x:tab/><x:t>乙</x:t></x:r></x:p>'
   await expect(read(docx(p))).resolves.toMatchObject({ content: '甲\t乙' })

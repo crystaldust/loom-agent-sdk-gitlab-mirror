@@ -20,7 +20,7 @@ import { expandPath } from './path.js'
 import { countCharInString } from './stringUtils.js'
 import { count, uniq } from './array.js'
 import { getFsImplementation } from './fsOperations.js'
-import { readdir, stat } from 'fs/promises'
+import { lstat, readdir, stat } from 'fs/promises'
 import type { IDESelection } from '../types/canUseTool.js'
 import { TODO_WRITE_TOOL_NAME } from '../tools/TodoWriteTool/constants.js'
 import { TASK_CREATE_TOOL_NAME } from '../tools/TaskCreateTool/constants.js'
@@ -1884,9 +1884,10 @@ async function processAtMentionedFiles(
 
   const appState = toolUseContext.getAppState()
   const results = await Promise.all(
-    files.map(async ({ filename, lineStart, lineEnd }) => {
+    files.map(async reference => {
       try {
-        const absoluteFilename = expandPath(filename)
+        let selected: AtMentionedFileLines = reference
+        let absoluteFilename = expandPath(selected.filename)
 
         if (
           isFileReadDenied(absoluteFilename, appState.toolPermissionContext)
@@ -1894,10 +1895,24 @@ async function processAtMentionedFiles(
           return null
         }
 
-        if (parse(absoluteFilename).ext.toLowerCase() === '.docx') {
+        if (reference.legacyRange || parse(absoluteFilename).ext.toLowerCase() === '.docx') {
           const access = await FileReadTool.checkPermissions({ file_path: absoluteFilename }, toolUseContext)
           if (access.behavior !== 'allow') return null
         }
+        if (reference.legacyRange) {
+          try {
+            // An existing entry (even a dangling link) wins over the old syntax.
+            await lstat(absoluteFilename)
+          } catch (error) {
+            if (!isENOENT(error)) return null
+            selected = reference.legacyRange
+            absoluteFilename = expandPath(selected.filename)
+            if (isFileReadDenied(absoluteFilename, appState.toolPermissionContext)) return null
+            const access = await FileReadTool.checkPermissions({ file_path: absoluteFilename }, toolUseContext)
+            if (access.behavior !== 'allow') return null
+          }
+        }
+        const { lineStart, lineEnd } = selected
         // Check if it's a directory
         try {
           const stats = await stat(absoluteFilename)
@@ -2742,16 +2757,24 @@ async function getSkillListingAttachments(
 // a feature-gated module so it doesn't leak into external builds.
 
 // Consume the entire quoted path before scanning for other mentions. Characters
-// inside the quotes belong to the filename; only a suffix outside names lines.
+// inside the quotes stay together, including a potential legacy line range.
 const quotedFileMention = /(^|\s)@"((?:\\"|[^"])+)"(?:#L(\d+)(?:-(\d+))?)?/g
 
-export function extractAtMentionedFiles(content: string): AtMentionedFileLines[] {
-  const refs: AtMentionedFileLines[] = []
+export function extractAtMentionedFiles(content: string): AtMentionedReference[] {
+  const refs: AtMentionedReference[] = []
   const remaining = content.replace(quotedFileMention, (_match, space: string, path: string, start?: string, end?: string) => {
     const filename = path.replace(/\\"/g, '"')
     if (!filename.endsWith(' (agent)')) {
       const lineStart = start === undefined ? undefined : Number(start)
-      refs.push({ filename, lineStart, lineEnd: end === undefined ? lineStart : Number(end) })
+      const ref: AtMentionedReference = { filename, lineStart, lineEnd: end === undefined ? lineStart : Number(end) }
+      if (start === undefined && /^[^#]+#L\d+(?:-\d+)?$/.test(filename)) {
+        const range = parseAtMentionedFileLines(filename)
+        if (range.lineStart !== undefined && Number.isSafeInteger(range.lineStart) && range.lineStart > 0 &&
+          range.lineEnd !== undefined && Number.isSafeInteger(range.lineEnd) && range.lineEnd >= range.lineStart) {
+          ref.legacyRange = range
+        }
+      }
+      refs.push(ref)
     }
     return space + '_' // Keep a non-whitespace boundary for adjacent text.
   })
@@ -2803,6 +2826,10 @@ interface AtMentionedFileLines {
   filename: string
   lineStart?: number
   lineEnd?: number
+}
+
+interface AtMentionedReference extends AtMentionedFileLines {
+  legacyRange?: AtMentionedFileLines
 }
 
 export function parseAtMentionedFileLines(

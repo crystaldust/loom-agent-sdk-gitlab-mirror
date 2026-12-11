@@ -401,9 +401,8 @@ it.each([
 
 it('rejects a PDF grown past the size limit before host or Docker staging', async () => {
   const root = mkdtempSync(join(tmpdir(), 'loom-pdf-growth-'))
-  const readable = vi.fn(async () => false)
   const copy = vi.fn(async () => async () => {})
-  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ readable, copy })
+  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ copy })
   try {
     const workspace = join(root, 'workspace')
     mkdirSync(workspace)
@@ -416,7 +415,6 @@ it('rejects a PDF grown past the size limit before host or Docker staging', asyn
       kind: 'docker', containerId: 'a'.repeat(64), mounts: [{ hostPath: workspace, containerPath: '/work', readOnly: false }],
     })).rejects.toThrow('100 MiB')
     expect(readdirSync(workspace)).toEqual([])
-    expect(readable).not.toHaveBeenCalled()
     expect(copy).not.toHaveBeenCalled()
   } finally {
     docker.mockRestore()
@@ -424,12 +422,11 @@ it('rejects a PDF grown past the size limit before host or Docker staging', asyn
   }
 })
 
-it('references Docker PDFs by container path and copies external PDFs into distinct locations', async () => {
+it('stages both workspace and external Docker PDFs in distinct locations', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pdf-mount-'))
   const discard = vi.fn(async () => {})
   const copy = vi.fn(async () => discard)
-  const readable = vi.fn(async () => true)
-  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ readable, copy })
+  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ copy })
   try {
     const mounts = [{ hostPath: dir, containerPath: '/robot', readOnly: false }]
     const workspace = join(dir, 'workspace')
@@ -438,15 +435,13 @@ it('references Docker PDFs by container path and copies external PDFs into disti
       cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), source)
     }
     const prepare = async (source: string) => attachments.prepareDocumentReference(await attachments.selectDocument(source), '/robot/workspace', { kind: 'docker', containerId: 'a'.repeat(64), mounts })
-    expect(await prepare(join(workspace, '图纸.pdf'))).toEqual({ mention: '@"/robot/workspace/图纸.pdf"', discard: undefined })
+    const insideWorkspace = await prepare(join(workspace, '图纸.pdf'))
+    expect(insideWorkspace.mention).toContain('@"/robot/workspace/pdf-attachment-')
     const first = await prepare(join(dir, '图纸.pdf'))
     const second = await prepare(join(dir, '图纸.pdf'))
     expect(first.mention).toContain('@"/robot/workspace/pdf-attachment-')
-    expect(first.mention).not.toBe(second.mention)
-    expect(copy).toHaveBeenCalledTimes(2)
-    expect(readable).toHaveBeenCalledWith('/robot/workspace/图纸.pdf')
-    readable.mockResolvedValue(false)
-    expect((await prepare(join(workspace, '图纸.pdf'))).mention).toContain('/pdf-attachment-')
+    expect(new Set([insideWorkspace.mention, first.mention, second.mention]).size).toBe(3)
+    expect(copy).toHaveBeenCalledTimes(3)
     await first.discard?.()
     expect(discard).toHaveBeenCalledOnce()
   } finally {

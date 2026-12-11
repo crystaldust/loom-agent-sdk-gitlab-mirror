@@ -32,10 +32,6 @@ export function dockerAttachmentWorkspace(target: DockerExecutionTarget, workspa
   const command = (script: string, params: string[], cancel?: AbortSignal) => exec(binary,
     ['exec', ...args, '/bin/sh', '-ec', script, 'attachment', ...params], { timeout: 10_000, maxBuffer: 4096, signal: cancel })
   return {
-    async readable(path: string) {
-      const { stdout } = await command('if [ -f "$1" ] && [ -r "$1" ]; then printf yes; fi', [path], signal)
-      return stdout === 'yes'
-    },
     async copy(directory: string, name: string, file: FileHandle, selectedSize: number) {
       // Create as the Runtime user (or the image default). Keep the directory
       // and file private even on bind mounts with inherited group ACLs.

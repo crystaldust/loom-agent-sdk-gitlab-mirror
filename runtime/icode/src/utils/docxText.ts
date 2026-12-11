@@ -176,6 +176,7 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
   const output = selectedLines(offset, limit, maxBytes)
   const grid = tableGrid(output)
   let drawingDepth = 0
+  let runDepth = 0, runPropertiesDepth = 0, hiddenRunDepth = 0
   let body = false, seenBody = false, depth = 0, skip = 0, text = false
   function configure(parser: SaxesParser<{ xmlns: true }>) {
     const compatibility = compatibilityFilter(parser)
@@ -188,8 +189,16 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
         if (word && depth === 2 && tag.local === 'body') { body = true; seenBody = true }
         return
       }
-      if (word && !drawingDepth) grid.property(tag, depth, skip)
-      if (skip || (word && ignoredWordElements.has(tag.local)) || compatibility.skip(tag, depth)) {
+      if (word && !drawingDepth && !hiddenRunDepth) {
+        grid.property(tag, depth, skip)
+        // Direct run properties precede the content. Ignore old formatting inside rPrChange.
+        if (!skip && runDepth && tag.local === 'rPr' && depth === runDepth + 1) runPropertiesDepth = depth
+        if (runPropertiesDepth && tag.local === 'vanish' && depth === runPropertiesDepth + 1) {
+          const val = Object.values(tag.attributes).find(a => a.uri === tag.uri && a.local === 'val')?.value
+          if (val !== '0' && val !== 'false' && val !== 'off') hiddenRunDepth = runDepth
+        }
+      }
+      if (skip || hiddenRunDepth || (word && ignoredWordElements.has(tag.local)) || compatibility.skip(tag, depth)) {
         skip++
         return
       }
@@ -207,6 +216,7 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
       if (!word) return
       grid.open(tag.local, depth)
       switch (tag.local) {
+        case 'r': runDepth = depth; break
         case 't': text = true; break
         case 'tab': output.write(grid.inCell ? ' ' : '\t'); break
         case 'cr': case 'br': if (grid.inCell) output.write(' '); else output.line(); break
@@ -224,6 +234,9 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
       }
       visibility.close(depth)
       compatibility.close(depth)
+      if (depth === runPropertiesDepth) runPropertiesDepth = 0
+      if (depth === hiddenRunDepth) hiddenRunDepth = 0
+      if (depth === runDepth) runDepth = 0
       depth--
     })
     const characters = (s: string) => {

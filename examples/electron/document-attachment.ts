@@ -41,21 +41,7 @@ function mentionSafe(path: string) {
 
 export async function prepareDocumentReference(attachment: SelectedDocument, workspace: string, target?: DockerExecutionTarget, signal?: AbortSignal) {
   signal?.throwIfAborted()
-  const mounts = target?.mounts
   const docker = target && dockerAttachmentWorkspace(target, workspace, signal)
-  let hostRoot: string
-  if (mounts) {
-    const mount = mounts.filter(item => {
-      const sub = posix.relative(item.containerPath, workspace)
-      return sub !== '..' && !sub.startsWith('../')
-    }).sort((a, b) => b.containerPath.length - a.containerPath.length)[0]
-    if (!mount || mount.readOnly) throw new Error('文档附件需要可写的工作区挂载')
-    const mountRoot = await realpath(mount.hostPath)
-    hostRoot = await realpath(join(mountRoot, posix.relative(mount.containerPath, workspace)))
-    if (!inside(relative(mountRoot, hostRoot))) throw new Error('工作区目录已移出 Docker 挂载')
-  } else {
-    hostRoot = await realpath(workspace)
-  }
   const file = await open(attachment.source, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   const verifyFile = async () => {
     const stat = await file.stat()
@@ -73,23 +59,21 @@ export async function prepareDocumentReference(attachment: SelectedDocument, wor
     if (bytesRead !== header.length || !header.equals(signature)) {
       throw new Error(attachment.extension === '.pdf' ? '文件缺少有效的 PDF 标识' : 'DOCX 文件缺少 ZIP 标识')
     }
-    const sub = relative(hostRoot, attachment.source)
-    // A nested container mount can hide a host workspace file of the same name.
-    const nestedMount = (subpath: string) => mounts?.some(m => {
-      const nested = posix.relative(workspace, m.containerPath)
-      return nested && !nested.startsWith('../') && nested !== '..' &&
-        (subpath === nested || subpath.startsWith(nested + '/'))
-    })
-    const direct = sub.split(sep).join('/')
-    let localPath = direct
-    if (!inside(sub) || !mentionSafe(direct) || nestedMount(direct) || extname(direct).toLowerCase() !== attachment.extension ||
-        (docker && !await docker.readable(posix.join(workspace, direct)))) {
-      const name = mentionSafe(attachment.name) ? attachment.name : 'document' + attachment.extension
-      const prefix = attachment.extension.slice(1) + '-attachment-'
-      if (docker) {
-        const directory = prefix + randomUUID()
-        discard = await docker.copy(directory, name, file, attachment.info.size)
-        localPath = posix.join(directory, name)
+    const name = mentionSafe(attachment.name) ? attachment.name : 'document' + attachment.extension
+    const prefix = attachment.extension.slice(1) + '-attachment-'
+    let runtimePath: string
+    if (docker) {
+      // Even a verified workspace bind can expose different bytes at the same
+      // path. The selected host descriptor is the source for every Docker attachment.
+      const directory = prefix + randomUUID()
+      discard = await docker.copy(directory, name, file, attachment.info.size)
+      runtimePath = posix.join(workspace, directory, name)
+    } else {
+      const hostRoot = await realpath(workspace)
+      const sub = relative(hostRoot, attachment.source)
+      const direct = sub.split(sep).join('/')
+      if (inside(sub) && mentionSafe(direct) && extname(direct).toLowerCase() === attachment.extension) {
+        runtimePath = './' + direct
       } else {
         const directory = await mkdtemp(join(hostRoot, prefix))
         discard = () => rm(directory, { recursive: true, force: true })
@@ -99,11 +83,10 @@ export async function prepareDocumentReference(attachment: SelectedDocument, wor
         } finally {
           await dest.close()
         }
-        localPath = posix.join(basename(directory), name)
+        runtimePath = './' + posix.join(basename(directory), name)
       }
-      await verifyFile()
     }
-    const runtimePath = mounts ? posix.join(workspace, localPath) : './' + localPath
+    if (discard) await verifyFile()
     if (!mentionSafe(runtimePath)) throw new Error('工作区路径包含文档引用无法表示的字符')
     signal?.throwIfAborted()
     return { mention: `@"${runtimePath}"`, discard }

@@ -718,7 +718,7 @@ export const FileReadTool = buildTool({
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
-          content: checkedDocxResults.get(data) ?? renderTextResult(data),
+          content: checkedDocumentResults.get(data) ?? renderTextResult(data),
         }
       }
     }
@@ -731,8 +731,20 @@ function pickLineFormatInstruction(): string {
 
 type TextOutput = Extract<Output, { type: 'text' }>
 
-// Store the exact DOCX payload checked in callInner until the tool mapper uses it.
-const checkedDocxResults = new WeakMap<TextOutput, string>()
+// Preserve the budget-checked PDF or DOCX text verbatim for the tool result.
+const checkedDocumentResults = new WeakMap<TextOutput, string>()
+
+async function checkedDocumentTextResult(
+  data: TextOutput,
+  ext: string,
+  maxTokens: number,
+  showContinuation = false,
+) {
+  const content = renderTextResult(data, showContinuation)
+  await validateContentTokens(content, ext, maxTokens)
+  checkedDocumentResults.set(data, content)
+  return { data }
+}
 
 function renderTextResult(data: TextOutput, showContinuation = false): string {
   const { content, startLine, totalLines, numLines, filePath } = data.file
@@ -943,10 +955,7 @@ async function callInner(
     const { readDocxText } = await import('../../utils/docxText.js')
     const file = await readDocxText(resolvedFilePath, offset, limit ?? MAX_LINES_TO_READ, maxSizeBytes, context.abortController.signal)
     const data: TextOutput = { type: 'text', file: { filePath: file_path, ...file } }
-    const content = renderTextResult(data, limit === undefined)
-    await validateContentTokens(content, ext, maxTokens)
-    checkedDocxResults.set(data, content)
-    return { data }
+    return checkedDocumentTextResult(data, ext, maxTokens, limit === undefined)
   }
 
   // --- PDF ---
@@ -956,9 +965,9 @@ async function callInner(
     if (pdfMode === 'text' || (!pages && deepSeek)) {
       const { readPdfText } = await import('../../utils/pdfText.js')
       const content = await readPdfText(resolvedFilePath, pages, maxSizeBytes, context.abortController.signal)
-      await validateContentTokens(content, ext, maxTokens)
       const numLines = content.split('\n').length
-      return { data: { type: 'text', file: { filePath: file_path, content, numLines, startLine: 1, totalLines: numLines } } }
+      const data: TextOutput = { type: 'text', file: { filePath: file_path, content, numLines, startLine: 1, totalLines: numLines } }
+      return checkedDocumentTextResult(data, ext, maxTokens)
     }
     if (pages) {
       const parsedRange = parsePDFPageRange(pages)

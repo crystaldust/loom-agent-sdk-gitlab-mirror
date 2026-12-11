@@ -61,3 +61,13 @@ it('excludes pictures inside an explicitly hidden VML group and resumes after th
   expect(await finalLine(path)).toBe('验收签章：可见签章' + marker)
   await expect(readDocxImage(path, 2, signal())).rejects.toThrow('No such DOCX image')
 })
+
+it('never selects a hidden run picture, and numbers the next visible run from one', async () => {
+  const hide = (drawing: string) => '<w:rPr><w:vanish/></w:rPr><w:t>内部签章</w:t>' + drawing
+  const hiddenOnly = withDrawing(hide)
+  await expect(readDocxImage(hiddenOnly, 1, signal())).rejects.toThrow('No such DOCX image')
+  const mixed = withDrawing(drawing => hide(drawing) + '</w:r><w:r><w:t>公开签章</w:t>' + drawing)
+  expect(await finalLine(mixed)).toBe('验收签章：公开签章' + marker)
+  await expect(readDocxImage(mixed, 1, signal())).resolves.toEqual(png)
+  await expect(readDocxImage(mixed, 2, signal())).rejects.toThrow('No such DOCX image')
+})

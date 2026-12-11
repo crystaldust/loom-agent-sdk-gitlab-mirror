@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate'
@@ -348,6 +348,29 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     expect(JSON.stringify(requests[2]!.messages)).toContain(jpeg.toString('base64'))
   })
 
+  it('keeps explicitly hidden DOCX notes and drawings out of model requests', async () => {
+    const parts = unzipSync(signedSample)
+    const xml = strFromU8(parts['word/document.xml']!)
+    const drawing = xml.match(/<w:drawing>[\s\S]*?<\/w:drawing>/)![0]
+    const jpeg = readFileSync(new URL('../fixtures/embedded-image.jpg', import.meta.url))
+    parts['word/media/hidden.jpeg'] = jpeg
+    const rels = 'word/_rels/document.xml.rels'
+    parts[rels] = strToU8(strFromU8(parts[rels]!).replace('</Relationships>',
+      '<Relationship Id="hiddenImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hidden.jpeg"/></Relationships>'))
+    parts['[Content_Types].xml'] = strToU8(strFromU8(parts['[Content_Types].xml']!).replace('</Types>',
+      '<Override PartName="/word/media/hidden.jpeg" ContentType="image/jpeg"/></Types>'))
+    const hiddenDrawing = drawing.replace(/r:embed="[^"]+"/, 'r:embed="hiddenImage"')
+    expect(hiddenDrawing).not.toBe(drawing)
+    parts['word/document.xml'] = strToU8(xml.replace(drawing,
+      '<w:rPr><w:vanish/></w:rPr><w:t>内部验收备注</w:t>' + hiddenDrawing + '</w:r><w:r>' + drawing))
+    const { text, requests } = await runDocxRead(Buffer.from(zipSync(parts)), name => '请看印章 @"' + name + '"', {}, true)
+    expect(text.match(/未读取：docx_image=\d+/g)).toEqual(['未读取：docx_image=1'])
+    const messages = JSON.stringify(requests.map(request => request.messages))
+    expect(messages).not.toContain('内部验收备注')
+    expect(messages).not.toContain(jpeg.toString('base64'))
+    expect(JSON.stringify(requests[2]!.messages)).toContain(Buffer.from(parts['word/media/image1.png']!).toString('base64'))
+  })
+
   it('returns a local Read error instead of sending a truncated DOCX image', async () => {
     const parts = unzipSync(signedSample)
     const part = 'word/media/image1.png'
@@ -369,8 +392,8 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     expect(text).toBe('1\t')
   })
 
-  it('retains the requested DOCX line range in the reference sent to the model', async () => {
-    const { first, text } = await runDocxRead(docxSample, name => `请阅读 @"${name}"#L4-5`, { offset: 4, limit: 2 })
+  it.each(['inside', 'outside'])('retains the DOCX line range %s the quotes in the reference sent to the model', async position => {
+    const { first, text } = await runDocxRead(docxSample, name => position === 'inside' ? `请阅读 @"${name}#L4-5"` : `请阅读 @"${name}"#L4-5`, { offset: 4, limit: 2 })
     expect(first).toContain('Use Read with offset 4 and limit 2')
     expect(first).not.toMatch(/青松仓库|十七件/)
     expect(text).toContain('4\t蓝色阀门\t十七件')
@@ -386,6 +409,29 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     expect(first).toContain('Referenced DOCX:')
     expect(first).toContain('清单#1 @备忘.txt 附件.docx')
     expect(first).toContain('Use Read with offset 4 and limit 2')
+  })
+
+  it('resolves legacy quoted line ranges only when the literal filename is absent', async () => {
+    const { first } = await runDocxRead(docxSample, (_name, path) => {
+      const write = (name: string, body: string) => writeFileSync(join(path, '..', name), body)
+      write('old range.txt', ['skip-before', 'legacy-second', 'legacy-third', 'skip-after'].join('\n'))
+      write('both names.txt', 'wrong-fallback')
+      write('both names.txt#L2', 'exact-literal-wins')
+      write('outer range.txt#L2', 'skip-outer-first\nouter-second')
+      write('no fallback.txt', 'wrong-heading-fallback')
+      let dangling = ''
+      if (process.platform !== 'win32') {
+        write('dangling.txt', 'wrong-link-fallback')
+        symlinkSync('missing.txt', join(path, '..', 'dangling.txt#L1'))
+        dangling = ' @"dangling.txt#L1"'
+      }
+      return '请核对 @"old range.txt#L2-3" @"both names.txt#L2" @"outer range.txt#L2"#L2 @"no fallback.txt#heading"' + dangling
+    })
+    expect(first).toContain('legacy-second')
+    expect(first).toContain('legacy-third')
+    expect(first).toContain('exact-literal-wins')
+    expect(first).toContain('outer-second')
+    expect(first).not.toMatch(/skip-before|skip-after|wrong-fallback|skip-outer-first|wrong-heading-fallback|wrong-link-fallback/)
   })
 
   it('enforces the DOCX token budget on the numbered tool result', async () => {
@@ -494,9 +540,13 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     })
   }
 
-  it('can read a smaller page after a PDF exceeds the text budget', async () => {
+  it.each([
+    ['pdf-text-budget.pdf', 'PDF text exceeds the Read budget', 'Monthly inventory report'],
+    // The second page's 2,000 rows fit the token budget until Read adds line numbers.
+    ['pdf-numbered-budget.pdf', 'exceeds maximum allowed tokens', 'Inventory item checked'],
+  ])('can read a smaller PDF page after the text budget is exceeded in %s', async (fixture, expectedError, row) => {
     const workspace = makeTempDir('loom-pdf-budget-')
-    const pdf = readFileSync(new URL('../fixtures/pdf-text-budget.pdf', import.meta.url))
+    const pdf = readFileSync(new URL(`../fixtures/${fixture}`, import.meta.url))
     const filePath = join(workspace, 'report.pdf')
     writeFileSync(filePath, pdf)
     const requests: Record<string, unknown>[] = []
@@ -521,13 +571,13 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
       expect((await session.run({ text: '请阅读 @report.pdf' })).status).toBe('completed')
       expect(requests).toHaveLength(3)
       function toolResult(turn: number, id: string) {
-        const messages = requests[turn]!.messages as { content: { type: string; tool_use_id?: string }[] }[]
+        const messages = requests[turn]!.messages as { content: { type: string; tool_use_id?: string; is_error?: boolean }[] }[]
         return messages.flatMap(message => message.content).find(block => block.type === 'tool_result' && block.tool_use_id === id)
       }
       const failure = toolResult(1, 'page_2')
-      expect(failure).toMatchObject({ is_error: true })
-      expect(JSON.stringify(failure)).toContain('PDF text exceeds the Read budget')
-      expect(JSON.stringify(failure)).not.toContain('Monthly inventory report')
+      expect(failure?.is_error).toBe(true)
+      expect(JSON.stringify(failure)).toContain(expectedError)
+      expect(JSON.stringify(failure)).not.toContain(row)
       expect(JSON.stringify(toolResult(2, 'page_1'))).toContain('Read recovery summary.')
     } finally {
       await session?.dispose()
