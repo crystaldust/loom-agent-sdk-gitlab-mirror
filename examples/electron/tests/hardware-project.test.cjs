@@ -207,7 +207,7 @@ test('selects a direct container profile and keeps its root workspace separate f
       '  command: ["./build.sh"]',
     ].join('\n')],
     [products + 'usv_px4/profiles/offline/profile.yaml', dev +
-      'artifacts:\n  - id: nav\n    target: /opt/agent_platform\n    delivery: mount\n    read_only: true\n'],
+      'artifacts:\n  - id: nav\n    target: /opt/agent_platform\n    workspace_target: /workspace/vendor/nav\n    delivery: mount\n    read_only: true\n'],
   )
   await writeProjectDirectory(source, files)
 
@@ -239,7 +239,8 @@ test('selects a direct container profile and keeps its root workspace separate f
 
   const offline = await importHardwareProject(source, home, 'directory', async () => 'usv_px4/offline')
   assert.notEqual(offline.id, project.id)
-  assert.deepEqual(offline.artifacts.map(artifact => artifact.target), ['/opt/agent_platform'])
+  assert.deepEqual(offline.artifacts.map(artifact => artifact.target), ['/opt/agent_platform', '/workspace/vendor/nav'])
+  assert.equal(offline.artifacts[0].source, offline.artifacts[1].source)
   assert.equal(await readFile(join(offline.root, 'workspace/project.txt'), 'utf8'), 'original source')
 })
 
@@ -274,11 +275,14 @@ test('applies each Artifact contract independently and restores a missing execut
   await writeFile(zip, zipFile(files))
   await assert.rejects(importHardwareProject(zip, home), /Artifact 缺少 setup 文件/)
 
+  const profile = files.find(([file]) => file.endsWith('/profile.yaml'))
+  profile[1] += '    workspace_target: /ros2_ws/vendor/nav\n'
   manifest[1] = JSON.stringify(legacy)
   await writeFile(zip, zipFile(files))
   const project = await importHardwareProject(zip, home)
-  const [artifact] = project.artifacts
+  const [artifact, alias] = project.artifacts
   assert.equal(artifact.setup, '/opt/nav/setup.bash')
+  assert.equal(alias.setup, '/ros2_ws/vendor/nav/setup.bash')
   assert.equal(artifact.rosDistro, 'jazzy')
   await writeFile(join(project.root, 'state/session-fixture'), 'saved state')
   await rm(dirname(artifact.source), { recursive: true })
@@ -303,6 +307,20 @@ test('mounts Artifacts only at explicit Profile targets, leaving the colcon outp
   assert.deepEqual(project.operations.build, {
     name: 'build', workdir: '/ros2_ws', setup: [], command: ['colcon', 'build', '--merge-install'],
   })
+
+  const explicitTarget = profile[1]
+  profile[1] = explicitTarget.replace('    delivery: mount', '    workspace_target: /ros2_ws/prebuilt-nav\n    delivery: mount')
+  await writeFile(zip, zipFile(files))
+  assert.deepEqual((await importHardwareProject(zip, home)).artifacts.map(artifact => artifact.target), ['/ros2_ws/prebuilt-nav'])
+
+  profile[1] = profile[1].replace('workspace_target: /ros2_ws/prebuilt-nav', 'workspace_target: /opt/other')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /workspace_target.*必须在工作区内/)
+
+  profile[1] = explicitTarget.split('\nbuild:')[0].replace('/ros2_ws/prebuilt-nav', '/ros2_ws/src/code/install')
+  await writeFile(zip, zipFile(files))
+  await assert.rejects(importHardwareProject(zip, home), /挂载目标冲突.*\/ros2_ws\/src\/code\/install/)
+  profile[1] = explicitTarget
 
   profile[1] = profile[1].replace('/ros2_ws/prebuilt-nav', '/ros2_ws/install')
   await writeFile(zip, zipFile(files))

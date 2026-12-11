@@ -1,10 +1,9 @@
 /**
- * 保存由 Electron 主进程提交的项目版本。账户图稿只用作首个基线，
- * 正式版本把双图、有效需求、复核和用户确认作为一份记录发布。
+ * 将同一账户的双图、有效需求、复核和用户确认作为一份正式记录发布。
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { firstCapabilityGap, parseAppDesign, resolveCapabilityGaps, type AppDesign } from './app-design'
@@ -31,9 +30,13 @@ const content = {
 }
 export const PROJECT_DESIGN_RESULT_KIND = 'app-design-result'
 const resultSchema = z.strictObject({ kind: z.literal(PROJECT_DESIGN_RESULT_KIND), baseRevision: text.nullable(), ...content })
-const versionSchema = z.strictObject({
-  revision: text, ...content, confirmations: z.array(confirmationSchema),
+const projectMetadataSchema = z.strictObject({
+  revision: text.regex(/^[1-9]\d*$/),
+  goals: content.goals,
+  review: content.review,
+  confirmations: z.array(confirmationSchema),
 })
+const legacyVersionSchema = projectMetadataSchema.extend({ design: content.design })
 export const goalProposalSchema = z.strictObject({
   baseRevision: text.nullable(), question: text,
   options: z.array(z.strictObject({ label: text, changes: z.array(changeSchema) })).min(2).max(4),
@@ -51,8 +54,7 @@ export type ProjectDesignVersion = {
 }
 
 const versionName = /^(\d+)\.json$/
-export const maxDesignJsonBytes = 2 * 1024 * 1024
-export const emptyAccountDesign = 'null\n'
+const maxDesignJsonBytes = 2 * 1024 * 1024
 
 function requirementOnly({ id, source, condition, acceptance }: Goal): Goal {
   return { id, source, condition, acceptance }
@@ -74,31 +76,51 @@ function hash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
 }
 
+export function legacyProjectDesignDirectory(root: string, workspace: string, userId?: string): string {
+  return join(root, hash(JSON.stringify([userId ?? null, workspace])))
+}
+
 export function projectDesignStorageRoot(homeDir: string, userData: string): string {
   return join(realpathSync(homeDir), '.loom', 'agent-sdk', 'electron-demo', hash(realpathSync(userData)))
 }
 
-export function projectDesignDirectory(root: string, workspace: string, userId?: string): string {
-  return join(root, hash(JSON.stringify([userId ?? null, workspace])))
-}
-
 function within(root: string, target: string): boolean {
-  const rel = relative(root, target)
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
+  const rel = caseInsensitive ? relative(root.toLowerCase(), target.toLowerCase()) : relative(root, target)
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-/** 正式存储不能落在绘图 Runtime 自动放行的任何根目录内。 */
-export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[]): void {
+type CheckedToolRoot = {
+  realPath: string
+  sessionPath: string
+}
+
+/** 固定已校验的真实目录，并记录 SDK 启动用的路径。 */
+export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[], workspaceAncestor?: string): Map<string, CheckedToolRoot> {
   const existing = lstatSync(storeRoot, { throwIfNoEntry: false })
   if (existing && (!existing.isDirectory() || realpathSync(storeRoot) !== storeRoot)) {
     throw new Error('正式设计存储目录已变化')
   }
-  for (const root of toolRoots) {
-    const real = realpathSync(root)
-    if (within(real, storeRoot) || within(storeRoot, real)) {
+  const windows = process.platform === 'win32'
+  return new Map(toolRoots.map(root => {
+    const literal = resolve(root)
+    if (windows && [root, literal].some(path => /^[\\/]{2}/.test(path.trim()))) {
+      throw new Error('Windows 本机会话的工具目录须使用本地路径')
+    }
+    let realPath: string
+    try {
+      realPath = realpathSync(literal)
+      if (!lstatSync(realPath).isDirectory()) throw new Error('路径必须指向目录')
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(`无法校验绘图工具目录 ${root}：${detail}`, { cause: error })
+    }
+    if ([literal, realPath].some(path => within(storeRoot, path) || (root !== workspaceAncestor && within(path, storeRoot)))) {
       throw new Error('绘图工具目录与正式设计存储重合，请选择项目专用工作区')
     }
-  }
+    // Windows SDK 验证原路径，拒绝符号链接、junction 和设备路径。
+    return [root, { realPath, sessionPath: windows ? root : realPath }]
+  }))
 }
 
 /** 读取交互提议和项目版本时拒绝链接、特殊文件及超大输入。 */
@@ -126,11 +148,6 @@ export function readDesignJson(path: string, maxBytes = maxDesignJsonBytes): str
   } finally {
     closeSync(fd)
   }
-}
-
-export function readAccountDesignJson(path: string): string | undefined {
-  const raw = readDesignJson(path)
-  return raw === emptyAccountDesign ? undefined : raw
 }
 
 /** 保存时只对照用户选中的目标改动，业务复核结果由 Agent 随图提交。 */
@@ -242,38 +259,81 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
   }
 }
 
-export class ProjectDesignStore {
-  constructor(private readonly directory: string, private readonly accountPath: string) {}
+function checkedDesignFile(design: AppDesign, project: z.infer<typeof projectMetadataSchema>) {
+  const file = { ...design, project }
+  if (Buffer.byteLength(JSON.stringify(file, null, 2) + '\n') > maxDesignJsonBytes) {
+    throw new Error('绘图成果超过 2 MiB')
+  }
+  return file
+}
 
-  private latestVersion(): number {
-    const info = lstatSync(this.directory, { throwIfNoEntry: false })
-    if (info && (!info.isDirectory() || realpathSync(this.directory) !== this.directory)) {
-      throw new Error('正式设计目录已变化')
-    }
-    return info ? readdirSync(this.directory).flatMap(name => {
-      const number = versionName.exec(name)?.[1]
-      return number === undefined ? [] : [Number(number)]
-    }).reduce((max, value) => Math.max(max, value), 0) : 0
+/** 旧文件只有经用户确认才可作为首次结构化提交的输入。 */
+export function readLegacyDesignDraft(path: string): ProjectDesignVersion | undefined {
+  // 旧版曾写出超过读取上限的缩进 JSON，保留原文件并限量读取用于迁移。
+  const raw = readDesignJson(path, 4 * maxDesignJsonBytes)
+  if (raw === undefined || raw.trim() === 'null') return
+  return { revision: `legacy:${hash(raw)}`, design: parseAppDesign(JSON.parse(raw)), goals: [], review: [] }
+}
+
+export class ProjectDesignStore {
+  readonly path: string
+  private migrationFailure?: Error
+
+  constructor(private readonly directory: string, private initialDraft?: ProjectDesignVersion) {
+    this.path = join(directory, 'app-design.json')
   }
 
-  private currentRevision(): string | null {
-    const latest = this.latestVersion()
-    if (latest) return String(latest)
-    const legacy = readAccountDesignJson(this.accountPath)
-    return legacy === undefined ? null : `legacy:${hash(legacy)}`
+  /** 将旧账户正式版本迁入单文件存储。旧目录只读。 */
+  migrate(legacyDirectories: string[], previousFile?: string): void {
+    try {
+      if (readDesignJson(this.path) === undefined && !legacyDirectories.some(directory => this.migrateSavedVersion(directory))) {
+        const raw = previousFile ? readDesignJson(previousFile) : undefined
+        if (raw !== undefined) {
+          const { project, design } = this.parseSavedDesign(raw)
+          this.save(checkedDesignFile(design, project))
+        }
+      }
+      this.migrationFailure = undefined
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.migrationFailure = new Error(`旧账户设计无法迁移，原文件已保留。${detail}`, { cause: error })
+      throw this.migrationFailure
+    }
+  }
+
+  private migrateSavedVersion(legacyDirectory: string): boolean {
+    const previous = lstatSync(legacyDirectory, { throwIfNoEntry: false })
+    if (!previous) return false
+    if (!previous.isDirectory() || realpathSync(legacyDirectory) !== legacyDirectory) {
+      throw new Error('旧正式设计目录已变化')
+    }
+    const latest = readdirSync(legacyDirectory).reduce((max, name) => {
+      const revision = versionName.exec(name)?.[1]
+      return revision === undefined ? max : Math.max(max, Number(revision))
+    }, 0)
+    if (!latest) return false
+    const raw = readDesignJson(join(legacyDirectory, `${latest}.json`))
+    const { design, ...project } = legacyVersionSchema.parse(JSON.parse(raw ?? 'null'))
+    if (project.revision !== String(latest)) throw new Error('正式图的版本号与存储位置不一致')
+    this.save(checkedDesignFile(parseAppDesign(design), project))
+    return true
+  }
+
+  readSaved(): ProjectDesignVersion | undefined {
+    if (this.migrationFailure) throw this.migrationFailure
+    const raw = readDesignJson(this.path)
+    if (raw === undefined) return
+    const { project, design } = this.parseSavedDesign(raw)
+    return { revision: project.revision, design, ...normalizeGoalReview(project) }
+  }
+
+  private parseSavedDesign(raw: string) {
+    const { project, ...design } = JSON.parse(raw)
+    return { project: projectMetadataSchema.parse(project), design: parseAppDesign(design) }
   }
 
   read(): ProjectDesignVersion {
-    const latest = this.latestVersion()
-    if (latest) {
-      const raw = readDesignJson(join(this.directory, `${latest}.json`))
-      const version = versionSchema.parse(JSON.parse(raw ?? 'null'))
-      if (version.revision !== String(latest)) throw new Error('正式图的版本号与存储位置不一致')
-      return { revision: version.revision, design: parseAppDesign(version.design), ...normalizeGoalReview(version) }
-    }
-    const legacy = readAccountDesignJson(this.accountPath)
-    return legacy === undefined ? { revision: null, design: null, goals: [], review: [] }
-      : { revision: `legacy:${hash(legacy)}`, design: parseAppDesign(JSON.parse(legacy)), goals: [], review: [] }
+    return this.readSaved() ?? this.initialDraft ?? { revision: null, design: null, goals: [], review: [] }
   }
 
   /** 工具执行期间核对正式成果及图上证据，校验不写入正式版本。 */
@@ -289,7 +349,7 @@ export class ProjectDesignStore {
     }
     const { baseRevision, design: inputDesign } = parsed.data
     if (baseRevision !== base.revision) throw new Error('绘图成果的基线版本与本轮读取的版本不一致')
-    if (this.currentRevision() !== baseRevision) throw new Error('项目设计已更新，请基于最新版本重新复核')
+    if (this.read().revision !== baseRevision) throw new Error('项目设计已更新，请基于最新版本重新复核')
     if (!inputDesign || typeof inputDesign !== 'object' || !('schemaVersion' in inputDesign)
       || inputDesign.schemaVersion !== 2) throw new Error('正式双图必须使用 app-design v2')
     const design = parseAppDesign(inputDesign)
@@ -303,37 +363,24 @@ export class ProjectDesignStore {
     }
     checkGoalConfirmations(base.goals, goals, confirmations)
     const revision = String((baseRevision && /^\d+$/.test(baseRevision) ? Number(baseRevision) : 0) + 1)
-    const version = { revision, design, goals, review, confirmations }
-    if (Buffer.byteLength(JSON.stringify(version, null, 2) + '\n') > maxDesignJsonBytes) {
-      throw new Error('绘图成果超过 2 MiB')
-    }
-    checkReviewEvidence(base, version, catalog)
-    return version
+    const project = { revision, goals, review, confirmations }
+    checkReviewEvidence(base, { revision, design, goals, review }, catalog)
+    return checkedDesignFile(design, project)
   }
 
-  /** 保存时重新核对项目版本和用户授权，使用排他链接原子保存。 */
-  commit(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[], catalog?: DiagramCatalog): ProjectDesignVersion & { design: AppDesign } {
-    const version = this.prepareVersion(base, input, confirmations, catalog)
+  private save(file: ReturnType<typeof checkedDesignFile>): void {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     if (realpathSync(this.directory) !== this.directory) throw new Error('正式设计目录已变化')
-    const staged = join(this.directory, `.version-${randomUUID()}`)
-    try {
-      writePrivateJsonFile(staged, version)
-      // 首次提交还要防止账户基线在准备落盘期间发生变化。
-      if (this.currentRevision() !== base.revision) throw new Error('项目设计已更新，请基于最新版本重新复核')
-      linkSync(staged, join(this.directory, `${version.revision}.json`))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('项目设计已由其他会话更新，请重新复核')
-      throw error
-    } finally {
-      try {
-        rmSync(staged, { force: true })
-      } catch (error) {
-        // 版本发布后，临时副本清理失败不改变提交结果。
-        console.warn('ELECTRON_PROJECT_DESIGN_CLEANUP_FAILED:', (error as NodeJS.ErrnoException).code ?? 'cleanup failed')
-      }
-    }
-    const { revision, design, goals, review } = version
+    writePrivateJsonFile(this.path, file)
+  }
+
+  /** Electron 对同一 userData 持有单实例锁。校验与发布在同一个同步调用内完成。 */
+  commit(base: ProjectDesignVersion, input: unknown, confirmations: GoalConfirmation[], catalog?: DiagramCatalog): ProjectDesignVersion & { design: AppDesign } {
+    const file = this.prepareVersion(base, input, confirmations, catalog)
+    this.save(file)
+    this.initialDraft = undefined
+    const { project, ...design } = file
+    const { revision, goals, review } = project
     return { revision, design, goals, review }
   }
 }

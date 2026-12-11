@@ -1,7 +1,8 @@
 /** 为 Electron Mock 和冒烟提供双图夹具，以及逐次响应绘图工具的过程。 */
 import { randomUUID } from 'node:crypto'
-import { lstatSync } from 'node:fs'
-import { APP_DESIGN_SKILL, type AppDesign } from './app-design'
+import { dirname } from 'node:path'
+import { APP_DESIGN_SKILL, firstCapabilityGap, resolveCapabilityGaps, type AppDesign } from './app-design'
+import { diagramSkillRestrictions, readDiagramCatalog } from './diagram-availability'
 import { readDesignJson, type ProjectDesignVersion } from './project-design'
 import { mockDrawingToolProbePrompt, nextDrawingToolProbe } from './drawing-tool-probe-mock'
 
@@ -82,14 +83,14 @@ function drawingTool(prefix: string, name: string, input: object) {
 }
 
 /** 按本轮工具结果选择下一步，主进程统一负责发送 SSE。 */
-export function mockDrawingTurn({ text, systemText, messages, blocks, tools, submitted, designPath, allowModelDrawing, probeProjectRoot }: {
+export function mockDrawingTurn({ text, systemText, messages, blocks, tools, submitted, dedicated, allowModelDrawing, probeProjectRoot }: {
   text: string
   systemText: string
   messages: readonly { role: string; content: unknown }[]
   blocks?: readonly MockToolResult[]
   tools?: readonly { name: string }[]
   submitted: boolean
-  designPath?: string
+  dedicated?: boolean
   allowModelDrawing?: boolean
   probeProjectRoot?: () => string
 }): MockDrawingTurn | undefined {
@@ -101,36 +102,28 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
   const hostContext = /<host_drawing_context>\n([^\r\n]+)\n<\/host_drawing_context>/.exec(systemText)?.[1]
   const contextPath: string | undefined = hostContext && JSON.parse(hostContext).contextPath
   const fileStage = fileResult?.tool_use_id?.slice(mockDesignFileToolIdPrefix.length).split('_', 1)[0]
-  const drawingRequest = contextPath
-    ? text || [...messages].reverse().filter(message => message.role === 'user')
-      .map(message => mockMessageText(message.content)).find(Boolean) || ''
-    : explicitDesign ? text
-      : (questionResult || fileResult || submitted) ? [...messages].reverse().map(message => mockMessageText(message.content))
-        .find(message => message.includes(skillMarker)) ?? '' : ''
-  const drawingSkill = drawingRequest.split('</invoked_skill>', 1)[0]
+  if (!contextPath || submitted) return
+  const drawingRequest = text || [...messages].reverse().filter(message => message.role === 'user')
+    .map(message => mockMessageText(message.content)).find(Boolean) || ''
   const changeGoal = drawingRequest.includes(mockDrawingGoalPrompt)
+  const requestedDesign = mockDiagramResult(drawingRequest)
 
-  if (contextPath && submitted) return
-  if (contextPath && !questionResult && !fileResult) {
-    return { tool: drawingTool(mockDesignFileToolIdPrefix + 'context_', 'Read', { file_path: contextPath }) }
-  }
-  if (contextPath && fileStage === 'context' && fileResult?.is_error) {
-    return { text: 'Mock 绘图无法读取本轮绘图上下文。' }
-  }
-  const { currentDesignPath, proposalPath } = contextPath
-    ? JSON.parse(readDesignJson(contextPath) ?? '{}') as Record<string, string> : {}
-
-  if (allowModelDrawing && text === mockAssistantDrawingPrompt && tools?.some(tool => tool.name === 'Skill')) {
+  if (allowModelDrawing && text === mockAssistantDrawingPrompt && !skillResult && !fileResult
+    && tools?.some(tool => tool.name === 'Skill')) {
     return { tool: drawingTool(mockDesignSkillToolIdPrefix, 'Skill', { skill: APP_DESIGN_SKILL, args: '园区报修派单' }) }
   }
-  if (skillResult && (skillResult.is_error || !designPath ||
-    !systemText.includes(`<host_design>\n${JSON.stringify({ designPath })}\n</host_design>`))) {
-    return { text: 'Mock 绘图需要宿主在会话指令中提供当前设计文件路径。' }
+  if (!dedicated && !explicitDesign && !requestedDesign && !skillResult && !fileResult && !questionResult
+    && !drawingRequest.includes(mockDrawingEditPrompt) && !drawingRequest.includes(mockDrawingFollowupPrompt) && !changeGoal) return
+  if (skillResult?.is_error) return { text: 'Mock 绘图无法加载绘图技能。' }
+  if (!questionResult && !fileResult) {
+    return { tool: drawingTool(mockDesignFileToolIdPrefix + 'context_', 'Read', { file_path: contextPath }) }
   }
-  if (explicitDesign && !currentDesignPath && (!designPath || !drawingSkill.includes(JSON.stringify({ designPath })))) {
-    return { text: 'Mock 绘图需要宿主在 Skill 参数中提供当前设计文件路径。' }
+  if (fileStage === 'context' && fileResult?.is_error) {
+    return { text: 'Mock 绘图无法读取本轮绘图上下文。' }
   }
-  if ((fileStage === 'context' || (!contextPath && explicitDesign)) && drawingRequest.includes(mockDrawingClarificationPrompt)) {
+  const { currentDesignPath, proposalPath, catalogPath } = JSON.parse(readDesignJson(contextPath) ?? '{}') as Record<string, string>
+
+  if (fileStage === 'context' && drawingRequest.includes(mockDrawingClarificationPrompt)) {
     return { tool: drawingTool(mockDesignQuestionToolIdPrefix, 'AskUserQuestion', { questions: [{
       header: '派单方式',
       question: '报修信息完整后，应该直接派单还是先确认？',
@@ -155,7 +148,6 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
     const { name, input } = probe.tool
     return { tool: drawingTool(`${mockDesignFileToolIdPrefix}probe-${name}_`, name, input) }
   }
-  if (submitted) return
   if (currentDesignPath) {
     if (fileResult?.is_error) return {}
     if (fileStage === 'context' || (!fileResult && !(changeGoal && questionResult))) {
@@ -164,10 +156,17 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
     const version = JSON.parse(readDesignJson(currentDesignPath) ?? 'null') as ProjectDesignVersion
     if (!changeGoal) {
       const data = mockDrawingResult(version, drawingRequest.includes(mockDrawingEditPrompt))
+      if (drawingRequest === mockCatalogDesignPrompt) {
+        data.design = mockCatalogDesign
+        data.goals = [{ id: 'observe', source: '用无人机定点观测', condition: '开始巡检', acceptance: '完成定点观测' }]
+        data.review = [{ goalId: 'observe', status: 'met', note: '巡检先定点观测', workflowNodeIds: ['observe'] }]
+      } else if (requestedDesign && !explicitDesign) {
+        data.design = requestedDesign
+      }
       if (drawingRequest.includes(mockDrawingFollowupPrompt)) {
         data.design.workflow.nodes.find(node => node.id === 'collect')!.data.label = mockDrawingFollowupLabel
       }
-      return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data }) }
+      return mockDesignSubmission(data, catalogPath)
     }
     const { result, proposal } = mockDrawingGoalChange(version)
     if (fileStage === 'current') {
@@ -181,38 +180,25 @@ export function mockDrawingTurn({ text, systemText, messages, blocks, tools, sub
         options: proposal.options.map(({ label }) => ({ label, description: label })),
       }] }) }
     }
-    return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data: result }) }
+    return mockDesignSubmission(result, catalogPath)
   }
+}
 
-  // 独立文件交付保留 Read、写入、回读、登记的顺序。
-  if (designPath && (explicitDesign || skillResult || questionResult || fileResult)) {
-    if (fileResult?.is_error && !(fileStage === 'read' && !lstatSync(designPath, { throwIfNoEntry: false }))) {
-      return { text: '应用设计文件操作失败。' }
+function mockDesignSubmission(data: ReturnType<typeof mockDrawingResult>, catalogPath?: string): MockDrawingTurn {
+  const catalog = catalogPath && readDiagramCatalog(dirname(catalogPath))
+  if (catalog) {
+    const gaps = resolveCapabilityGaps(data.design.systemDesign, diagramSkillRestrictions(data.design.systemDesign, catalog))
+    for (const review of data.review) {
+      const skillIds = data.design.workflow.nodes.filter(node => review.workflowNodeIds?.includes(node.id))
+        .flatMap(node => node.data.skillIds ?? [])
+      const reason = firstCapabilityGap(gaps, skillIds)
+      if (reason) {
+        review.status = 'unmet'
+        review.note = reason
+      }
     }
-    const progressText = '正在处理工作区设计文件。'
-    if (fileStage === 'read') {
-      return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + 'write_', 'Write', {
-        file_path: designPath, content: JSON.stringify(mockAppDesign),
-      }) }
-    }
-    if (fileStage === 'edit-read') {
-      return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + 'edit_', 'Edit', {
-        file_path: designPath, old_string: '"label":"分派维修工单"', new_string: `"label":"${mockDrawingEditLabel}"`,
-      }) }
-    }
-    if (fileStage === 'verify') {
-      return { text: progressText, tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', {
-        files: [{ path: designPath, name: 'app-design.json', mimeType: 'application/json' }],
-      }) }
-    }
-    const readStage = fileStage === 'write' || fileStage === 'edit' ? 'verify'
-      : text.includes(mockDrawingEditPrompt) ? 'edit-read' : 'read'
-    return { text: progressText, tool: drawingTool(mockDesignFileToolIdPrefix + readStage + '_', 'Read', { file_path: designPath }) }
   }
-  const design = tools?.some(tool => tool.name === 'submit_result') ? mockDiagramResult(text) : undefined
-  if (design) {
-    return { text: `正在整理「${design.title}」的流程和技能。`, tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data: design }) }
-  }
+  return { tool: drawingTool(mockDesignToolIdPrefix, 'submit_result', { data }) }
 }
 
 export function mockDrawingResult(version: ProjectDesignVersion, edit: boolean) {

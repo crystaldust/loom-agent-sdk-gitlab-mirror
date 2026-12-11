@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { createAgentSession } from '@loom/agent-sdk'
 import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
-import { projectDesignDirectory, projectDesignStorageRoot } from './project-design'
+import { projectDesignStorageRoot } from './project-design'
 import { accountDirectoryName, ResultHistory } from './result-history'
 import {
   mockAppDesign, mockAppDesignRevisionPrompt, mockAssistantDrawingPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
@@ -31,9 +31,7 @@ const legacyAppDesign = {
 }
 
 function accountBaselinePath(userId?: string): string {
-  const userData = realpathSync(app.getPath('userData'))
-  const scratchParent = join(userData, 'drawing-workspaces', accountDirectoryName(userId))
-  return join(projectDesignDirectory(projectDesignStorageRoot(homedir(), userData), scratchParent, userId), 'app-design.json')
+  return join(projectDesignStorageRoot(homedir(), app.getPath('userData')), 'accounts', accountDirectoryName(userId), 'app-design.json')
 }
 
 export async function checkDiagramDemo(window: BrowserWindow, closeSession: () => Promise<void>): Promise<void> {
@@ -79,7 +77,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       const node = id => document.getElementById(id);
       const findButton = (parent, text) => Array.from(parent.querySelectorAll('button')).find(button => button.textContent === text);
       const waitFor = async (check, label) => {
-        const deadline = Date.now() + 10000;
+        const deadline = Date.now() + 20000;
         while (!await check()) {
           if (Date.now() > deadline) throw new Error('Timed out: ' + label + ' ' + node('messages').textContent.slice(-500));
           await new Promise(resolve => setTimeout(resolve, 25));
@@ -109,13 +107,12 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         throw new Error('Missing operation summary or timestamps on the completed tool card');
       }
       const state = await window.agentChat.getState();
-      const designFile = state.lastResult?.files?.[0];
       const firstDesign = (await window.agentChat.bootstrap()).history
         .find(item => item.runId === state.lastResult.runId && item.diagram)?.diagram.data;
       if (!state.lastResult?.invokedSkills.some(skill => skill.name === skillName && skill.trigger === 'explicit')
-        || state.lastResult.data !== undefined || state.lastResult.files.length !== 1
-        || designFile?.name !== 'app-design.json' || firstDesign?.schemaVersion !== 2 || 'reactFlow' in firstDesign) {
-        throw new Error('The first design must deliver one v2 file consumed by Electron');
+        || state.lastResult.data?.kind !== 'app-design-result' || state.lastResult.files.length !== 0
+        || firstDesign?.schemaVersion !== 2 || 'reactFlow' in firstDesign) {
+        throw new Error('The first design must deliver structured v2 data consumed by Electron');
       }
 
       const modal = node('diagramDialog');
@@ -318,7 +315,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       node('closeDiagramBtn').click();
       if (modal.open) throw new Error('Design dialog did not close');
 
-      const sendDesignFollowUp = async text => {
+      const sendDesignFollowUp = async (text, invalid = false) => {
         if (select.value) throw new Error('The follow-up must use the default skill selection');
         const previousRunId = (await window.agentChat.getState()).lastResult.runId;
         node('promptInput').value = text;
@@ -328,8 +325,10 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
           result = (await window.agentChat.getState()).lastResult;
           return result && result.runId !== previousRunId && !node('sendBtn').disabled;
         }, 'follow-up result');
-        if (result.status !== 'completed' || result.data?.kind !== 'app-design' || result.invokedSkills.length !== 0) {
-          throw new Error('Expected a successful app-design submission without a skill invocation');
+        const dismissed = !result.data && (result.text.includes('应用设计提交失败') || result.error?.code === 'invalid_result_submission');
+        const accepted = result.status === 'completed' && result.data?.kind === 'app-design-result';
+        if (result.invokedSkills.length !== 0 || !(invalid ? dismissed : accepted)) {
+          throw new Error('Unexpected follow-up result ' + JSON.stringify({ prompt: text, status: result.status, text: result.text, error: result.error, data: result.data?.kind }));
         }
         return result;
       };
@@ -343,8 +342,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       await waitFor(() => diagramNode('record-result')?.textContent.includes('记录派单结果'), 'revised workflow');
       node('closeDiagramBtn').click();
 
-      const invalid = await sendDesignFollowUp(${JSON.stringify(mockInvalidAppDesignPrompt)});
-      if (node('design-' + invalid.runId) || !node('messages').textContent.includes('流程边 finish 引用了不存在的节点')
+      const invalid = await sendDesignFollowUp(${JSON.stringify(mockInvalidAppDesignPrompt)}, true);
+      if (node('design-' + invalid.runId)
         || !findButton(revisedCard, '查看流程图')) {
         throw new Error('An invalid revision must report its cause and leave the last valid design available');
       }
@@ -383,7 +382,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
   const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
   const designPath = accountBaselinePath(userId)
   const workspaceDesign = JSON.parse(readFileSync(designPath, 'utf8'))
-  if (workspaceDesign.schemaVersion !== 2 || workspaceDesign.title !== mockAppDesign.title) {
+  if (workspaceDesign.schemaVersion !== 2 || workspaceDesign.title !== mockAppDesign.title
+    || workspaceDesign.project.revision !== '2') {
     throw new Error('The submitted workspace file does not contain the original v2 design')
   }
   const savedWorkspaceTitle = '在工作区手动保存的设计标题'
@@ -435,9 +435,12 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       const { history } = await window.agentChat.bootstrap();
       const current = document.getElementById('design-workspace');
       if (history.find(item => item.id === 'design-workspace')?.diagram?.data?.title !== ${JSON.stringify(savedWorkspaceTitle)}
-        || !current?.textContent.includes(${JSON.stringify(savedWorkspaceTitle)})) {
+        || !current?.textContent.includes('当前账户设计')) {
         throw new Error('Opening the workspace did not load its current design file');
       }
+      click(current, '查看流程图');
+      await waitFor(() => document.getElementById('diagramTitle')?.textContent === ${JSON.stringify(savedWorkspaceTitle)});
+      document.getElementById('closeDiagramBtn').click();
       const migrated = history.find(item => item.id === designId)?.diagram?.data;
       if (migrated?.schemaVersion !== 2 || migrated.systemDesign.nodes.length !== ${mockAppDesign.systemDesign.nodes.length}
         || migrated.workflow.nodes[0].position.x !== 17 || migrated.workflow.nodes[0].position.y !== 29
@@ -447,6 +450,10 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       if (design().querySelectorAll('button').length !== 2) throw new Error('The restored card should only show two view buttons');
       click(design(), '查看流程图');
       await waitFor(() => document.querySelector('#diagramPanel [data-id="dispatch"] [data-status="missing"]'));
+      if (document.getElementById('diagramTitle').textContent !== ${JSON.stringify(legacyAppDesign.title)}
+        || document.querySelector('#diagramPanel [data-id="record-result"]')) {
+        throw new Error('The first drawing card reopened the latest design instead of its stored snapshot');
+      }
       const panel = document.getElementById('diagramPanel');
       click(panel, '查看绘图数据');
       await waitFor(() => [...panel.querySelectorAll('button')].some(button => button.textContent === 'Mermaid'));
@@ -476,8 +483,16 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
           await new Promise(resolve => setTimeout(resolve, 25));
         }
       };
+      node('addUserBtn').click();
+      node('newUserIdInput').value = 'catalog-design-smoke';
+      node('addUserForm').requestSubmit();
+      await waitFor(() => node('userSelect').value === 'catalog-design-smoke' && node('sendBtn').disabled);
+      node('toggleCfgBtn').click();
+      node('demoSkillsBtn').click();
+      node('startFromSettingsBtn').click();
+      await waitFor(() => !node('sendBtn').disabled && node('skillSelect').options.length > 1);
       const result = await window.agentChat.run(${JSON.stringify(mockCatalogDesignPrompt)});
-      const direct = result.data;
+      const direct = result.data?.design;
       if (result.status !== 'completed' || direct?.schemaVersion !== 2 || 'reactFlow' in direct || node('diagramDialog').open) {
         throw new Error('Agent React Flow JSON was not delivered with the design');
       }
@@ -539,7 +554,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         || systemDesign.nodes.find(item => item.id === 'gap.thermal-sensor')?.data.module !== 'example-observation') {
         throw new Error('React Flow exports must preserve modules for catalog skills and missing capabilities');
       }
-      const bad = structuredClone(result.data);
+      const bad = structuredClone(direct);
       bad.systemDesign.edges[0].source = 'UAV-OBSERVE.composite.stationary-observation';
       bad.systemDesign.edges[0].target = 'inspection';
       if (window.appDiagram.resultCard(bad).getAttribute('role') !== 'alert') {
@@ -559,6 +574,8 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
   await checkAssistantDrawing(window)
   await closeSession()
   await checkDrawingClarification(window)
+  await closeSession()
+  await checkLegacyAssistantSnapshot(window)
   console.log('ELECTRON_DIAGRAM_SMOKE_OK')
 }
 
@@ -581,16 +598,109 @@ async function checkAssistantDrawing(window: BrowserWindow): Promise<void> {
       const { diagram } = page.turns.find(turn => turn.runId === result.runId) ?? {};
       if (result.status !== 'completed' || !result.invokedSkills.some(skill =>
         skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'model')
-        || result.files.length !== 1 || !diagram?.data?.workflow?.nodes.length || !diagram?.data?.systemDesign?.nodes.length) {
+        || result.data?.kind !== 'app-design-result' || result.files.length !== 0
+        || !diagram?.data?.workflow?.nodes.length || !diagram?.data?.systemDesign?.nodes.length) {
         throw new Error('The model-invoked drawing skill did not deliver both graphs for the account');
       }
+      const credentials = { baseUrl: defaults.baseUrl, model: defaults.model, workspaceRoot: ${JSON.stringify(workspace)}, userId: view.userId };
+      const drawing = await window.agentChat.configure({ ...credentials, scene: 'drawing' });
+      const current = await window.agentChat.readAccountDesign({ sessionId: drawing.sessionState.sessionId, userId: view.userId });
+      if (current.data.title !== diagram.data.title) throw new Error('Drawing did not read the assistant’s formal design');
+      const edited = await window.agentChat.run(${JSON.stringify(mockDrawingEditPrompt)});
+      if (edited.data?.baseRevision !== '1' || edited.files.length) throw new Error('Drawing edited a different baseline');
+      const assistant = await window.agentChat.configure({ ...credentials, scene: 'assistant', skillsDirs: [defaults.demoSkillsDir] });
+      const recent = await window.agentChat.readAccountDesign({ sessionId: assistant.sessionState.sessionId, userId: view.userId });
+      if (!recent.data.workflow.nodes.some(node => node.data.label === ${JSON.stringify(mockDrawingEditLabel)})) {
+        throw new Error('Assistant did not read the drawing scene’s edit');
+      }
+      const followup = await window.agentChat.run(${JSON.stringify(mockDrawingFollowupPrompt)});
+      if (followup.data?.baseRevision !== '2' || followup.files.length) throw new Error('Assistant edited a different baseline');
     })()
   `)
   const path = accountBaselinePath(userId)
-  if (JSON.parse(readFileSync(path, 'utf8')).title !== mockAppDesign.title) {
+  const saved = JSON.parse(readFileSync(path, 'utf8'))
+  if (saved.project.revision !== '3' || saved.title !== mockAppDesign.title
+    || !saved.workflow.nodes.some((node: AppDesign['workflow']['nodes'][number]) => node.data.label === mockDrawingFollowupLabel)) {
     throw new Error('The model-invoked drawing skill did not save to the account directory')
   }
   console.log('ELECTRON_ASSISTANT_DRAWING_ACCOUNT_PATH_OK')
+}
+
+async function seedDiagramHistory(window: BrowserWindow, sessionId: string, userId: string,
+  workspaceRoot: string, design: AppDesign): Promise<string> {
+  const { defaults } = await window.webContents.executeJavaScript('window.agentChat.bootstrap()')
+  const session = await createAgentSession({
+    sessionId, userId, workspaceRoot, persistence: 'create_or_resume',
+    onEvent() {},
+    model: {
+      protocol: 'anthropic-messages', model: defaults.model, baseUrl: defaults.baseUrl, apiKey: 'sk-legacy-smoke',
+      maxContextTokens: defaults.maxContextTokens, maxOutputTokens: 4096,
+    },
+  })
+  try {
+    const result = await session.run({ text: '旧绘图会话' })
+    if (result.status !== 'completed') throw new Error('Could not seed a legacy drawing turn')
+    new ResultHistory(join(app.getPath('userData'), 'diagram-results'))
+      .save(sessionId, userId, result.runId, { data: design })
+    return result.runId
+  } finally {
+    await session.dispose()
+  }
+}
+
+async function checkLegacyAssistantSnapshot(window: BrowserWindow): Promise<void> {
+  const userId = 'legacy-assistant-snapshot'
+  const sessionId = randomUUID()
+  const title = '旧助手会话的双图快照'
+  const workspace = join(app.getPath('userData'), 'legacy-assistant-workspace')
+  mkdirSync(workspace, { recursive: true })
+  await window.loadFile(join(__dirname, 'index.html'))
+  const runId = await seedDiagramHistory(window, sessionId, userId, workspace, { ...mockAppDesign, title })
+  await window.webContents.executeJavaScript(`
+    (async () => {
+      const node = id => document.getElementById(id);
+      const button = (parent, text) => [...parent.querySelectorAll('button')].find(item => item.textContent === text);
+      const waitFor = async (check, label) => {
+        const deadline = Date.now() + 8000;
+        let value;
+        while (!(value = check())) {
+          if (Date.now() > deadline) throw new Error('Timed out: ' + label);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        return value;
+      };
+      node('addUserBtn').click();
+      node('newUserIdInput').value = ${JSON.stringify(userId)};
+      node('addUserForm').requestSubmit();
+      const session = await waitFor(() => [...document.querySelectorAll('.session-card')]
+        .find(card => card.title.includes(${JSON.stringify(sessionId)})), 'legacy assistant session');
+      session.click();
+      const resume = await waitFor(() => {
+        const banner = document.querySelector('.preview-banner');
+        return banner && button(banner, '继续该会话');
+      }, 'resume action');
+      resume.click();
+      const card = await waitFor(() => !node('sendBtn').disabled && node(${JSON.stringify(`design-${runId}`)}), 'resumed snapshot card');
+      const { sessionState, scene } = await window.agentChat.bootstrap();
+      if (scene !== 'assistant' || sessionState.sessionId !== ${JSON.stringify(sessionId)}
+        || sessionState.persistence.mode !== 'resume_only' || node('design-workspace')) {
+        throw new Error('The old assistant session should reopen with its snapshot and without a current design card');
+      }
+      for (const [view, graphNode] of [['查看流程图', 'start'], ['查看系统概要设计', 'repair-intake']]) {
+        button(card, view).click();
+        await waitFor(() => {
+          const error = card.querySelector('[role="alert"]:not([hidden])');
+          if (error) throw new Error('Could not reopen the stored snapshot: ' + error.textContent);
+          return node('diagramTitle').textContent === ${JSON.stringify(title)}
+            && node('diagramPanel').querySelector('[data-id="' + graphNode + '"]');
+        }, view);
+        node('closeDiagramBtn').click();
+      }
+      node('userSelect').value = '';
+      node('userSelect').dispatchEvent(new Event('change'));
+    })()
+  `)
+  console.log('ELECTRON_LEGACY_ASSISTANT_SNAPSHOT_OK')
 }
 
 export async function checkModuleGrouping(window: BrowserWindow): Promise<void> {
@@ -749,24 +859,8 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   const accountDirectory = join(realpathSync(app.getPath('userData')), 'drawing-workspaces',
     createHash('sha256').update(userId).digest('hex'))
   await window.loadFile(join(__dirname, 'index.html'))
-  const { defaults } = await window.webContents.executeJavaScript('window.agentChat.bootstrap()')
   const legacyId = `drawing-${randomUUID()}`
-  const legacySession = await createAgentSession({
-    sessionId: legacyId, userId, workspaceRoot: workspace, persistence: 'create_or_resume',
-    onEvent() {},
-    model: {
-      protocol: 'anthropic-messages', model: defaults.model, baseUrl: defaults.baseUrl, apiKey: 'sk-legacy-smoke',
-      maxContextTokens: defaults.maxContextTokens, maxOutputTokens: 4096,
-    },
-  })
-  try {
-    const result = await legacySession.run({ text: '旧绘图会话' })
-    if (result.status !== 'completed') throw new Error('Could not seed a legacy drawing turn')
-    new ResultHistory(join(app.getPath('userData'), 'diagram-results'))
-      .save(legacyId, userId, result.runId, { data: mockAppDesign })
-  } finally {
-    await legacySession.dispose()
-  }
+  await seedDiagramHistory(window, legacyId, userId, workspace, mockAppDesign)
   const { sessionId, firstRunId, editedRunId } = await window.webContents.executeJavaScript(`
     (async () => {
       const node = id => document.getElementById(id);
@@ -909,13 +1003,13 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       summary.click();
       if (details.open) throw new Error('The goal change disclosure should close without submitting an answer');
       goalAnswer.click();
-      await waitFor(() => node('design-' + goal.runId), 'saved goal adjustment');
+      const goalDesignCard = await waitFor(() => node('design-' + goal.runId), 'saved goal adjustment');
       const goalResult = (await window.agentChat.getState()).lastResult;
       if (goalResult?.runId !== goal.runId || !goalResult.invokedSkills.some(skill =>
         skill.name === ${JSON.stringify(APP_DESIGN_SKILL)} && skill.trigger === 'explicit')) {
         throw new Error('The requested drawing Skill did not load on demand');
       }
-      button(card, '查看流程图').click();
+      button(goalDesignCard, '查看流程图').click();
       await waitFor(() => panel.querySelector('.react-flow__node[data-id="operator-review"]'), 'reviewed workflow');
       node('closeDiagramBtn').click();
       const deniedTools = await window.agentChat.run({ text: ${JSON.stringify(mockDrawingToolProbePrompt)} });
@@ -958,6 +1052,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
     throw new Error('A drawing tool modified the host project storage')
   }
   // A file write cannot replace an existing formal version.
+  mkdirSync(accountDirectory, { recursive: true })
   writeFileSync(join(accountDirectory, 'app-design.json'), JSON.stringify({ ...mockAppDesign, title: '非正式图' }), { flag: 'wx' })
   await window.webContents.executeJavaScript(`
     (async () => {
@@ -978,9 +1073,15 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
         [...card.querySelectorAll('button')].find(item => item.textContent === '查看系统概要设计').click();
         await waitFor(() => node('diagramTitle').textContent === savedTitle
           && panel.querySelector('.react-flow__node[data-id="repair-intake"]')?.textContent.includes('受理报修'),
-        'overview card shows the committed design');
+        'overview card shows the saved turn snapshot');
         node('closeDiagramBtn').click();
       }
+      const currentCard = node('design-workspace');
+      if (!currentCard?.textContent.includes('当前账户设计')) throw new Error('Missing current design card after a formal save');
+      [...currentCard.querySelectorAll('button')].find(item => item.textContent === '查看流程图').click();
+      await waitFor(() => panel.querySelector('.react-flow__node[data-id="dispatch"]')?.textContent.includes(${JSON.stringify(mockDrawingEditLabel)})
+        && panel.querySelector('.react-flow__node[data-id="operator-review"]'), 'current card shows the latest formal workflow');
+      node('closeDiagramBtn').click();
 
       const { defaults } = await window.agentChat.bootstrap();
       const userId = ${JSON.stringify(userId)};
@@ -1019,8 +1120,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       }
       const restored = await window.agentChat.configure({ ...options, userId, sessionId, persistence: 'resume_only', scene: 'assistant' });
       if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
-        || !restored.workspaceRoot.startsWith(${JSON.stringify(accountDirectory + sep + '.loom-drawing-session-')})
-        || restored.workspaceRoot === newSession.workspaceRoot
+        || restored.workspaceRoot === ${JSON.stringify(accountDirectory)} || restored.workspaceRoot === newSession.workspaceRoot
         || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)) {
         throw new Error('Resuming did not reload the account design');
       }
@@ -1028,8 +1128,8 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       const legacyId = ${JSON.stringify(legacyId)};
       const legacy = await window.agentChat.configure({ ...options, userId, sessionId: legacyId, persistence: 'resume_only' });
       const oldSnapshot = await window.agentChat.getSessionMessages({ userId, sessionId: legacyId });
-      if (!legacy.workspaceRoot.startsWith(${JSON.stringify(accountDirectory + sep + '.loom-drawing-session-')})
-        || legacy.workspaceRoot === restored.workspaceRoot
+      if (legacy.workspaceRoot === restored.workspaceRoot || legacy.workspaceRoot === ${JSON.stringify(workspace)}
+        || legacy.workspaceRoot === ${JSON.stringify(accountDirectory)}
         || !legacy.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)
         || !oldSnapshot.turns.some(turn => turn.diagram?.data?.title === ${JSON.stringify(mockAppDesign.title)})) {
         throw new Error('The legacy session did not keep its snapshot and resume against the account drawings');

@@ -16,6 +16,8 @@ npm install --no-save --package-lock=false /path/to/loom-agent-sdk.tgz
 
 ZIP 和已解压目录都通过项目的 `release-manifest.json`、`.qywx/qywx.yaml` 和唯一的 Compose Profile 导入。对于 `nav2-jazzy-1.3.14-qywx-example.zip`，Profile 为 `tb3/sim`，镜像以实际的 `compose.yaml` 为准。此示例的 `tb3_nav2` Artifact 只提供演示节点清单，业务镜像提供真实开发依赖。
 
+示例 Profile 把预制件只读挂到 `/opt/tb3_nav2`。`colcon build --merge-install` 在 `/ros2_ws` 执行，将安装树写入工作区的 `/ros2_ws/install`。升级 Demo 后，原 TB3 ZIP 可继续使用。
+
 ```bash
 npm run start:docker
 ```

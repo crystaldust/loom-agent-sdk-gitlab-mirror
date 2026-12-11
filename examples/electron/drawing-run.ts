@@ -3,11 +3,11 @@
  * 模型对话和成果内容都不能代替用户回执。
  */
 import type { InteractionResponse, PendingInteraction } from '@loom/agent-sdk'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { goalProposalSchema, readDesignJson, type Goal, type GoalChange, type GoalConfirmation, type ProjectDesignStore } from './project-design'
-import { writePrivateJsonFile } from './settings'
+import { writePrivateFile, writePrivateJsonFile } from './settings'
 import type { DiagramCatalog } from './diagram-availability'
 
 type Question = Extract<PendingInteraction, { kind: 'question' }>
@@ -25,20 +25,22 @@ const cancelOption = '取消本次变更'
 /** 会话绑定固定入口，每轮提供独立的图稿基线和提议文件。 */
 export class DrawingSessionWorkspace {
   readonly contextPath: string
-  readonly workspaceRoot: string
+  readonly directory: string
 
-  constructor(workspace: string) {
-    this.workspaceRoot = mkdtempSync(join(realpathSync(workspace), '.loom-drawing-session-'))
-    this.contextPath = join(this.workspaceRoot, 'drawing-context.json')
+  constructor(workspace: string, private readonly authoringSource: string) {
+    this.directory = mkdtempSync(join(realpathSync(workspace), '.loom-drawing-session-'))
+    this.contextPath = join(this.directory, 'drawing-context.json')
   }
 
   start(store: ProjectDesignStore, catalog: DiagramCatalog | null, previousSaveError?: string): DrawingRun {
-    if (realpathSync(this.workspaceRoot) !== this.workspaceRoot) throw new Error('绘图会话目录已变化')
-    return new DrawingRun(store, this.workspaceRoot, catalog, { path: this.contextPath, previousSaveError })
+    if (realpathSync(this.directory) !== this.directory) throw new Error('绘图会话目录已变化')
+    return new DrawingRun(store, this.directory, catalog, {
+      path: this.contextPath, authoringSource: this.authoringSource, previousSaveError,
+    })
   }
 
   dispose(): void {
-    rmSync(this.workspaceRoot, { recursive: true, force: true })
+    rmSync(this.directory, { recursive: true, force: true })
   }
 }
 
@@ -53,21 +55,31 @@ export class DrawingRun {
   private cancelled = false
   private disposed = false
 
-  constructor(readonly store: ProjectDesignStore, workspace: string, readonly catalog?: DiagramCatalog | null,
-    private readonly context?: { path: string; previousSaveError?: string }) {
+  readonly catalog?: DiagramCatalog | null
+
+  constructor(readonly store: ProjectDesignStore, workspace: string, catalog?: DiagramCatalog | null,
+    private readonly context?: { path: string; authoringSource?: string; previousSaveError?: string }) {
     this.base = store.read()
     this.directory = mkdtempSync(join(workspace, '.loom-drawing-'))
     this.currentDesignPath = join(this.directory, 'current-design.json')
     this.proposalPath = join(this.directory, 'goal-proposal.json')
     try {
+      const snapshotPath = catalog && context ? join(this.directory, basename(catalog.path)) : undefined
+      if (snapshotPath && catalog) writePrivateFile(snapshotPath, catalog.contents)
+      this.catalog = catalog
       writePrivateJsonFile(this.currentDesignPath, this.base)
-      if (context) writePrivateJsonFile(context.path, {
-        currentDesignPath: this.currentDesignPath,
-        proposalPath: this.proposalPath,
-        baseRevision: this.base.revision,
-        catalogPath: catalog?.path,
-        previousSaveError: context.previousSaveError,
-      })
+      if (context) {
+        const authoringPath = join(this.directory, 'authoring.md')
+        if (context.authoringSource) copyFileSync(context.authoringSource, authoringPath)
+        writePrivateJsonFile(context.path, {
+          currentDesignPath: this.currentDesignPath,
+          proposalPath: this.proposalPath,
+          baseRevision: this.base.revision,
+          catalogPath: snapshotPath,
+          authoringPath: context.authoringSource ? authoringPath : undefined,
+          previousSaveError: context.previousSaveError,
+        })
+      }
     } catch (error) {
       this.dispose()
       throw error

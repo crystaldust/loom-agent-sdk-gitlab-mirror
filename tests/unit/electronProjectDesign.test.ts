@@ -5,76 +5,47 @@ import { describe, expect, it } from 'vitest'
 import type { PendingInteraction, RunResult } from '../../src/types.js'
 import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
-import { AssistantDrawingDraft, completeDrawingResult, initializeAccountDesign, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
+import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
 import { DrawingRun } from '../../examples/electron/drawing-run.js'
-import { assertProjectDesignIsolation, maxDesignJsonBytes, ProjectDesignStore } from '../../examples/electron/project-design.js'
+import { assertProjectDesignIsolation, ProjectDesignStore, readLegacyDesignDraft } from '../../examples/electron/project-design.js'
 
 async function withStore(test: (store: ProjectDesignStore, root: string) => void | Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'loom-project-design-')))
   try {
-    await test(new ProjectDesignStore(join(root, 'versions'), join(root, 'app-design.json')), root)
+    await test(new ProjectDesignStore(join(root, 'formal')), root)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-it('applies the catalog to directly submitted diagrams', () => withStore((_store, root) => {
-  writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({
-    modules: [{ id: 'uav', name: 'UAV', skills: [] }],
-  }))
-  const data = structuredClone(mockAppDesign)
-  data.systemDesign.nodes[0].data.module = 'unlisted-module'
+it('requires a structured account submission for local diagrams', () => {
   const result: RunResult = {
-    runId: 'direct-catalog', status: 'completed', text: '', data, files: [], referenceFiles: [], invokedSkills: [],
+    runId: 'direct-catalog', status: 'completed', text: '', data: mockAppDesign, files: [], referenceFiles: [], invokedSkills: [],
   }
-  const complete = () => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
-    { docker: false, knowledgeDir: root })
-  expect(complete).toThrow('清单没有模组 unlisted-module')
-  delete data.systemDesign.nodes[0].data.module
-  expect(complete()).toMatchObject({ diagram: { data }, savedProject: false })
   expect(() => completeDrawingResult({ runId: result.runId, result }, { allowedHostActions: new Set() },
-    { docker: false })).toThrow('无法读取模组技能清单')
-}))
+    { docker: false })).toThrow('submit_result.data')
+})
 
 describe('Electron 项目设计保存', () => {
-  it('保持宿主基线可读，并按实际持久化字节数拒绝过大的常驻助手草稿', () => withStore((_store, root) => {
+  it('保留旧版超限缩进图稿，并按实际持久化字节数拒绝过大的正式稿', () => withStore((store, root) => {
     const legacy = join(root, 'app-design.json')
-    const canonical = join(root, 'private', 'app-design.json')
-    writeFileSync(legacy, JSON.stringify(mockAppDesign))
-    initializeAccountDesign(canonical, legacy)
-    writeFileSync(legacy, JSON.stringify({ ...mockAppDesign, title: '旧目录中后来写入的图' }))
-    initializeAccountDesign(canonical, legacy)
-    const draft = new AssistantDrawingDraft(canonical, root)
-    const baseline = readFileSync(canonical, 'utf8')
-    expect(JSON.parse(baseline).title).toBe(mockAppDesign.title)
     const data = structuredClone(mockAppDesign)
     for (let i = 0; i < 12000; i++) {
       data.systemDesign.nodes.push({ id: `check-${i}`, position: { x: 0, y: i }, data: { level: 'basic', label: '检查设备状态' } })
     }
     const compact = JSON.stringify(data)
     const pretty = JSON.stringify(parseAppDesign(data), null, 2) + '\n'
-    expect(Buffer.byteLength(compact)).toBeLessThan(maxDesignJsonBytes)
-    expect(Buffer.byteLength(pretty)).toBeGreaterThan(maxDesignJsonBytes)
-    draft.reset()
-    writeFileSync(draft.path, compact)
-    const result: RunResult = {
-      runId: 'oversize', status: 'completed', text: '', invokedSkills: [], referenceFiles: [],
-      files: [{ path: draft.path, name: 'app-design.json', mimeType: 'application/json' }],
-    }
-    writeFileSync(join(root, 'project_cascade.json'), JSON.stringify({ modules: [{ id: 'uav', name: 'UAV', skills: [] }] }))
-    expect(() => completeDrawingResult({ runId: result.runId, result }, { assistantDraft: draft, allowedHostActions: new Set() },
-      { docker: false, knowledgeDir: root, legacySave: { succeeded: true } })).toThrow('账户设计保存后的大小超过 2 MiB')
-    expect(readFileSync(canonical, 'utf8')).toBe(baseline)
-    draft.reset()
-    expect(readFileSync(draft.path, 'utf8')).toBe(baseline)
-    draft.dispose()
-
+    expect(Buffer.byteLength(compact)).toBeLessThan(2 * 1024 * 1024)
+    expect(Buffer.byteLength(pretty)).toBeGreaterThan(2 * 1024 * 1024)
     writeFileSync(legacy, pretty)
-    const recovered = join(root, 'recovered', 'app-design.json')
-    initializeAccountDesign(recovered, legacy)
-    expect(new ProjectDesignStore(join(root, 'versions'), recovered).read().design?.systemDesign.nodes)
-      .toHaveLength(data.systemDesign.nodes.length)
+    expect(readLegacyDesignDraft(legacy)?.design?.systemDesign.nodes).toHaveLength(data.systemDesign.nodes.length)
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const saved = readFileSync(store.path, 'utf8')
+    const submission = { ...mockDrawingResult(first, false), design: data }
+    expect(() => store.commit(first, submission, [])).toThrow('绘图成果超过 2 MiB')
+    expect(readFileSync(store.path, 'utf8')).toBe(saved)
+    expect(readFileSync(legacy, 'utf8')).toBe(pretty)
   }))
 
   it('拒绝漏走必经任务，修正后允许提交，校验本身不保存', () => withStore(store => {
@@ -295,19 +266,64 @@ describe('Electron 项目设计保存', () => {
     writeFileSync(join(root, 'versions', '1.json'), JSON.stringify({
       revision: '1', design, goals: [{ ...goals[0], mustVisit }], review: [legacyReview], confirmations: [],
     }))
+    store.migrate([join(root, 'versions')])
     expect(store.read()).toMatchObject({ goals, review })
     expect(store.read().goals[0]).not.toHaveProperty('mustVisit')
+    expect(JSON.parse(readFileSync(store.path, 'utf8'))).toMatchObject({
+      kind: 'app-design', schemaVersion: 2, project: { revision: '1' },
+    })
+    expect(existsSync(join(root, 'versions', '1.json'))).toBe(true)
+  }))
+
+  it('迁移失败时禁止从空基线保存，迁移成功后接续旧版本', () => withStore((store, root) => {
+    const empty = store.read()
+    const submission = mockDrawingResult(empty, false)
+    const legacyDirectory = join(root, 'versions')
+    const legacyFile = join(legacyDirectory, '7.json')
+    mkdirSync(legacyDirectory)
+    writeFileSync(legacyFile, '{')
+
+    expect(() => store.migrate([legacyDirectory])).toThrow()
+    expect(() => store.read()).toThrow(/旧账户设计无法迁移/)
+    expect(() => store.verify(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
+    expect(() => store.commit(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
+    expect(existsSync(store.path)).toBe(false)
+    expect(readFileSync(legacyFile, 'utf8')).toBe('{')
+
+    const { design, goals, review } = submission
+    const recovered = JSON.stringify({ revision: '7', design, goals, review, confirmations: [] })
+    writeFileSync(legacyFile, recovered)
+    store.migrate([legacyDirectory])
+
+    const base = store.read()
+    expect(base).toMatchObject({ revision: '7', design, goals, review })
+    expect(store.commit(base, mockDrawingResult(base, false), []).revision).toBe('8')
+    expect(readFileSync(legacyFile, 'utf8')).toBe(recovered)
+  }))
+
+  it('copies an existing single-file design into protected storage and leaves its source intact', () => withStore((store, root) => {
+    const previous = new ProjectDesignStore(join(root, 'previous'))
+    const base = previous.read()
+    const version = previous.commit(base, mockDrawingResult(base, false), [])
+    const original = readFileSync(previous.path, 'utf8')
+    store.migrate([join(root, 'missing-versions')], previous.path)
+    expect(store.read()).toEqual(version)
+    store.commit(version, mockDrawingResult(version, false), [])
+    expect(readFileSync(previous.path, 'utf8')).toBe(original)
   }))
 
   it('以工作区旧图为起点，拒绝另一会话重复提交同一版本', () => withStore((store, root) => {
     const legacyPath = join(root, 'app-design.json')
     writeFileSync(legacyPath, JSON.stringify(mockAppDesign))
-    const another = new ProjectDesignStore(join(root, 'versions'), legacyPath)
+    const another = new ProjectDesignStore(join(root, 'formal'), readLegacyDesignDraft(legacyPath))
     const base = another.read()
     const result = mockDrawingResult(base, false)
     result.design.title = '正式设计'
-    expect(store.commit(base, result, []).revision).toBe('1')
+    expect(store.read().revision).toBeNull()
+    expect(another.readSaved()).toBeUndefined()
+    expect(another.commit(base, result, []).revision).toBe('1')
     expect(() => another.commit(base, result, [])).toThrow(/已更新/)
+    expect(() => store.commit(base, result, [])).toThrow(/已更新/)
     expect(store.read().design?.title).toBe('正式设计')
     expect(JSON.parse(readFileSync(legacyPath, 'utf8')).title).toBe(mockAppDesign.title)
   }))
@@ -317,5 +333,8 @@ describe('Electron 项目设计保存', () => {
     mkdirSync(workspace)
     expect(() => assertProjectDesignIsolation(join(root, 'versions'), [root])).toThrow(/重合/)
     expect(() => assertProjectDesignIsolation(join(root, 'versions'), [workspace])).not.toThrow()
+    const file = join(root, 'not-a-directory')
+    writeFileSync(file, '')
+    expect(() => assertProjectDesignIsolation(join(root, 'versions'), [file])).toThrow(/路径必须指向目录/)
   }))
 })

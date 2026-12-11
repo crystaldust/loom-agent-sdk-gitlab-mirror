@@ -50,6 +50,7 @@ function restrictionsForGroup(levels: z.infer<typeof skillsByLevel>): Map<string
 type ModuleSkill = z.infer<typeof moduleCatalog>['modules'][number]['skills'][number]
 export type DiagramCatalog = {
   path: string
+  contents: string
   moduleIds: ReadonlySet<string>
   modules?: ReadonlyMap<string, ReadonlyMap<string, ModuleSkill>>
   restrictions: DiagramSkillRestrictions
@@ -206,11 +207,12 @@ export function readDiagramCatalog(directory: string): DiagramCatalog | undefine
         if (read === 0) break
         length += read
       }
-      if (length > stat.size) throw new Error('Catalog changed while reading')
-      const data: unknown = JSON.parse(buffer.toString('utf8', 0, length))
+      if (length !== stat.size) throw new Error('Catalog changed while reading')
+      const contents = buffer.toString('utf8', 0, length)
+      const data: unknown = JSON.parse(contents)
       if (data && typeof data === 'object' && 'modules' in data) {
         const modules = indexModuleCatalog(moduleCatalog.parse(data).modules)
-        return { path: file, moduleIds: new Set(modules.keys()), modules, restrictions: moduleRestrictions(modules) }
+        return { path: file, contents, moduleIds: new Set(modules.keys()), modules, restrictions: moduleRestrictions(modules) }
       }
       const { deviceModels, exampleDevices, platform } = legacyCatalog.parse(data)
       const models = new Map(deviceModels.map(model => [model.id, restrictionsForGroup(model.skillsByLevel)]))
@@ -223,6 +225,7 @@ export function readDiagramCatalog(directory: string): DiagramCatalog | undefine
       }
       return {
         path: file,
+        contents,
         moduleIds: new Set([...models.keys(), ...exampleDevices.map(device => device.id)]),
         restrictions: Object.fromEntries(restrictions),
       }

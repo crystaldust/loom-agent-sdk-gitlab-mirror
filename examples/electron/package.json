@@ -17,6 +17,7 @@
     "docker:check": "npm run build:ts && node docker-tools.cjs check",
     "start:mock": "npm run start -- --mock",
     "start:smoke": "npm run start -- --smoke",
+    "poststart:smoke": "node --test tests/hardware-project.test.cjs",
     "start:smoke:diagram": "npm run start -- --smoke-diagram",
     "test:hardware": "npm run build:ts && node --test tests/hardware-project.test.cjs"
   },
