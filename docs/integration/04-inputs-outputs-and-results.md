@@ -51,7 +51,7 @@ const result = await session.run({
 
 配置 `ModelConfig.inputCapabilities.images: true` 后，独立图片会进入首轮模型输入，文档页图和内嵌图片由 `Read` 按需读取。PDF 与 DOCX 首轮仅发送附件描述，后续通过 `Read` 的 `attachment_id` 取内容。原生 PDF 输入需声明 `inputCapabilities.nativePdf: true`，并由 `Read` 显式选择 `pdf_mode: 'native'`。Docker 的 `direct` 模式支持本地文字和图像，原生 PDF 由 `host-proxy` 模式处理。端点的实际能力由接入方确认。 [Read 参数](06-tools-and-permissions.md#41-read--读取文件图像pdfword-与-notebook)
 
-用户消息事件与历史可带有 `attachments`，每项含 `id`、`name`、`mediaType` 和 `size`。持久化历史另返回 `available`，反映该附件所在轮次是否成功完成。完成轮次的 ID 可以在同一会话中再次读取，并可随持久化会话恢复。业务工作区中的现有文件仍可通过 `Read(file_path)` 访问，遵循工作区工具权限。
+用户消息事件与历史可带有 `attachments`，每项含 `id`、`name`、`mediaType` 和 `size`。持久化历史另返回 `available`，反映该附件所在轮次是否成功完成。完成轮次的 ID 可以在同一会话中再次读取，并可随持久化会话恢复。模型缺少历史媒体所需能力、快照不可读或达到重放预算时，本轮会用文本提示代替相应历史媒体，保留附件引用供后续轮次使用。业务工作区中的现有文件仍可通过 `Read(file_path)` 访问，遵循工作区工具权限。
 
 > 注意：
 > - 请勿在 `send({ text })` / `run({ text })` 中拼接大段行业文档全文。领域文档应放入 `domainKnowledgeDir`，由 Runtime 在每次请求前按预算自动索引、预载入口并通过 `Read` / `Grep` / `Glob` 按需查阅。

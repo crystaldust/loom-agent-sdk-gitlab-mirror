@@ -100,6 +100,7 @@ describe('self-contained delivery package', () => {
       const notices = readFileSync(join(packageDir, 'dist', 'THIRD_PARTY_NOTICES.txt'), 'utf8')
       expect(notices).toContain('MIT License')
       expect(notices).toContain(readFileSync(join(process.cwd(), 'runtime/icode/vendor/pdfjs-cmaps/LICENSE'), 'utf8'))
+      expect(notices).toContain(readFileSync(join(process.cwd(), 'node_modules/fflate/LICENSE'), 'utf8'))
       const integrationGuide = readFileSync(join(process.cwd(), 'docs', 'integration.md'), 'utf8')
       expect(readFileSync(join(packageDir, 'docs', 'integration.md'), 'utf8')).toBe(integrationGuide)
       expect(readFileSync(join(process.cwd(), 'dist', 'delivery', 'INTEGRATION.md'), 'utf8')).toBe(integrationGuide)

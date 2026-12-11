@@ -1710,20 +1710,20 @@ export function createProductionTurnRunner(
   //（generator .return() 也走 finally），任一路径漏减都会让旧池永不回收（退化成改前的泄漏）。
   const runTurn: TurnRunner = async function* (params) {
     const session = getSession(params.threadId)
+    const dpState = getDirectProviderThreadState(params.threadId)
     const useWorkingCopy = isDirectProviderMode()
     if (useWorkingCopy) {
       session.activeWorking = {
         messages: structuredClone(session.mutableMessages),
         readFileState: cloneFileStateCache(session.readFileState),
       }
-      await restoreSdkAttachmentMedia(session.activeWorking.messages, params.abortController.signal)
+      await restoreSdkAttachmentMedia(session.activeWorking.messages, params.abortController.signal, dpState?.modelConfig?.inputCapabilities)
     }
     const priorAssistantUuids = new Set(
       (session.activeWorking?.messages ?? session.mutableMessages)
         .filter((item) => item.type === 'assistant')
         .map((item) => item.uuid),
     )
-    const dpState = getDirectProviderThreadState(params.threadId)
     if (dpState) {
       dpState.unresolvedSubmitError = undefined
       dpState.turnFatalError = undefined

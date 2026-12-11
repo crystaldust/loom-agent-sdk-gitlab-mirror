@@ -18,6 +18,7 @@ import { hasExited, waitForExit } from '../processTree.js'
 import {
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
+  BridgeAttachmentStatusResultSchema,
   BridgeContainerToHostFrameSchema,
   BridgeHistoryAttachmentIdentityResultSchema,
   BridgeInitializeResultSchema,
@@ -104,6 +105,8 @@ interface PendingBridgeRpc {
   reject: (err: Error) => void
 }
 
+class BridgeReplyError extends AgentSdkError {}
+
 interface InFlightHostRun {
   runId?: string
   preparedRunId?: string
@@ -125,15 +128,14 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
 const activeContainerPersistedLeases = new Set<string>()
 const activeContainerDeleteLeases = new Set<string>()
 
-function makeContainerLeaseKey(
-  verified: VerifiedDockerTarget,
-  accountKey: string | undefined,
-  sessionId: string,
-): string {
-  const scope = verified.realHostStateDir
+function containerStateKey(verified: VerifiedDockerTarget): string {
+  return verified.realHostStateDir
     ? `hostState:${normalizePathKey(verified.realHostStateDir)}`
     : `container:${verified.lockedContainerId}:${verified.stateHomeDir}`
-  return `${scope}\0${accountKey ?? ''}\0${sessionId}`
+}
+
+function makeContainerLeaseKey(verified: VerifiedDockerTarget, accountKey: string | undefined, sessionId: string): string {
+  return `${containerStateKey(verified)}\0${accountKey ?? ''}\0${sessionId}`
 }
 
 function validateSignal(signal: AbortSignal | undefined, label: string): void {
@@ -841,14 +843,20 @@ export class ContainerSessionProxy implements AgentSession {
     })
     for (const runId of await store.listPendingRunIds()) {
       try {
-        const result = await this.callBridgeRpc(BRIDGE_METHODS.attachmentStatus, { runId }, DEFAULT_CONTROL_RPC_TIMEOUT_MS) as
-          { present?: boolean; status?: string }
-        if (result.status === 'completed') await store.complete(runId)
-        else if (result.present === false || ['failed', 'cancelled', 'interrupted'].includes(result.status ?? '')) await store.discard(runId)
+        const result = await this.readAttachmentRunStatus(runId)
+        if (result.present && result.status === 'completed') await store.complete(runId)
+        else if (!result.present || result.status) await store.discard(runId)
       } catch {
         // Keep the snapshot until the authoritative journal can be checked.
       }
     }
+  }
+
+  private async readAttachmentRunStatus(runId: string) {
+    const result = await this.callBridgeRpc(BRIDGE_METHODS.attachmentStatus, { runId }, DEFAULT_CONTROL_RPC_TIMEOUT_MS)
+    const parsed = BridgeAttachmentStatusResultSchema.safeParse(result)
+    if (!parsed.success) throw new AgentSdkError('protocol_mismatch', 'Invalid attachment run status from container bridge')
+    return parsed.data
   }
 
   private async startRun(input: RunInput, resolveRun?: (result: RunResult) => void, signal?: AbortSignal): Promise<{ runId: string }> {
@@ -934,8 +942,19 @@ export class ContainerSessionProxy implements AgentSession {
       }
       runTracker.runId = runId
       runTracker.resolveAdmission({ runId })
-    }, (err: Error) => {
+    }, async (err: Error) => {
       if (this.inFlightRun !== runTracker || runTracker.runId) return
+      if (err instanceof BridgeReplyError && runTracker.preparedRunId) {
+        const runId = runTracker.preparedRunId
+        try {
+          const status = await this.readAttachmentRunStatus(runId)
+          if (!status.present && this.inFlightRun === runTracker && !runTracker.runId) await this.snapshotStore?.discard(runId)
+        } catch {
+          // Without a verified status the published batch remains available for recovery.
+        }
+      }
+      if (this.inFlightRun !== runTracker || runTracker.runId) return
+      runTracker.attachmentController?.abort()
       this.inFlightRun = null
       runTracker.rejectAdmission(err)
     })
@@ -1216,7 +1235,8 @@ export class ContainerSessionProxy implements AgentSession {
           request.selection.pages !== undefined || request.selection.docx_image !== undefined) {
           throw new Error('Native PDF reads require the whole document')
         }
-        reply = { ok: true, content: [{ type: 'document', data: NATIVE_PDF_HOST_REFERENCE + request.attachmentId }] }
+        reply = { ok: true, content: [{ type: 'document', data: NATIVE_PDF_HOST_REFERENCE + request.attachmentId,
+          encodedBytes: Math.ceil(resolved.descriptor.size / 3) * 4 }] }
       } else {
         reply = await readAttachmentSnapshot(resolved.path, request.selection, signal)
       }
@@ -1262,7 +1282,7 @@ export class ContainerSessionProxy implements AgentSession {
       pending.resolve(frame.result)
     } else {
       pending.reject(
-        new AgentSdkError(
+        new BridgeReplyError(
           (frame.error?.code as AgentErrorCode) ?? 'runtime_crashed',
           scrubApiKey(frame.error?.message ?? 'Container bridge request failed', this.normalizedModel.apiKey),
         ),
@@ -1697,23 +1717,30 @@ export class ContainerSessionProxy implements AgentSession {
 
   private reconcileRunOnDisconnect(tracker: InFlightHostRun, crashReason: string): void {
     tracker.attachmentController?.abort()
-    const knownRunId = tracker.runId ?? this.stateSnapshot.activeRun?.runId ?? tracker.preparedRunId
+    let knownRunId = tracker.runId ?? this.stateSnapshot.activeRun?.runId
+    const candidateRunId = knownRunId ?? tracker.preparedRunId
     const isPersisted = this.stateSnapshot.persistence.mode !== 'disabled'
-    if (knownRunId) this.discardIncompleteThinking(knownRunId)
+    let inspected: ReturnType<typeof inspectJournalRunForRecovery> | undefined
 
-    // Three-state journal reconciliation when hostStateDir is mounted
-    if (isPersisted && this.verifiedTarget.realHostStateDir && knownRunId) {
+    if (isPersisted && this.verifiedTarget.realHostStateDir && candidateRunId) {
       const sdkPaths = deriveSdkStoragePathsFromLoomRoot(this.verifiedTarget.realHostStateDir, this.accountKey)
-      const inspected = this.attachmentLogId
-        ? inspectJournalRunForRecovery(sdkPaths, this.sessionId, this.attachmentLogId, knownRunId)
-        : inspectLatestJournalRunBySessionId(sdkPaths, this.sessionId, knownRunId)
+      inspected = this.attachmentLogId
+        ? inspectJournalRunForRecovery(sdkPaths, this.sessionId, this.attachmentLogId, candidateRunId)
+        : inspectLatestJournalRunBySessionId(sdkPaths, this.sessionId, candidateRunId)
+      if (inspected.matchingLog && inspected.hasTurnStarted) knownRunId ??= candidateRunId
       if (tracker.preparedRunId && inspected.matchingLog && (!inspected.hasTurnStarted || inspected.turnFinishedStatus)) {
         const settle = inspected.turnFinishedStatus === 'completed'
-          ? this.snapshotStore?.complete(knownRunId)
-          : this.snapshotStore?.discard(knownRunId)
+          ? this.snapshotStore?.complete(candidateRunId)
+          : this.snapshotStore?.discard(candidateRunId)
         void settle?.catch(() => {})
       }
+    }
 
+    if (knownRunId) {
+      this.discardIncompleteThinking(knownRunId)
+      tracker.resolveAdmission({ runId: knownRunId })
+    }
+    if (knownRunId && inspected) {
       const terminalStatus = inspected.turnFinishedStatus ?? 'interrupted'
       const verifiedFiles: ArtifactFileRef[] = terminalStatus === 'completed'
         ? Array.from(new Map(
@@ -1843,7 +1870,7 @@ async function runOneShotBridgeCommand<T>(options: {
   workspaceRoot?: string
   outputDir?: string
   verifiedTarget?: VerifiedDockerTarget
-  beforeDelete?: (readIdentity: () => Promise<unknown>) => Promise<false | { expectedLogId?: string | null }>
+  beforeDelete?: (readIdentity?: () => Promise<unknown>) => Promise<false | { expectedLogId?: string | null }>
 }): Promise<{ result: T; verified: VerifiedDockerTarget }> {
   const { target, method, params, timeoutMs, signal, internalDeps } = options
   const workspaceCheck = method === BRIDGE_METHODS.workspaceCheck
@@ -1973,8 +2000,10 @@ async function runOneShotBridgeCommand<T>(options: {
         ? params
         : { ...params, workspaceBinding: verifiedWorkspaceBinding(verified) }
     let extra: { expectedLogId?: string | null } = {}
-    if (options.beforeDelete && capabilities.includes(SDK_ATTACHMENT_CAPABILITY)) {
-      const next = await options.beforeDelete(() => sendRpc(BRIDGE_METHODS.historyAttachmentIdentity, scopedParams, timeoutMs))
+    if (options.beforeDelete) {
+      const readIdentity = capabilities.includes(SDK_ATTACHMENT_CAPABILITY)
+        ? () => sendRpc(BRIDGE_METHODS.historyAttachmentIdentity, scopedParams, timeoutMs) : undefined
+      const next = await options.beforeDelete(readIdentity)
       if (next === false) {
         completed = true
         return { result: { deleted: false } as T, verified }
@@ -2190,11 +2219,10 @@ export async function deleteContainerPersistedSession(
   activeContainerDeleteLeases.add(leaseKey)
 
   try {
-    const scope = { sessionId, accountKey }
+    const scope = { sessionId, accountKey, deletionNamespace: containerStateKey(verified) }
     const pending = await AttachmentStore.pendingDeletions(scope)
     const cleanup = new Set<string>()
     let markedLogId: string | undefined
-    let supportsConditionalDelete = false
     const { result } = await runOneShotBridgeCommand<{ deleted: boolean }>({
       target: options.executionTarget,
       workspaceRoot,
@@ -2207,7 +2235,10 @@ export async function deleteContainerPersistedSession(
       timeoutMs: DEFAULT_SESSION_DELETE_TIMEOUT_MS,
       internalDeps: { ...internalDeps, adapter },
       beforeDelete: async (readIdentity) => {
-        supportsConditionalDelete = true
+        if (!readIdentity) {
+          if (pending.length > 0) throw new AgentSdkError('protocol_mismatch', 'Container bridge does not support conditional attachment deletion')
+          return {}
+        }
         const identity = BridgeHistoryAttachmentIdentityResultSchema.safeParse(await readIdentity())
         if (!identity.success) throw new AgentSdkError('protocol_mismatch', 'Invalid container attachment journal identity')
         if (!identity.data.inScope) return false
@@ -2219,9 +2250,6 @@ export async function deleteContainerPersistedSession(
         return { expectedLogId: logId }
       },
     })
-    if (!supportsConditionalDelete && pending.length > 0) {
-      throw new AgentSdkError('protocol_mismatch', 'Container bridge does not support conditional attachment deletion')
-    }
     if (result.deleted && markedLogId) cleanup.add(markedLogId)
     for (const logId of cleanup) await new AttachmentStore({ ...scope, logId }).discardAll()
     return result.deleted || cleanup.size > 0

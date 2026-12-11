@@ -37,7 +37,8 @@ export const AttachmentContentSchema = z.discriminatedUnion('type', [
     mediaType: z.enum(['image/jpeg', 'image/png', 'image/gif', 'image/webp']),
     data: BoundedData,
   }),
-  z.strictObject({ type: z.literal('document'), data: BoundedData }),
+  z.strictObject({ type: z.literal('document'), data: BoundedData,
+    encodedBytes: z.number().int().positive().max(MAX_ATTACHMENT_RESPONSE_BYTES).optional() }),
 ])
 export type AttachmentContent = z.infer<typeof AttachmentContentSchema>
 

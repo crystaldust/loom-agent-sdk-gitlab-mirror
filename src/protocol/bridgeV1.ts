@@ -60,6 +60,10 @@ export const BridgeHistoryAttachmentIdentityResultSchema = z.strictObject({
   logId: z.string().min(1).max(256).nullable(),
   inScope: z.boolean(),
 })
+export const BridgeAttachmentStatusResultSchema = z.discriminatedUnion('present', [
+  z.strictObject({ present: z.literal(false) }),
+  z.strictObject({ present: z.literal(true), status: z.enum(['completed', 'failed', 'cancelled', 'interrupted']).optional() }),
+])
 export const BridgeHistoryMessagesParamsSchema = BridgeHistorySessionParamsSchema.extend({
   before: z.string().optional(),
   limitTurns: z.number().optional(),

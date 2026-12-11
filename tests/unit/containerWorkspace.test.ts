@@ -1,10 +1,12 @@
 import { EventEmitter, once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChildProcess } from 'node:child_process'
+import { SDK_ATTACHMENT_CAPABILITY } from '../../src/attachmentProtocol.js'
+import { AttachmentStore } from '../../src/attachmentStore.js'
 import { HostLlmProxy } from '../../src/container/hostLlmProxy.js'
 import {
   canonicalizeHostWorkspaceIdentity,
@@ -29,6 +31,7 @@ import {
 import { AgentSdkError } from '../../src/errors.js'
 import { computeProjectKey, deriveSdkStoragePathsFromLoomRoot, getSessionJournalPath, realpathCanonical } from '../../src/internalDeps.js'
 import { JOURNAL_FORMAT, JOURNAL_VERSION } from '../../src/journalSchema.js'
+import { deletePersistedSessionState } from '../../src/sessionOwner.js'
 import type { SessionOptions } from '../../src/types.js'
 import { SDK_VERSION } from '../../src/version.js'
 
@@ -879,6 +882,59 @@ describe('HostLlmProxy and priority framing', () => {
 })
 
 describe('Offline read-only history, container-locked delete, and three-state disconnect reconciliation', () => {
+  it('never sweeps another journal root’s pending attachment deletion', async () => {
+    const root = makeTempDir('loom-delete-attachment-')
+    const workspace = join(root, 'ws')
+    const stateA = join(root, 'state-a')
+    const stateB = join(root, 'state-b')
+    for (const path of [workspace, stateA, stateB]) mkdirSync(path)
+    const bundleDir = createMockBundleDir(root)
+    const sessionId = 'delete-attachment'
+    const logId = 'log-a'
+    const store = new AttachmentStore({ homeDir: root, sessionId, logId })
+    const [attachment] = await store.prepare('run-a', [{ kind: 'bytes', name: 'sample.pdf', bytes: Buffer.from('%PDF-1.4\n') }])
+    await store.complete('run-a')
+    const attempts = async (stateDir: string, currentLogId: string | null, failDelete = false) => {
+      const child = new FakeChildProcess()
+      child.stdin.on('end', () => child.fail())
+      child.stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) {
+          const frame = JSON.parse(line)
+          const respond = (result: unknown) => child.stdout.write(JSON.stringify({ kind: 'res', id: frame.id, ok: true, result }) + '\n')
+          if (frame.method === 'bridge/initialize') respond({ protocolVersion: 'v1', sdkVersion: SDK_VERSION,
+            capabilities: ['history-v1', SDK_ATTACHMENT_CAPABILITY], platform: 'linux', arch: 'x64' })
+          if (frame.method === 'history/attachmentIdentity') respond({ logId: currentLogId, inScope: true })
+          if (frame.method === 'history/delete') {
+            if (!failDelete) respond({ deleted: false })
+            else child.stdout.write(JSON.stringify({ kind: 'res', id: frame.id, ok: false,
+              error: { code: 'session_busy', message: 'Journal is still active' } }) + '\n')
+          }
+        }
+      })
+      return deleteContainerPersistedSession({ sessionId, workspaceRoot: '/ws', executionTarget: {
+        kind: 'docker', containerId: LOCKED_HEX_ID, hostStateDir: stateDir,
+        mounts: [{ hostPath: workspace, containerPath: '/ws' }],
+      } }, { explicitBundleDir: bundleDir, adapter: makeFakeAdapter({
+        container: { mounts: [
+          { type: 'bind', source: bundleDir, destination: '/opt/loom', rw: false },
+          { type: 'bind', source: stateDir, destination: '/var/loom-home/.loom', rw: true },
+          { type: 'bind', source: workspace, destination: '/ws', rw: true },
+        ] }, onSpawn: () => child as unknown as ChildProcess,
+      }) })
+    }
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', root)
+    try {
+      await expect(attempts(stateA, logId, true)).rejects.toMatchObject({ code: 'session_busy' })
+      await expect(attempts(stateB, null)).resolves.toBe(false)
+      await expect(deletePersistedSessionState({ sessionId }, { homeDir: root })).resolves.toBe(false)
+      expect(await store.resolve(attachment!.id)).toBeDefined()
+      await expect(attempts(stateA, null)).resolves.toBe(true)
+      expect(await store.resolve(attachment!.id)).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('reads history offline from hostStateDir and refuses delete when container is stopped', async () => {
     const root = makeTempDir('loom-offline-history-')
     const loomRoot = join(root, 'host-loom')
@@ -1006,7 +1062,7 @@ describe('Offline read-only history, container-locked delete, and three-state di
               kind: 'res',
               id: frame.id,
               ok: true,
-              result: { protocolVersion: 'v1', sdkVersion: SDK_VERSION, capabilities: ['session-v1'], platform: 'linux', arch: 'x64' },
+              result: { protocolVersion: 'v1', sdkVersion: SDK_VERSION, capabilities: ['session-v1', SDK_ATTACHMENT_CAPABILITY], platform: 'linux', arch: 'x64' },
             }) + '\n')
           } else if (frame.method === 'session/create') {
             fakeProc.stdout.write(JSON.stringify({
@@ -1015,6 +1071,7 @@ describe('Offline read-only history, container-locked delete, and three-state di
               ok: true,
               result: {
                 sessionId: 'sess_disc',
+                logId: 'log_disc',
                 initialState: {
                   sessionId: 'sess_disc',
                   sessionInstanceId: 'inst_1',
@@ -1026,6 +1083,8 @@ describe('Offline read-only history, container-locked delete, and three-state di
                 },
               },
             }) + '\n')
+          } else if (frame.method === 'session/attachmentStatus') {
+            fakeProc.stdout.write(JSON.stringify({ kind: 'res', id: frame.id, ok: true, result: { present: false } }) + '\n')
           } else if (frame.method === 'session/send') {
             onSend(frame, fakeProc)
           }
@@ -1080,6 +1139,38 @@ describe('Offline read-only history, container-locked delete, and three-state di
     expect(c1.events.some((e) => e.type === 'run.completed')).toBe(false)
     await c1.session.dispose().catch(() => {})
 
+    const bytes = readFileSync(join(process.cwd(), 'examples/electron/tests/fixtures/文字 样本.pdf'))
+    const attachmentInput = { text: 'read attachment', attachments: [{ kind: 'bytes' as const, name: 'fixture.pdf', bytes }] }
+    const hostHome = makeTempDir('loom-attachment-disconnect-home-')
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', hostHome)
+    try {
+      const beforeAdmission = await openWithFakeExec((_req, proc) => setImmediate(() => proc.fail()))
+      try {
+        let outcome: unknown
+        void beforeAdmission.session.run(attachmentInput).catch(error => { outcome = error })
+        await vi.waitFor(() => expect(outcome).toMatchObject({ code: 'runtime_crashed' }), { timeout: 1_000 })
+        expect(beforeAdmission.events.some(event => event.type === 'run.completed')).toBe(false)
+      } finally {
+        await beforeAdmission.session.dispose()
+      }
+
+      const rejected = await openWithFakeExec((req, proc) => {
+        proc.stdout.write(JSON.stringify({ kind: 'res', id: req.id, ok: false,
+          error: { code: 'invalid_config', message: 'Invalid skill' } }) + '\n')
+      })
+      try {
+        await expect(rejected.session.send({ ...attachmentInput, skill: 'invalid skill' }))
+          .rejects.toMatchObject({ code: 'invalid_config' })
+        await expect(new AttachmentStore({ homeDir: hostHome, sessionId: 'sess_disc', logId: 'log_disc' }).listPendingRunIds())
+          .resolves.toEqual([])
+      } finally {
+        rejected.fakeProc.fail()
+        await rejected.session.dispose()
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
     // Case 2: Disconnect AFTER admission, before turn.finished -> emits interrupted
     const c2 = await openWithFakeExec((req, proc) => {
       proc.stdout.write(JSON.stringify({
@@ -1102,8 +1193,9 @@ describe('Offline read-only history, container-locked delete, and three-state di
     expect(res2.status).toBe('interrupted')
     await c2.session.dispose().catch(() => {})
 
-    // Case 3: Disconnect AFTER turn.finished(completed) written to journal -> reconciles as completed!
+    // A completed journal admits the prepared attachment run even when neither the reply nor events arrive.
     const c3 = await openWithFakeExec((req, proc) => {
+      const runId = req.params.runId
       writeFileSync(
         journalPath,
         [
@@ -1119,16 +1211,19 @@ describe('Offline read-only history, container-locked delete, and three-state di
             seq: 1,
             ts: 1000,
           }),
-          JSON.stringify({ type: 'turn.started', runId: 'run_3', messageId: 'm1', text: 'hi', seq: 2, ts: 1001 }),
-          JSON.stringify({ type: 'turn.finished', runId: 'run_3', status: 'completed', contextOffset: 10, seq: 3, ts: 1002 }),
+          JSON.stringify({ type: 'turn.started', runId, messageId: runId, text: 'hi', seq: 2, ts: 1001, attachments: req.params.attachments }),
+          JSON.stringify({ type: 'turn.finished', runId, status: 'completed', contextOffset: 10, seq: 3, ts: 1002 }),
         ].join('\n') + '\n',
       )
-      proc.stdout.write(JSON.stringify({ kind: 'res', id: req.id, ok: true, result: { runId: 'run_3' } }) + '\n')
       setTimeout(() => proc.fail(), 15)
     })
-    const res3 = await c3.session.run({ text: 'hello' })
-    expect(res3.status).toBe('completed')
-    await c3.session.dispose().catch(() => {})
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', hostHome)
+    try {
+      await expect(c3.session.run(attachmentInput)).resolves.toMatchObject({ status: 'completed' })
+    } finally {
+      vi.unstubAllEnvs()
+      await c3.session.dispose()
+    }
 
     // The started event confirms admission even if the following RPC reply is lost.
     const c4 = await openWithFakeExec((_req, proc) => {

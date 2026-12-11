@@ -69,6 +69,8 @@ export interface AttachmentStoreOptions {
   logId?: string
   sessionInstanceId?: string
   workspaceBindingKey?: string
+  /** Verified journal storage root for deletion recovery. Omit for native sessions. */
+  deletionNamespace?: string
 }
 
 export interface ResolvedAttachment {
@@ -77,7 +79,8 @@ export interface ResolvedAttachment {
   runId: string
 }
 
-type AttachmentDeletionScope = Pick<AttachmentStoreOptions, 'homeDir' | 'accountKey' | 'sessionId' | 'workspaceBindingKey'>
+type AttachmentDeletionScope = Pick<AttachmentStoreOptions,
+  'homeDir' | 'accountKey' | 'sessionId' | 'workspaceBindingKey' | 'deletionNamespace'>
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code
@@ -91,8 +94,13 @@ function deletionMarkerName(record: DeletionRecord): string {
   return `${hash(JSON.stringify([record.logId, record.workspaceBindingKey ?? null]))}.json`
 }
 
-function deletionSegments(sessionId: string, accountKey?: string): string[] {
-  return [...vaultSegments, normalizeAccountKeyInput(accountKey) ?? 'default', 'deletions', validateSessionIdInput(sessionId)]
+function deletionSegments({ sessionId, accountKey, deletionNamespace }: AttachmentDeletionScope): string[] {
+  if (deletionNamespace !== undefined && !deletionNamespace.trim()) {
+    throw new AgentSdkError('invalid_config', 'Attachment deletion namespace must not be empty')
+  }
+  const namespace = deletionNamespace === undefined ? 'native' : `namespace-${hash(deletionNamespace)}`
+  // Unscoped markers do not identify a journal storage root and are never discovered as retries.
+  return [...vaultSegments, normalizeAccountKeyInput(accountKey) ?? 'default', 'deletions', validateSessionIdInput(sessionId), namespace]
 }
 
 function pathContains(root: string, path: string): boolean {
@@ -204,7 +212,7 @@ export class AttachmentStore {
     this.protectedRoots = [paths.baseSdkStateDir, paths.baseSdkProjectsDir]
     this.vaultRoot = join(this.home, ...vaultSegments)
     this.accountSegments = [...vaultSegments, accountKey ?? 'default']
-    this.deletionDirectorySegments = deletionSegments(sessionId, accountKey)
+    this.deletionDirectorySegments = deletionSegments(options)
     if (options.logId) {
       this.deletion = { version: 1, logId: options.logId,
         ...(options.workspaceBindingKey !== undefined ? { workspaceBindingKey: options.workspaceBindingKey } : {}) }
@@ -394,7 +402,7 @@ export class AttachmentStore {
   static async pendingDeletions(options: AttachmentDeletionScope): Promise<string[]> {
     const home = inspectHomeDirReadOnly(options.homeDir, true, 'session_recovery_failed')
     if (!home) return []
-    const segments = deletionSegments(options.sessionId, options.accountKey)
+    const segments = deletionSegments(options)
     const directory = inspectRelativeChainReadOnly(home, segments, 'dir')
     if (!directory.exists) return []
     const records: string[] = []

@@ -168,6 +168,32 @@ describe('SDK host attachment snapshots', () => {
     expect(await namedDefault.resolve(retained!.id, 'run')).toBeDefined()
   })
 
+  it('isolates pending deletions by journal storage root while keeping the snapshot address stable', async () => {
+    const options = { homeDir, ...scope }
+    const firstRoot = { ...options, deletionNamespace: 'docker-state-a' }
+    const secondRoot = { ...options, logId: 'other-log', deletionNamespace: 'docker-state-b' }
+    const first = new AttachmentStore(firstRoot)
+    const second = new AttachmentStore(secondRoot)
+    const bytes = await readFile(sample('文字 样本.pdf'))
+    const input = { kind: 'bytes' as const, name: 'report.pdf', bytes }
+    const [attachment] = await first.prepare('run', [input])
+    await first.complete('run')
+    await second.prepare('run', [input])
+    await first.markDeletion()
+    await second.markDeletion()
+
+    expect(await AttachmentStore.pendingDeletions(firstRoot)).toEqual([firstRoot.logId])
+    expect(await AttachmentStore.pendingDeletions(secondRoot)).toEqual([secondRoot.logId])
+    expect(await AttachmentStore.pendingDeletions(options)).toEqual([])
+    const reopened = new AttachmentStore({ ...firstRoot, deletionNamespace: secondRoot.deletionNamespace })
+    expect(await reopened.resolve(attachment!.id)).toEqual(await first.resolve(attachment!.id))
+
+    await second.discardAll()
+    expect(await AttachmentStore.pendingDeletions(secondRoot)).toEqual([])
+    expect(await AttachmentStore.pendingDeletions(firstRoot)).toEqual([firstRoot.logId])
+    expect(await first.resolve(attachment!.id)).toBeDefined()
+  })
+
   it('rejects files over the byte budget and refuses a source in protected storage', async () => {
     const store = new AttachmentStore({ homeDir, ...scope })
     const source = join(homeDir, 'large.pdf')

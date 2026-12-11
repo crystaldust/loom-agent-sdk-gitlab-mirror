@@ -59,10 +59,17 @@ npm --prefix examples/electron run test:hardware
 
 `--allow-same-version` 仅用于候选版本的本地验证。若核对出 0.4.14 已有交付记录，本轮所有变更统一升级版本再生成交付包。验收记录保存源与目标 SHA、实际命令、退出码、用例计数、环境、模型端点能力和日志位置。
 
-## 0.4.14 候选验收记录
+## 0.4.14 首轮候选验收记录
 
 - `npm run typecheck` 与三平台本地候选打包通过，SDK 归档 SHA-256 为 `23f7f9ac500f254eb263cf723e89e958d43b5ad0854f6768e2e5e0a67da08b01`。
 - 全量 `npm test` 通过 565 项，默认跳过 8 项。真实 macOS Runtime 的 PDF、DOCX 定向测试通过 24 项。使用 0.4.13 真实 Runtime 尝试恢复附件日志，得到明确拒绝，原日志逐字节保持不变。
 - 单独启用的 Colima Linux x64 Docker 测试通过，使用实际 Bridge、Runtime 与受控 SSE。原件删除后可读取 PDF 和 DOCX，恢复会话后可按 ID 读取，换账户后访问被拒，清理会话成功。原生 PDF 的出站字节与原件一致，绑定目录内的日志未保存原始 Base64。
 - macOS Electron 从候选归档重新安装并通过标准冒烟。同一会话依次读取文字 PDF、扫描 PDF 和 DOCX + PNG。绘图冒烟和 11 项硬件项目回归通过。
 - 客户原生 Linux 主机、Windows 原生宿主及真实目标模型端点保留为发布验收项。当前交付是本地构建候选包和 GitLab 实现分支。
+
+## 替代 MR !16 复审
+
+- 删除重试按已核验的日志状态根查找标记。回归验证两个 Docker 状态根和本机的同名会话各自处理，旧状态根重新对账时仍可回收快照。
+- Docker 明确拒绝后按 Bridge 的接纳状态回收本批。断线时分别验证无接纳证据会结束等待，以及仅有持久化日志时仍可返回已经完成的轮次。
+- 真实 Runtime 验证视觉会话切换到纯文本模型后可继续对话。重新启用视觉能力后，原图能从保留的历史引用重新展开。单测覆盖历史内容超预算、快照缺失和取消。
+- 最终包 SHA-256 为 `4b7d32a07547ee9421e640184066aee42e30f827f6f09fa0dc2d0404022e9daf`。全量 `npm test` 通过 571 项，默认跳过 8 项。基于同一候选包复跑 macOS Electron 冒烟、11 项硬件项目回归及 Colima Linux x64 Docker 验证，均通过。 [MR !16](https://gitlab.aicoda.tech/shuzongfei/loom-agent-sdk/-/merge_requests/16)

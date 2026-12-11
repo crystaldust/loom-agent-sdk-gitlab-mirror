@@ -102,8 +102,11 @@ const docxNotices = ['yauzl', 'pend', 'saxes', 'xmlchars'].map(name => {
   const license = name === 'saxes' ? join(ROOT, 'runtime', 'icode', 'vendor', 'saxes-LICENSE') : join(dir, 'LICENSE')
   return name + ' ' + version + '\n\n' + readFileSync(license, 'utf8')
 }).join('\n\n')
+const fflateDir = join(ROOT, 'node_modules', 'fflate')
+const { version: fflateVersion } = JSON.parse(readFileSync(join(fflateDir, 'package.json'), 'utf8'))
+const fflateNotice = `fflate ${fflateVersion}\n\n${readFileSync(join(fflateDir, 'LICENSE'), 'utf8')}`
 writeFileSync(
   join(ROOT, 'dist', 'THIRD_PARTY_NOTICES.txt'),
-  `Zod ${zodVersion}\n\n${readFileSync(join(zodDir, 'LICENSE'), 'utf8')}\n\nripgrep ${ripgrepVersion}\n\n${ripgrepNotices}\n\nunpdf and PDF.js\n\n${pdfNotices}\n\n${docxNotices}`,
+  `Zod ${zodVersion}\n\n${readFileSync(join(zodDir, 'LICENSE'), 'utf8')}\n\nripgrep ${ripgrepVersion}\n\n${ripgrepNotices}\n\nunpdf and PDF.js\n\n${pdfNotices}\n\n${docxNotices}\n\n${fflateNotice}`,
 )
 console.log('Built minified single-file ESM and CJS SDK bundles.')
