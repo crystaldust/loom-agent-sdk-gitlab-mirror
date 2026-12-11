@@ -192,3 +192,32 @@ it('resolves mixed ID forms for dependencies and applies absence under the graph
   mixed.systemDesign.nodes.push({ ...mixed.systemDesign.nodes[0], id: `uav.${patrol.id}` })
   expect(() => validateCatalogDesign(parseAppDesign(mixed), catalog)).toThrow('只能对应一个概要节点')
 })
+
+it('deduplicates trailing capability-gap suffixes and surfaces available module skills and basic-gap guidance on errors', () => {
+  const withDupSuffix = structuredClone(design)
+  withDupSuffix.systemDesign.nodes[1].data.label = '声光驱离（能力缺失）'
+  withDupSuffix.workflow.nodes[1].data.label = '执行声光驱离 (能力缺失)'
+  const parsed = parseAppDesign(withDupSuffix)
+  expect(parsed.systemDesign.nodes[1].data.label).toBe('能力缺失 · 声光驱离')
+  expect(parsed.workflow.nodes[1].data.label).toBe('能力缺失 · 执行声光驱离')
+
+  const catalog = readCatalog({ modules: [{ id: 'uav', name: 'UAV', skills: [patrol, takeoff] }] })!
+  const unknownSkill = catalogDesign()
+  unknownSkill.systemDesign.nodes.push({
+    id: 'uav.unknown_thermal', position: { x: 0, y: 220 },
+    data: { label: '红外识别', level: 'basic', module: 'uav' },
+  })
+  expect(() => validateCatalogDesign(parseAppDesign(unknownSkill), catalog))
+    .toThrow(/模组 uav 的清单没有技能 uav\.unknown_thermal.*可用技能 ID：uav\.patrol、uav\.takeoff/)
+
+  const invalidGap = catalogDesign()
+  invalidGap.systemDesign.nodes.push({
+    id: 'gap.uav.dispersal', position: { x: 0, y: 220 },
+    data: { label: '声光驱离', level: 'composite', module: 'uav', capabilityGap: '缺少声光驱离技能' },
+  })
+  invalidGap.systemDesign.edges.push({
+    id: 'bad-gap-edge', source: 'gap.uav.dispersal', target: `uav.${takeoff.id}`,
+  })
+  expect(() => validateCatalogDesign(parseAppDesign(invalidGap), catalog))
+    .toThrow(/缺失技能 gap\.uav\.dispersal.*使用基础节点.*不能有依赖出边/)
+})

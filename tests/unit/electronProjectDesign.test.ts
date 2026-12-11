@@ -7,7 +7,7 @@ import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-de
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
 import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
-import { DrawingRun } from '../../examples/electron/drawing-run.js'
+import { DrawingRun, DrawingSessionWorkspace } from '../../examples/electron/drawing-run.js'
 import { assertProjectDesignIsolation, ProjectDesignStore, readLegacyDesignDraft } from '../../examples/electron/project-design.js'
 
 async function withStore(test: (store: ProjectDesignStore, root: string) => void | Promise<void>) {
@@ -336,5 +336,262 @@ describe('Electron 项目设计保存', () => {
     const file = join(root, 'not-a-directory')
     writeFileSync(file, '')
     expect(() => assertProjectDesignIsolation(join(root, 'versions'), [file])).toThrow(/路径必须指向目录/)
+  }))
+
+  it('兼容目标提案中的 before/description、选项括号备注差异及缺失的末尾取消项，并保持防篡改消费语义', () => withStore(async (store, root) => {
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const run = new DrawingRun(store, root)
+    try {
+      const goal = first.goals[0]
+      const updatedGoal = { ...goal, condition: '仅采集失败时', acceptance: '采集失败必须经人工确认后派单' }
+      const question = '是否将人工确认范围缩小为仅采集失败？'
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: Number(first.revision),
+        header: '目标变更确认',
+        question,
+        options: [
+          {
+            label: '缩小目标范围',
+            description: '巡检异常直接归档',
+            changes: [{ goalId: goal.id, before: goal, after: updatedGoal }],
+          },
+          {
+            label: '保持原目标不变（本条将无法达成）',
+            changes: [],
+          },
+        ],
+      }))
+
+      const askedLabel = '缩小目标范围（推荐）'
+      const displayed = run.captureQuestion({
+        interactionId: 'q-tolerant',
+        runId: 'run-tolerant',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: `${question} `,
+          options: [
+            { label: askedLabel, description: '巡检异常直接归档' },
+            { label: '保持原目标不变', description: '本条将无法达成' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(existsSync(run.proposalPath)).toBe(false)
+      expect(displayed.goalChangeDetails).toEqual([{
+        label: askedLabel,
+        changes: [{ before: goal, after: updatedGoal }],
+      }])
+
+      // 捕获后再次写入 proposalPath 不得影响已绑定的授权选项（防 TOCTOU）
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question,
+        options: [{ label: askedLabel, changes: [{ goalId: goal.id, after: null }] }],
+      }))
+
+      await run.respond({ kind: 'question', interactionId: 'q-tolerant', answers: { goal: askedLabel } }, async () => {
+        run.resolve('q-tolerant', 'responded')
+      })
+
+      const submission = mockDrawingResult(first, false)
+      submission.goals = [updatedGoal]
+      expect(() => run.verify(submission)).not.toThrow()
+      expect(run.commit(submission)).toMatchObject({ revision: '2', goals: [updatedGoal] })
+    } finally {
+      run.dispose()
+    }
+  }))
+
+  it('回收同会话内误写到上一轮失效目录的同基线提案，并拒绝过期基线提案', () => withStore(async (store, root) => {
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace)
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const session = new DrawingSessionWorkspace(workspace, join(process.cwd(), 'examples/electron/skills/app-diagram-authoring/references/authoring.md'))
+    try {
+      const turn1 = session.start(store, undefined)
+      const staleProposalPath = turn1.proposalPath
+      turn1.dispose()
+
+      const turn2 = session.start(store, undefined)
+      try {
+        const goal = first.goals[0]
+        const updatedGoal = { ...goal, acceptance: '值班员复核后派单' }
+        mkdirSync(join(staleProposalPath, '..'), { recursive: true })
+        writeFileSync(staleProposalPath, JSON.stringify({
+          baseRevision: '999',
+          question: '是否调整验收条件？',
+          options: [
+            { label: '调整验收条件', changes: [{ goalId: goal.id, after: updatedGoal }] },
+            { label: '取消本次变更', changes: [] },
+          ],
+        }))
+        const staleDisplay = turn2.captureQuestion({
+          interactionId: 'q-stale',
+          runId: 'run-2',
+          kind: 'question',
+          questions: [{
+            id: 'goal',
+            question: '是否调整验收条件？',
+            options: [{ label: '调整验收条件' }, { label: '取消本次变更' }],
+          }],
+        })
+        expect(staleDisplay.goalChangeDetails).toBeUndefined()
+        expect(existsSync(join(staleProposalPath, '..'))).toBe(false)
+
+        const badSubmission = mockDrawingResult(first, false)
+        badSubmission.goals = [updatedGoal]
+        expect(() => turn2.verify(badSubmission)).toThrow(/与本轮用户确认不一致[\s\S]*写到了上一轮已失效的旧目录/)
+
+        // 若误写到上一轮路径但 baseRevision 与本轮一致，可安全绑定并清理残留目录
+        mkdirSync(join(staleProposalPath, '..'), { recursive: true })
+        writeFileSync(staleProposalPath, JSON.stringify({
+          baseRevision: first.revision,
+          question: '是否调整验收条件？',
+          options: [
+            { label: '调整验收条件', changes: [{ goalId: goal.id, after: updatedGoal }] },
+            { label: '取消本次变更', changes: [] },
+          ],
+        }))
+        const recoveredDisplay = turn2.captureQuestion({
+          interactionId: 'q-recovered',
+          runId: 'run-2',
+          kind: 'question',
+          questions: [{
+            id: 'goal',
+            question: '是否调整验收条件？',
+            options: [{ label: '调整验收条件' }, { label: '取消本次变更' }],
+          }],
+        })
+        expect(recoveredDisplay.goalChangeDetails).toHaveLength(1)
+        expect(existsSync(join(staleProposalPath, '..'))).toBe(false)
+        await turn2.respond({ kind: 'question', interactionId: 'q-recovered', answers: { goal: '调整验收条件' } }, async () => {
+          turn2.resolve('q-recovered', 'responded')
+        })
+        expect(() => turn2.verify(badSubmission)).not.toThrow()
+      } finally {
+        turn2.dispose()
+      }
+    } finally {
+      session.dispose()
+    }
+  }))
+
+  it('在 verify 阶段明确诊断先提问后写提案与确认后拷贝偏差，指引免重复提问修复', () => withStore(async (store, root) => {
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const run = new DrawingRun(store, root)
+    try {
+      const goal = first.goals[0]
+      // 模拟先调用 AskUserQuestion、后写入 proposalPath 的错误顺序
+      run.captureQuestion({
+        interactionId: 'q-order',
+        runId: 'run-diag',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '是否合并步骤并改写目标？',
+          options: [{ label: '改写目标' }, { label: '取消本次变更' }],
+        }],
+      })
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '是否合并步骤并改写目标？',
+        options: [{ label: '改写目标', changes: [{ goalId: goal.id, after: { ...goal, acceptance: '合并后派单' } }] }],
+      }))
+      const submission = mockDrawingResult(first, false)
+      submission.goals = [{ ...goal, acceptance: '合并后派单' }]
+      expect(() => run.verify(submission)).toThrow(/与本轮用户确认不一致[\s\S]*AskUserQuestion 之后写入[\s\S]*恢复为本轮基线值/)
+
+      // 绑定并确认后，若提交的 goals 与已确认 after 有字面偏差，明确提示直接采用已确认对象且勿重复提问
+      const confirmedAfter = { ...goal, acceptance: '人工确认后派单' }
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '是否改为人工确认后派单？',
+        options: [
+          { label: '改为人工确认', changes: [{ goalId: goal.id, after: confirmedAfter }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      run.captureQuestion({
+        interactionId: 'q-confirmed',
+        runId: 'run-diag',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '是否改为人工确认后派单？',
+          options: [{ label: '改为人工确认' }, { label: '取消本次变更' }],
+        }],
+      })
+      await run.respond({ kind: 'question', interactionId: 'q-confirmed', answers: { goal: '改为人工确认' } }, async () => {
+        run.resolve('q-confirmed', 'responded')
+      })
+      submission.goals = [{ ...goal, acceptance: '人工确认后再派单（手误多字）' }]
+      expect(() => run.verify(submission)).toThrow(/与本轮用户确认不一致[\s\S]*用户已确认该目标变更，请勿重复提问/)
+    } finally {
+      run.dispose()
+    }
+  }))
+
+  it('支持 AskUserQuestion 对长选项标签的无歧义缩写对齐，并严格拒绝否定极性反转', () => withStore((store, root) => {
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const run = new DrawingRun(store, root)
+    try {
+      const goal = first.goals[0]
+      const updatedGoal = { ...goal, acceptance: '经 tb3 到点后由值班员人工拍照并派单' }
+      const question = '请选择地面核查与拍照方式：'
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question,
+        options: [
+          { label: '地面核查改用 tb3 导航到点，拍照标为能力缺失', changes: [] },
+          { label: '改用 tb3 导航，由值班员人工拍照', changes: [{ goalId: goal.id, after: updatedGoal }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const bound = run.captureQuestion({
+        interactionId: 'q-abbrev',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question,
+          options: [
+            { label: 'tb3 导航到点，拍照标为能力缺失' },
+            { label: 'tb3 导航，值班员人工拍照' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(bound.goalChangeDetails).toEqual([{
+        label: 'tb3 导航，值班员人工拍照',
+        changes: [{ before: goal, after: updatedGoal }],
+      }])
+
+      // 否定极性相反的缩写（如「不保留人工复核」vs「保留人工复核」）绝不可误绑定
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '是否保留人工复核？',
+        options: [
+          { label: '不保留人工复核', changes: [{ goalId: goal.id, after: null }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const inverted = run.captureQuestion({
+        interactionId: 'q-negation',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '是否保留人工复核？',
+          options: [
+            { label: '保留人工复核' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(inverted.goalChangeDetails).toBeUndefined()
+    } finally {
+      run.dispose()
+    }
   }))
 })

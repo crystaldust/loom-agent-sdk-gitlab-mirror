@@ -24,6 +24,17 @@ const reviewSchema = z.strictObject({
   outsideScopeEdgeIds: z.array(text).optional(),
 })
 const changeSchema = z.strictObject({ goalId: id, after: legacyGoalSchema.transform(requirementOnly).nullable() })
+const proposalChangeSchema = z.strictObject({
+  goalId: id,
+  before: z.unknown().optional(),
+  after: legacyGoalSchema.transform(requirementOnly).nullable(),
+}).transform(({ goalId, after }): z.infer<typeof changeSchema> => ({ goalId, after }))
+const proposalOptionSchema = z.strictObject({
+  label: text,
+  description: z.string().optional(),
+  preview: z.string().optional(),
+  changes: z.array(proposalChangeSchema),
+}).transform(({ label, changes }) => ({ label, changes }))
 const confirmationSchema = z.strictObject({ interactionId: text, option: text, changes: z.array(changeSchema) })
 const content = {
   design: z.unknown(), goals: z.array(legacyGoalSchema).min(1), review: z.array(reviewSchema),
@@ -38,9 +49,11 @@ const projectMetadataSchema = z.strictObject({
 })
 const legacyVersionSchema = projectMetadataSchema.extend({ design: content.design })
 export const goalProposalSchema = z.strictObject({
-  baseRevision: text.nullable(), question: text,
-  options: z.array(z.strictObject({ label: text, changes: z.array(changeSchema) })).min(2).max(4),
-})
+  baseRevision: z.union([text, z.number().int().positive().transform(String)]).nullable(),
+  question: text,
+  header: z.string().optional(),
+  options: z.array(proposalOptionSchema).min(1).max(6),
+}).transform(({ baseRevision, question, options }) => ({ baseRevision, question, options }))
 
 export type Goal = z.infer<typeof goalSchema>
 export type GoalChange = z.infer<typeof changeSchema>

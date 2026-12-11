@@ -3,8 +3,8 @@
  * 模型对话和成果内容都不能代替用户回执。
  */
 import type { InteractionResponse, PendingInteraction } from '@loom/agent-sdk'
-import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { goalProposalSchema, readDesignJson, type Goal, type GoalChange, type GoalConfirmation, type ProjectDesignStore } from './project-design'
 import { writePrivateFile, writePrivateJsonFile } from './settings'
@@ -21,6 +21,137 @@ type BoundQuestion = {
   responding?: GoalConfirmation | 'cancel' | null
 }
 const cancelOption = '取消本次变更'
+const goalMismatchPattern = /^需求目标 (.+) 与本轮用户确认不一致$/
+
+function normalizeMatchText(value: string): string {
+  return value
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/：/g, ':')
+    .replace(/，/g, ',')
+    .replace(/[？?！!。，,：:；;\s]+$/g, '')
+}
+
+function stripLabelAnnotation(value: string): string {
+  let current = normalizeMatchText(value)
+  while (true) {
+    const stripped = current.replace(/\s*\([^()]{1,40}\)\s*$/, '').trim()
+    if (stripped === current || stripped.length < 2) break
+    current = stripped
+  }
+  return current
+}
+
+function questionsMatch(proposalQuestion: string, askedQuestion: string): boolean {
+  const p = normalizeMatchText(proposalQuestion)
+  const q = normalizeMatchText(askedQuestion)
+  if (p === q) return true
+  if (p.length >= 6 && q.length >= 6 && (p.includes(q) || q.includes(p))) return true
+  return false
+}
+
+function compactLabelChars(value: string): string {
+  return stripLabelAnnotation(value).replace(/[\s，,。：:；;、·\-—"'“”‘’「」『』【】[\]()]/g, '').toLowerCase()
+}
+
+const negationPattern = /跳过|取消|移除|删除|去掉|省略|不|免|无|非|未/g
+
+function negationSignature(value: string): string {
+  const matches = value.match(negationPattern) ?? []
+  return [...new Set(matches)].sort().join('|')
+}
+
+function isOrderedSubsequence(shorter: string, longer: string): boolean {
+  if (shorter.length < 4 || shorter.length > longer.length || shorter.length / longer.length < 0.45) return false
+  let sIdx = 0
+  for (let lIdx = 0; lIdx < longer.length && sIdx < shorter.length; lIdx++) {
+    if (longer[lIdx] === shorter[sIdx]) sIdx++
+  }
+  return sIdx === shorter.length
+}
+
+function abbreviatedLabelsMatch(proposalLabel: string, askedLabel: string): boolean {
+  if (negationSignature(stripLabelAnnotation(proposalLabel)) !== negationSignature(stripLabelAnnotation(askedLabel))) {
+    return false
+  }
+  const pCompact = compactLabelChars(proposalLabel)
+  const qCompact = compactLabelChars(askedLabel)
+  return isOrderedSubsequence(qCompact, pCompact) || isOrderedSubsequence(pCompact, qCompact)
+}
+
+type ProposalOption = { label: string; changes: GoalChange[] }
+type AskedOption = { label: string; description?: string }
+
+function alignProposalOptions(proposalOptions: ProposalOption[], askedOptions: AskedOption[]): ProposalOption[] | undefined {
+  let candidates = proposalOptions
+  const askedLastStem = askedOptions.length > 0 ? stripLabelAnnotation(askedOptions[askedOptions.length - 1].label) : ''
+  if (askedOptions.length === proposalOptions.length + 1
+    && askedLastStem === cancelOption
+    && !proposalOptions.some(option => stripLabelAnnotation(option.label) === cancelOption)) {
+    candidates = [...proposalOptions, { label: askedOptions[askedOptions.length - 1].label, changes: [] }]
+  }
+
+  const countStems = (labels: string[]) => {
+    const counts = new Map<string, number>()
+    for (const label of labels) {
+      const stem = stripLabelAnnotation(label)
+      counts.set(stem, (counts.get(stem) ?? 0) + 1)
+    }
+    return counts
+  }
+  const candidateStemCounts = countStems(candidates.map(option => option.label))
+  const askedStemCounts = countStems(askedOptions.map(option => option.label))
+
+  const matchesStrict = (proposalOpt: ProposalOption, askedOpt: AskedOption): boolean => {
+    const pNorm = normalizeMatchText(proposalOpt.label)
+    const qNorm = normalizeMatchText(askedOpt.label)
+    if (pNorm === qNorm) return true
+    if (askedOpt.description && pNorm === normalizeMatchText(`${askedOpt.label}(${askedOpt.description})`)) return true
+    const pStem = stripLabelAnnotation(proposalOpt.label)
+    const qStem = stripLabelAnnotation(askedOpt.label)
+    return pStem === qStem && candidateStemCounts.get(pStem) === 1 && askedStemCounts.get(qStem) === 1
+  }
+
+  const matchesWithAbbreviation = (pIdx: number, qIdx: number): boolean => {
+    if (matchesStrict(candidates[pIdx], askedOptions[qIdx])) return true
+    if (!abbreviatedLabelsMatch(candidates[pIdx].label, askedOptions[qIdx].label)) return false
+    // 缩写子序列匹配必须满足双向唯一性，防止跨选项串绑
+    const otherAskedMatches = askedOptions.some((other, idx) =>
+      idx !== qIdx && (matchesStrict(candidates[pIdx], other) || abbreviatedLabelsMatch(candidates[pIdx].label, other.label)))
+    if (otherAskedMatches) return false
+    const otherCandidateMatches = candidates.some((other, idx) =>
+      idx !== pIdx && (matchesStrict(other, askedOptions[qIdx]) || abbreviatedLabelsMatch(other.label, askedOptions[qIdx].label)))
+    return !otherCandidateMatches
+  }
+
+  if (candidates.length === askedOptions.length
+    && candidates.every((_, index) => matchesWithAbbreviation(index, index))) {
+    return candidates.map((option, index) => ({ label: askedOptions[index].label, changes: option.changes }))
+  }
+
+  const usedCandidates = new Set<number>()
+  const aligned: ProposalOption[] = []
+  for (let qIdx = 0; qIdx < askedOptions.length; qIdx++) {
+    const askedOpt = askedOptions[qIdx]
+    const matchingIndices = candidates
+      .map((_, pIdx) => (matchesWithAbbreviation(pIdx, qIdx) ? pIdx : -1))
+      .filter(index => index >= 0)
+    if (matchingIndices.length === 1 && !usedCandidates.has(matchingIndices[0])) {
+      usedCandidates.add(matchingIndices[0])
+      aligned.push({ label: askedOpt.label, changes: candidates[matchingIndices[0]].changes })
+    } else if (matchingIndices.length === 0 && stripLabelAnnotation(askedOpt.label) === cancelOption) {
+      aligned.push({ label: askedOpt.label, changes: [] })
+    } else {
+      return undefined
+    }
+  }
+  if (candidates.some((candidate, index) => !usedCandidates.has(index) && candidate.changes.length > 0)) {
+    return undefined
+  }
+  return aligned
+}
 
 /** 会话绑定固定入口，每轮提供独立的图稿基线和提议文件。 */
 export class DrawingSessionWorkspace {
@@ -52,6 +183,8 @@ export class DrawingRun {
   runId?: string
   private readonly directory: string
   private readonly questions = new Map<string, BoundQuestion>()
+  private readonly proposalDiagnostics: string[] = []
+  private questionsAskedCount = 0
   private cancelled = false
   private disposed = false
 
@@ -87,9 +220,10 @@ export class DrawingRun {
   }
 
   captureQuestion(interaction: Question): DrawingQuestion {
+    this.questionsAskedCount += 1
     const [question] = interaction.questions
     const canCancel = interaction.questions.length === 1 && !question.multiSelect
-      && question.options?.some(option => option.label === cancelOption) === true
+      && question.options?.some(option => stripLabelAnnotation(option.label) === cancelOption) === true
     const proposal = this.bindGoalProposal(interaction)
     const display = proposal?.display ?? interaction
     if (canCancel || proposal) {
@@ -98,24 +232,85 @@ export class DrawingRun {
     return display
   }
 
-  private bindGoalProposal(interaction: Question): Pick<BoundQuestion, 'display' | 'options'> | undefined {
-    let raw: string | undefined
+  private readAndConsumeProposalRaw(): { raw?: string; fromStrayDirectory?: boolean; readError?: string } {
     try {
-      raw = readDesignJson(this.proposalPath)
+      const direct = readDesignJson(this.proposalPath)
+      if (direct !== undefined) {
+        rmSync(this.proposalPath, { force: true })
+        return { raw: direct }
+      }
+    } catch (error) {
+      rmSync(this.proposalPath, { force: true })
+      return { readError: error instanceof Error ? error.message : String(error) }
+    }
+    if (!this.context) return {}
+    const parent = dirname(this.directory)
+    if (!basename(parent).startsWith('.loom-drawing-session-')) return {}
+    let strayRaw: string | undefined
+    try {
+      const currentName = basename(this.directory)
+      for (const name of readdirSync(parent)) {
+        if (name === currentName || !name.startsWith('.loom-drawing-')) continue
+        const strayDir = join(parent, name)
+        try {
+          const candidate = readDesignJson(join(strayDir, 'goal-proposal.json'))
+          if (candidate !== undefined) strayRaw = candidate
+        } catch {
+          // 清理上一轮残留目录即可，不阻塞正常提问。
+        } finally {
+          rmSync(strayDir, { recursive: true, force: true })
+        }
+      }
     } catch {
+      return {}
+    }
+    return strayRaw !== undefined ? { raw: strayRaw, fromStrayDirectory: true } : {}
+  }
+
+  private bindGoalProposal(interaction: Question): Pick<BoundQuestion, 'display' | 'options'> | undefined {
+    const tag = `第 ${this.questionsAskedCount} 次提问`
+    const { raw, fromStrayDirectory, readError } = this.readAndConsumeProposalRaw()
+    if (readError) {
+      this.proposalDiagnostics.push(`${tag}读取 goal-proposal.json 失败：${readError}`)
       return
     }
-    if (raw === undefined) return
+    if (raw === undefined) {
+      this.proposalDiagnostics.push(`${tag}时未找到 ${this.proposalPath}（若需变更既有目标，必须在调用 AskUserQuestion 之前写入本轮 proposalPath）`)
+      return
+    }
     // 每份提议只能关联一次。绑定后以宿主副本为准，工作区内的副本可以继续被 Agent 编辑。
     try {
-      rmSync(this.proposalPath)
       const proposal = goalProposalSchema.parse(JSON.parse(raw))
       const question = interaction.questions[0]
-      if (proposal.baseRevision !== this.base.revision || interaction.questions.length !== 1 || question.multiSelect
-        || question.question !== proposal.question || question.options?.length !== proposal.options.length
-        || !proposal.options.every((option, index) => option.label === question.options![index].label
-          && new Set(option.changes.map(change => change.goalId)).size === option.changes.length
-          && option.changes.every(change => change.after === null || change.after.id === change.goalId))) return
+      if (proposal.baseRevision !== this.base.revision) {
+        const where = fromStrayDirectory ? '写到了上一轮已失效的旧目录且 ' : ''
+        this.proposalDiagnostics.push(
+          `${tag}时 goal-proposal.json ${where}baseRevision (${JSON.stringify(proposal.baseRevision)}) 与本轮基线 (${JSON.stringify(this.base.revision)}) 不一致`,
+        )
+        return
+      }
+      if (interaction.questions.length !== 1 || question.multiSelect || !question.options?.length) {
+        this.proposalDiagnostics.push(`${tag}时目标变更卡必须为单个单选问题（multiSelect: false）并提供选项`)
+        return
+      }
+      if (!questionsMatch(proposal.question, question.question)) {
+        this.proposalDiagnostics.push(`${tag}时 goal-proposal.json 的 question 与 AskUserQuestion 的 question 不一致`)
+        return
+      }
+      const validChanges = proposal.options.every(option =>
+        new Set(option.changes.map(change => change.goalId)).size === option.changes.length
+        && option.changes.every(change => change.after === null || change.after.id === change.goalId))
+      if (!validChanges) {
+        this.proposalDiagnostics.push(`${tag}时 goal-proposal.json 中存在重复的 goalId 或 after.id 与 goalId 不一致`)
+        return
+      }
+      const alignedOptions = alignProposalOptions(proposal.options, question.options)
+      if (!alignedOptions) {
+        this.proposalDiagnostics.push(
+          `${tag}时 goal-proposal.json 的选项 (${proposal.options.map(o => JSON.stringify(o.label)).join(', ')}) 与 AskUserQuestion 的选项 (${question.options.map(o => JSON.stringify(o.label)).join(', ')}) 无法对应`,
+        )
+        return
+      }
 
       // 详情使用真正绑定的前后值，原问句保留给卡片正文。
       const current = new Map(this.base.goals.map(goal => [goal.id, goal]))
@@ -126,20 +321,25 @@ export class DrawingRun {
         }
       }
       // 旧格式可能把改边放进提议。归一化后只有真正的需求差异才进入授权回执。
-      const options = proposal.options.map(option => ({
+      const options = alignedOptions.map(option => ({
         ...option,
         changes: option.changes.filter(({ goalId, after }) => !isDeepStrictEqual(current.get(goalId) ?? null, after)),
       }))
       const goalChangeDetails = options.filter(option => option.changes.length > 0).map(({ label, changes }) => ({
         label, changes: changes.map(({ goalId, after }) => ({ before: current.get(goalId) ?? null, after })),
       }))
-      if (goalChangeDetails.length === 0) return
+      if (goalChangeDetails.length === 0) {
+        this.proposalDiagnostics.push(`${tag}时 goal-proposal.json 中的 changes 与当前生效目标相同，未产生目标变更授权`)
+        return
+      }
       return {
         display: { ...interaction, goalChangeDetails },
         options: new Map(options.map(option => [option.label, option.changes])),
       }
-    } catch {
+    } catch (error) {
       // 普通澄清仍允许作答，缺少可验证提议时不会得到修改既有目标的授权。
+      const detail = error instanceof Error ? error.message : String(error)
+      this.proposalDiagnostics.push(`${tag}时 goal-proposal.json 解析失败：${detail}`)
       return
     }
   }
@@ -156,7 +356,42 @@ export class DrawingRun {
 
   verify(data: unknown): void {
     this.assertAcceptingSubmission()
-    this.store.verify(this.base, data, [...this.confirmations.values()], this.catalog ?? undefined)
+    try {
+      this.store.verify(this.base, data, [...this.confirmations.values()], this.catalog ?? undefined)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const matchedGoalId = goalMismatchPattern.exec(message)?.[1]
+      if (!matchedGoalId) throw error
+      throw new Error(this.describeGoalMismatch(message, matchedGoalId), { cause: error })
+    }
+  }
+
+  private describeGoalMismatch(baseMessage: string, goalId: string): string {
+    const expected = new Map(this.base.goals.map(goal => [goal.id, goal]))
+    const confirmedGoalIds = new Set<string>()
+    for (const confirmation of this.confirmations.values()) {
+      for (const change of confirmation.changes) {
+        confirmedGoalIds.add(change.goalId)
+        if (change.after) expected.set(change.goalId, change.after)
+        else expected.delete(change.goalId)
+      }
+    }
+    const expectedGoal = expected.get(goalId) ?? null
+    if (confirmedGoalIds.has(goalId)) {
+      return expectedGoal
+        ? `${baseMessage}。用户已确认该目标变更，请勿重复提问，直接将 goals 中 ${goalId} 设为已确认对象后重新调用 submit_result：${JSON.stringify(expectedGoal)}`
+        : `${baseMessage}。用户已确认移除目标 ${goalId}，请勿重复提问，直接从 goals 和 review 中移除 ${goalId} 后重新调用 submit_result。`
+    }
+    const details = [...this.proposalDiagnostics]
+    if (existsSync(this.proposalPath)) {
+      details.push(`检测到 ${this.proposalPath} 在 AskUserQuestion 之后写入（或写入后尚未调用 AskUserQuestion），未完成绑定`)
+    }
+    const reason = details.length > 0 ? `原因：${details.join('；')}。` : '本轮尚未通过绑定 goal-proposal.json 的提问卡取得该目标的变更授权。'
+    const restoreHint = expectedGoal
+      ? `（1）若本次改图（如合并步骤、重命名节点、替换设备或局部调整连线）仍满足原目标业务语义，请勿向用户提问，直接将 goals 中 ${goalId} 恢复为本轮基线值 ${JSON.stringify(expectedGoal)}，仅更新 review 中的节点/边/mustVisit 引用后重新提交；`
+      : ''
+    const proposeHint = `（2）若用户确实要求缩小、修改或删除该既有目标，请先将 { "baseRevision": ${JSON.stringify(this.base.revision)}, "question": "...", "options": [{ "label": "...", "changes": [{ "goalId": ${JSON.stringify(goalId)}, "after": ... }] }, { "label": "取消本次变更", "changes": [] }] } 写入本轮 ${this.proposalPath}，再调用一次单选 AskUserQuestion。`
+    return `${baseMessage}。${reason}处理方式：${restoreHint}${proposeHint}`
   }
 
   /** 本轮结束时使用本轮读取的版本和已生效的用户选择保存正式成果。 */
@@ -170,7 +405,7 @@ export class DrawingRun {
     if (!question || question.responding !== undefined || response.kind !== 'question') return submit()
     const answer = response.answers?.[question.display.questions[0].id]
     const changes = typeof answer === 'string' ? question.options?.get(answer) : undefined
-    if (question.canCancel && answer === cancelOption) {
+    if (question.canCancel && typeof answer === 'string' && stripLabelAnnotation(answer) === cancelOption) {
       question.responding = 'cancel'
     } else {
       question.responding = typeof answer === 'string' && changes?.length

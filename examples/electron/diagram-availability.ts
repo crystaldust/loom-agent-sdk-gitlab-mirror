@@ -110,7 +110,7 @@ export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalo
     if (id.startsWith('pending.')) throw new Error(`技能 ${id} 仍使用待定 ID，请按清单核对并标注能力缺失`)
     if (id.startsWith('gap.')) {
       if (!module || level !== 'basic' || !capabilityGap) {
-        throw new Error(`缺失技能 ${id} 须填写模组及缺失原因，并使用基础节点`)
+        throw new Error(`缺失技能 ${id} 须填写模组及缺失原因，并使用基础节点（level 须为 "basic" 且不能有依赖出边；若流程任务同时使用已有技能，在流程节点 skillIds 中并列引用即可）`)
       }
       const skills = catalog?.modules?.get(module)
       if (skills && findModuleSkill(id.slice('gap.'.length), module, skills)) {
@@ -137,8 +137,16 @@ function validateModuleDependencies({ nodes, edges }: AppDesign['systemDesign'],
   const entries = new Map<string, { module: string; skill: ModuleSkill }>()
   for (const { id, data: { module } } of nodes) {
     if (!module || id.startsWith('gap.')) continue
-    const skill = findModuleSkill(id, module, modules.get(module)!)
-    if (!skill) throw new Error(`模组 ${module} 的清单没有技能 ${id}，请使用 gap.<id> 节点并填写缺失原因`)
+    const moduleSkills = modules.get(module)!
+    const skill = findModuleSkill(id, module, moduleSkills)
+    if (!skill) {
+      const keys = [...moduleSkills.keys()]
+      const available = keys.join('、')
+      const prefixed = keys.map(key => (key.startsWith(`${module}.`) ? key : `${module}.${key}`)).join('、')
+      throw new Error(
+        `模组 ${module} 的清单没有技能 ${id}（该模组可用技能 ID：${available || '无'}；多模组同名技能须用英文点号前缀：${prefixed || '无'}，勿用连字符自定义 ID），请改用清单真实技能 ID，或使用 gap.${module}.<短ID> 基础节点并填写缺失原因`,
+      )
+    }
     const skillKey = `${module}.${skill.id}`
     if (nodeIdsBySkill.has(skillKey)) throw new Error(`模组 ${module} 的技能 ${skill.id} 只能对应一个概要节点`)
     nodeIdsBySkill.set(skillKey, id)
