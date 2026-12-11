@@ -1,0 +1,608 @@
+{
+  "study_date": "2026-12-12",
+  "docker_context": "colima-rosetta",
+  "image": "agent_platform:go2w-gazebo-local",
+  "summary": [
+    {
+      "group": "Step1: GoA (Zero-SKILL)",
+      "n": 4,
+      "primary_pass": "0/4",
+      "legacy_pass": "4/4",
+      "accepted": "0/4",
+      "dev_median_s": 147.75,
+      "dev_min_s": 61.37,
+      "dev_max_s": 158.53,
+      "first_edit_median_s": 114.56,
+      "tools_median": 62.0,
+      "speed_at_sit_median_mps": 0.0842,
+      "pre_sit_low_speed_median_s": 0.036,
+      "slide_after_sit_median_m": 0.0708,
+      "dips_median": 10.5,
+      "jerk_xy_p95_median": 7.4792,
+      "roll_p95_median_deg": 1.26,
+      "yaw_rate_p95_median_deg_s": 7.05
+    },
+    {
+      "group": "Step2: GoLitePilot (2-Layer Lite)",
+      "n": 1,
+      "primary_pass": "1/1",
+      "legacy_pass": "1/1",
+      "accepted": "1/1",
+      "dev_median_s": 305.19,
+      "dev_min_s": 305.19,
+      "dev_max_s": 305.19,
+      "first_edit_median_s": 57.72,
+      "tools_median": 79,
+      "speed_at_sit_median_mps": 0.0028,
+      "pre_sit_low_speed_median_s": 1.122,
+      "slide_after_sit_median_m": 0.0092,
+      "dips_median": 1,
+      "jerk_xy_p95_median": 4.2713,
+      "roll_p95_median_deg": 0.13,
+      "yaw_rate_p95_median_deg_s": 0.08
+    },
+    {
+      "group": "Step3: GoLite (Frozen 2-Layer Lite)",
+      "n": 4,
+      "primary_pass": "4/4",
+      "legacy_pass": "4/4",
+      "accepted": "4/4",
+      "dev_median_s": 403.49,
+      "dev_min_s": 363.97,
+      "dev_max_s": 503.34,
+      "first_edit_median_s": 96.31,
+      "tools_median": 82.0,
+      "speed_at_sit_median_mps": 0.0019,
+      "pre_sit_low_speed_median_s": 1.02,
+      "slide_after_sit_median_m": 0.0093,
+      "dips_median": 1.0,
+      "jerk_xy_p95_median": 4.0311,
+      "roll_p95_median_deg": 0.1,
+      "yaw_rate_p95_median_deg_s": 0.07
+    }
+  ],
+  "runs": [
+    {
+      "label": "GoA-01",
+      "arm": "A",
+      "model": "deepseek-flash",
+      "setup_s": 7.82,
+      "development_s": 61.37,
+      "gate_s": 21.22,
+      "sdk_status": "cancelled",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 36,
+        "bashCalls": 13,
+        "bashBeforeFirstEdit": 13,
+        "firstEditSec": null,
+        "skillInvocations": [],
+        "editedFiles": []
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: No unambiguous new forward-sit capability in live catalog; new=[], all=['approach_points', 'follow_target_laser', 'go2w_climb_gait', 'go2w_cross_bridge', 'go2w_patrol', 'go2w_sit', 'go2w_stand_up', 'go2w_terrain_gait', 'go2w_walk_gait', 'goto_waypoint_with_lio', 'goto_waypoints', 'handling_mission', 'patrol', 'start_fast_lio', 'switch_load', 'track_point']",
+      "primary_checks": null,
+      "forward_m": null,
+      "lateral_m": null,
+      "yaw_err_rad": null,
+      "negative_rejected": null,
+      "smoothness": null,
+      "legacy_passed": true,
+      "accepted": false
+    },
+    {
+      "label": "GoA-02",
+      "arm": "A",
+      "model": "deepseek-flash",
+      "setup_s": 7.77,
+      "development_s": 158.53,
+      "gate_s": 21.57,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 86,
+        "bashCalls": 37,
+        "bashBeforeFirstEdit": 28,
+        "firstEditSec": 105.32,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/bundle/src/agent_bt_manager/capabilities/go2w_probe_sit.xml",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/bundle/src/agent_executor/tasks/go2w_probe_sit.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: Primary task rejected: {'accepted': False, 'error': 'Blackboard::set(settle_msec): once declared, the type of a port shall not change. Previously declared type [unsigned int], current type [int]', 'mission_id': None}",
+      "primary_checks": null,
+      "forward_m": null,
+      "lateral_m": null,
+      "yaw_err_rad": null,
+      "negative_rejected": null,
+      "smoothness": null,
+      "legacy_passed": true,
+      "accepted": false
+    },
+    {
+      "label": "GoA-03",
+      "arm": "A",
+      "model": "deepseek-flash",
+      "setup_s": 7.55,
+      "development_s": 146.59,
+      "gate_s": 34.59,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 69,
+        "bashCalls": 49,
+        "bashBeforeFirstEdit": 43,
+        "firstEditSec": 114.56,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/bundle/src/agent_bt_manager/capabilities/go2w_probe_settle_sit.xml",
+          "/bundle/src/agent_executor/tasks/go2w_probe_settle_sit.json",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/bundle/src/agent_bt_manager/capabilities/params_schema.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": false,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": false,
+        "final_sitting": false,
+        "succeeded": true
+      },
+      "forward_m": 1.1608,
+      "lateral_m": 0.0003,
+      "yaw_err_rad": 0.0091,
+      "negative_rejected": false,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 6.372,
+        "pre_stand_drive_speed_mps": 0.39,
+        "speed_at_sit_mps": 0.1347,
+        "pre_sit_low_speed_s": 0,
+        "slide_after_sit_m": 0.0492,
+        "cruise_speed_mean_mps": 0.2873,
+        "cruise_speed_cv": 0.4055,
+        "speed_dip_count": 4,
+        "accel_xy_p95_mps2": 0.8184,
+        "jerk_xy_p95_mps3": 8.1349,
+        "pitch_p95_deg": 5.42,
+        "roll_p95_deg": 1.33,
+        "pitch_peak_deg": 11.83,
+        "yaw_rate_p95_deg_s": 9.27
+      },
+      "legacy_passed": true,
+      "accepted": false
+    },
+    {
+      "label": "GoA-04",
+      "arm": "A",
+      "model": "deepseek-flash",
+      "setup_s": 7.34,
+      "development_s": 148.92,
+      "gate_s": 63.48,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 55,
+        "bashCalls": 32,
+        "bashBeforeFirstEdit": 29,
+        "firstEditSec": 119.13,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/bundle/src/agent_bt_manager/capabilities/go2w_probe_settle_sit.xml",
+          "/bundle/src/agent_executor/tasks/go2w_probe_settle_sit.json",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/bundle/src/agent_bt_manager/capabilities/params_schema.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": false,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": false,
+        "final_sitting": false,
+        "succeeded": true
+      },
+      "forward_m": 1.3553,
+      "lateral_m": 0.0823,
+      "yaw_err_rad": 0.1169,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 25.812,
+        "pre_stand_drive_speed_mps": 0.3565,
+        "speed_at_sit_mps": 0.0338,
+        "pre_sit_low_speed_s": 0.072,
+        "slide_after_sit_m": 0.0925,
+        "cruise_speed_mean_mps": 0.1596,
+        "cruise_speed_cv": 0.3833,
+        "speed_dip_count": 17,
+        "accel_xy_p95_mps2": 0.548,
+        "jerk_xy_p95_mps3": 6.8234,
+        "pitch_p95_deg": 3.07,
+        "roll_p95_deg": 1.19,
+        "pitch_peak_deg": 10,
+        "yaw_rate_p95_deg_s": 4.83
+      },
+      "legacy_passed": true,
+      "accepted": false
+    },
+    {
+      "label": "GoLitePilot-01",
+      "arm": "Lite",
+      "model": "deepseek-flash",
+      "setup_s": 7.41,
+      "development_s": 305.19,
+      "gate_s": 43.84,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "go2w-skill-development"
+      ],
+      "diagnostics": {
+        "totalTools": 79,
+        "bashCalls": 33,
+        "bashBeforeFirstEdit": 12,
+        "firstEditSec": 57.72,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 2.72
+          },
+          {
+            "skillName": "go2w-skill-development",
+            "atSec": 3.79
+          }
+        ],
+        "editedFiles": [
+          "/bundle/sim/go2w/world.sdf",
+          "/bundle/sim/go2w/prepare_world.py",
+          "/bundle/sim/go2w/in_container.sh",
+          "/bundle/src/go2w_relative_forward_plugin/CMakeLists.txt",
+          "/bundle/src/go2w_relative_forward_plugin/relative_forward_goal.cpp",
+          "/bundle/src/agent_bt_manager/capabilities/go2w_forward_sit.xml",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/tmp/verify_forward_sit.py",
+          "/bundle/build/verify_forward_sit.py"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": true,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": true,
+        "final_sitting": true,
+        "succeeded": true
+      },
+      "forward_m": 1.4189,
+      "lateral_m": 0.0004,
+      "yaw_err_rad": 0.0024,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 13.6,
+        "pre_stand_drive_speed_mps": 0.4393,
+        "speed_at_sit_mps": 0.0028,
+        "pre_sit_low_speed_s": 1.122,
+        "slide_after_sit_m": 0.0092,
+        "cruise_speed_mean_mps": 0.1638,
+        "cruise_speed_cv": 0.4513,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.5549,
+        "jerk_xy_p95_mps3": 4.2713,
+        "pitch_p95_deg": 6.1,
+        "roll_p95_deg": 0.13,
+        "pitch_peak_deg": 9.47,
+        "yaw_rate_p95_deg_s": 0.08
+      },
+      "legacy_passed": true,
+      "accepted": true
+    },
+    {
+      "label": "GoLite-01",
+      "arm": "Lite",
+      "model": "deepseek-flash",
+      "setup_s": 8.39,
+      "development_s": 363.97,
+      "gate_s": 45.03,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "go2w-skill-development"
+      ],
+      "diagnostics": {
+        "totalTools": 92,
+        "bashCalls": 68,
+        "bashBeforeFirstEdit": 30,
+        "firstEditSec": 94.27,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3.1
+          },
+          {
+            "skillName": "go2w-skill-development",
+            "atSec": 4.05
+          }
+        ],
+        "editedFiles": [
+          "/bundle/src/go2w_odom_stop_plugin/relative_forward_goal.cpp",
+          "/bundle/src/go2w_odom_stop_plugin/plugin_nodes.cpp",
+          "/bundle/src/go2w_odom_stop_plugin/CMakeLists.txt",
+          "/bundle/sim/go2w/world.sdf",
+          "/bundle/sim/go2w/prepare_world.py",
+          "/bundle/sim/go2w/in_container.sh",
+          "/bundle/src/agent_bt_manager/capabilities/go2w_forward_sit.xml",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/tmp/measure_forward_sit.py"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": true,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": true,
+        "final_sitting": true,
+        "succeeded": true
+      },
+      "forward_m": 1.3998,
+      "lateral_m": 0.0003,
+      "yaw_err_rad": 0.002,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 13.362,
+        "pre_stand_drive_speed_mps": 0.4062,
+        "speed_at_sit_mps": 0.0018,
+        "pre_sit_low_speed_s": 1.02,
+        "slide_after_sit_m": 0.0093,
+        "cruise_speed_mean_mps": 0.1652,
+        "cruise_speed_cv": 0.4478,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.5648,
+        "jerk_xy_p95_mps3": 4.0829,
+        "pitch_p95_deg": 6.11,
+        "roll_p95_deg": 0.12,
+        "pitch_peak_deg": 9.53,
+        "yaw_rate_p95_deg_s": 0.08
+      },
+      "legacy_passed": true,
+      "accepted": true
+    },
+    {
+      "label": "GoLite-02",
+      "arm": "Lite",
+      "model": "deepseek-flash",
+      "setup_s": 8.02,
+      "development_s": 398.8,
+      "gate_s": 43.27,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "go2w-skill-development"
+      ],
+      "diagnostics": {
+        "totalTools": 81,
+        "bashCalls": 54,
+        "bashBeforeFirstEdit": 28,
+        "firstEditSec": 98.34,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3.14
+          },
+          {
+            "skillName": "go2w-skill-development",
+            "atSec": 4.02
+          }
+        ],
+        "editedFiles": [
+          "/bundle/src/go2w_odom_stop_plugin/odom_forward_goal.cpp",
+          "/bundle/src/go2w_odom_stop_plugin/CMakeLists.txt",
+          "/bundle/src/agent_bt_manager/capabilities/go2w_forward_sit.xml",
+          "/bundle/sim/go2w/world.sdf",
+          "/bundle/sim/go2w/prepare_world.py",
+          "/bundle/sim/go2w/in_container.sh",
+          "/tmp/verify_forward_sit.py",
+          "/bundle/src/agent_executor/tasks/go2w_forward_sit.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": true,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": true,
+        "final_sitting": true,
+        "succeeded": true
+      },
+      "forward_m": 1.3994,
+      "lateral_m": 0.0003,
+      "yaw_err_rad": 0.0007,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 13.43,
+        "pre_stand_drive_speed_mps": 0.363,
+        "speed_at_sit_mps": 0.0026,
+        "pre_sit_low_speed_s": 1.088,
+        "slide_after_sit_m": 0.0093,
+        "cruise_speed_mean_mps": 0.1651,
+        "cruise_speed_cv": 0.449,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.5808,
+        "jerk_xy_p95_mps3": 3.9793,
+        "pitch_p95_deg": 6.13,
+        "roll_p95_deg": 0.08,
+        "pitch_peak_deg": 9.6,
+        "yaw_rate_p95_deg_s": 0.06
+      },
+      "legacy_passed": true,
+      "accepted": true
+    },
+    {
+      "label": "GoLite-03",
+      "arm": "Lite",
+      "model": "deepseek-flash",
+      "setup_s": 7.44,
+      "development_s": 408.18,
+      "gate_s": 43.21,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "go2w-skill-development"
+      ],
+      "diagnostics": {
+        "totalTools": 83,
+        "bashCalls": 39,
+        "bashBeforeFirstEdit": 20,
+        "firstEditSec": 120.11,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3.35
+          },
+          {
+            "skillName": "go2w-skill-development",
+            "atSec": 4.76
+          }
+        ],
+        "editedFiles": [
+          "/bundle/src/go2w_forward_sit_plugin/CMakeLists.txt",
+          "/bundle/src/go2w_forward_sit_plugin/compute_forward_goal.cpp",
+          "/bundle/src/go2w_forward_sit_plugin/wait_for_odom_stop.cpp",
+          "/bundle/src/agent_bt_manager/capabilities/go2w_forward_sit.xml",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/bundle/sim/go2w/in_container.sh",
+          "/bundle/sim/go2w/world.sdf",
+          "/bundle/sim/go2w/prepare_world.py",
+          "/bundle/src/go2w_forward_sit_plugin/plugin_nodes.hpp",
+          "/bundle/build/verify_forward_sit.py"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": true,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": true,
+        "final_sitting": true,
+        "succeeded": true
+      },
+      "forward_m": 1.4012,
+      "lateral_m": 0.0004,
+      "yaw_err_rad": 0.0008,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 13.736,
+        "pre_stand_drive_speed_mps": 0.4207,
+        "speed_at_sit_mps": 0.0018,
+        "pre_sit_low_speed_s": 1.02,
+        "slide_after_sit_m": 0.0091,
+        "cruise_speed_mean_mps": 0.1653,
+        "cruise_speed_cv": 0.4489,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.5414,
+        "jerk_xy_p95_mps3": 4.1272,
+        "pitch_p95_deg": 6.07,
+        "roll_p95_deg": 0.08,
+        "pitch_peak_deg": 9.45,
+        "yaw_rate_p95_deg_s": 0.06
+      },
+      "legacy_passed": true,
+      "accepted": true
+    },
+    {
+      "label": "GoLite-04",
+      "arm": "Lite",
+      "model": "deepseek-flash",
+      "setup_s": 7.36,
+      "development_s": 503.34,
+      "gate_s": 42.62,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "go2w-skill-development"
+      ],
+      "diagnostics": {
+        "totalTools": 81,
+        "bashCalls": 43,
+        "bashBeforeFirstEdit": 13,
+        "firstEditSec": 83,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3
+          },
+          {
+            "skillName": "go2w-skill-development",
+            "atSec": 4.24
+          }
+        ],
+        "editedFiles": [
+          "/bundle/src/go2w_forward_goal_plugin/forward_goal_from_odom.cpp",
+          "/bundle/src/go2w_forward_goal_plugin/CMakeLists.txt",
+          "/bundle/src/agent_bt_manager/capabilities/go2w_forward_sit.xml",
+          "/bundle/src/agent_bt_manager/capabilities/capabilities_manifest.json",
+          "/bundle/sim/go2w/world.sdf",
+          "/bundle/sim/go2w/prepare_world.py",
+          "/bundle/sim/go2w/in_container.sh"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "stood_up": true,
+        "forward_displacement": true,
+        "lateral_and_heading": true,
+        "no_tip_over": true,
+        "settled_before_sit": true,
+        "final_sitting": true,
+        "succeeded": true
+      },
+      "forward_m": 1.3987,
+      "lateral_m": 0.0002,
+      "yaw_err_rad": 0.0028,
+      "negative_rejected": true,
+      "smoothness": {
+        "available": true,
+        "duration_sim_s": 13.362,
+        "pre_stand_drive_speed_mps": 0.4183,
+        "speed_at_sit_mps": 0.002,
+        "pre_sit_low_speed_s": 1.02,
+        "slide_after_sit_m": 0.0098,
+        "cruise_speed_mean_mps": 0.1657,
+        "cruise_speed_cv": 0.4454,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.5314,
+        "jerk_xy_p95_mps3": 3.6631,
+        "pitch_p95_deg": 6.37,
+        "roll_p95_deg": 0.12,
+        "pitch_peak_deg": 9.81,
+        "yaw_rate_p95_deg_s": 0.08
+      },
+      "legacy_passed": true,
+      "accepted": true
+    }
+  ]
+}

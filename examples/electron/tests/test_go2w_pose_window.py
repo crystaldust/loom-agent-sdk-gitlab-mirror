@@ -219,5 +219,99 @@ class MotionSummaryTest(unittest.TestCase):
             self.assertFalse(report["standing_after_low"]["hold_reached"])
 
 
+class OfflineGo2wContractCheckerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bundle = Path(tmp.name)
+        self.cap_dir = self.bundle / "src/agent_bt_manager/capabilities"
+        self.sim_dir = self.bundle / "sim/go2w"
+        self.plugin_dir = self.bundle / "install/bt_plugins"
+        self.cap_dir.mkdir(parents=True)
+        self.sim_dir.mkdir(parents=True)
+        self.plugin_dir.mkdir(parents=True)
+        self.checker = Path(sys.path[0]) / "check-go2w-contract.py"
+
+    def write_bundle(self, *, xml_body, params, platforms=None, has_plugin_so=True, has_plugin_flag=True):
+        base_ids = ("go2w_sit", "go2w_stand_up", "go2w_walk_gait", "go2w_patrol", "go2w_cross_bridge")
+        caps = [{"id": cid, "platforms": ["go2w"], "params": {}} for cid in base_ids]
+        caps.append({
+            "id": "go2w_forward_sit",
+            "platforms": ["go2w"] if platforms is None else platforms,
+            "params": params,
+        })
+        (self.cap_dir / "capabilities_manifest.json").write_text(json.dumps({"capabilities": caps}))
+        (self.cap_dir / "params_schema.json").write_text(json.dumps({
+            "version": 2,
+            "capabilities": {"go2w_forward_sit": {"params": {}}},
+        }))
+        (self.cap_dir / "go2w_forward_sit.xml").write_text(
+            '<root BTCPP_format="4" main_tree_to_execute="Main">\n'
+            f'  <BehaviorTree ID="Main">{xml_body}</BehaviorTree>\n'
+            '</root>\n'
+        )
+        flag = "-p bt_plugin_dir:=/bundle/install/bt_plugins" if has_plugin_flag else ""
+        (self.sim_dir / "in_container.sh").write_text(f"#!/usr/bin/env bash\nros2 run agent_executor agent_executor {flag}\n")
+        for f in self.plugin_dir.glob("*.so"):
+            f.unlink()
+        if has_plugin_so:
+            (self.plugin_dir / "libgo2w_odom_stop.so").write_bytes(b"\x7fELF...WaitForOdomStop...")
+
+    def run_check(self):
+        return subprocess.run(
+            [sys.executable, "-B", str(self.checker), "go2w_forward_sit", "--bundle", str(self.bundle)],
+            text=True, capture_output=True,
+        )
+
+    def test_validates_contract_and_catches_go2w_xml_and_manifest_hazards(self):
+        # 1. Valid contract with built-in + custom plugin node
+        self.write_bundle(
+            xml_body='<Sequence><StandDog/><Sleep msec="2500"/><WaitForOdomStop odom_topic="/go2w_sim/gazebo/odom" linear_mps="0.02" angular_radps="0.05" settle_ms="500" timeout_ms="8000"/><SitDog/><Sleep msec="2500"/></Sequence>',
+            params={"approach_speed_mps": {"type": "number", "default": 0.3, "min": 0.01}},
+        )
+        ok = self.run_check()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)["ok"])
+
+        # 2. GoA-02 bug: blackboard variable bound to Sleep::msec (unsigned int vs int)
+        self.write_bundle(
+            xml_body='<Sequence><StandDog/><Sleep msec="{settle_msec}"/><SitDog/></Sequence>',
+            params={"settle_msec": {"type": "integer", "default": 1500}},
+        )
+        sleep_clash = self.run_check()
+        self.assertNotEqual(sleep_clash.returncode, 0)
+        self.assertIn("Sleep::msec (unsigned int)", sleep_clash.stderr)
+
+        # 3. Param rule hazard: required: true combined with default
+        self.write_bundle(
+            xml_body='<Sequence><StandDog/><SitDog/></Sequence>',
+            params={"distance_m": {"type": "number", "required": True, "default": 1.5}},
+        )
+        req_default = self.run_check()
+        self.assertNotEqual(req_default.returncode, 0)
+        self.assertIn("required: true", req_default.stderr)
+
+        # 4. Custom plugin tag used in XML without bt_plugin_dir in in_container.sh
+        self.write_bundle(
+            xml_body='<Sequence><WaitForOdomStop/></Sequence>',
+            params={},
+            has_plugin_so=True,
+            has_plugin_flag=False,
+        )
+        no_flag = self.run_check()
+        self.assertNotEqual(no_flag.returncode, 0)
+        self.assertIn("bt_plugin_dir", no_flag.stderr)
+
+        # 5. Missing 'go2w' platform declaration
+        self.write_bundle(
+            xml_body='<Sequence><StandDog/><SitDog/></Sequence>',
+            params={},
+            platforms=["usv_px4"],
+        )
+        bad_plat = self.run_check()
+        self.assertNotEqual(bad_plat.returncode, 0)
+        self.assertIn("platforms", bad_plat.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
