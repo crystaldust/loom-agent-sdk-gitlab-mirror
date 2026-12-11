@@ -57,6 +57,7 @@ export interface ModelConfig {
   maxOutputTokens: number
   /** 为支持 DeepSeek Anthropic 思考协议的端点开启思考，默认关闭。 */
   thinking?: boolean
+  inputCapabilities?: { images?: boolean; nativePdf?: boolean }
   requestTimeoutMs?: number
   timeouts?: ModelTimeouts
 }
@@ -187,6 +188,20 @@ export interface SkillInvocationInput {
 export interface RunInput {
   text: string
   skill?: string | SkillInvocationInput
+  attachments?: readonly AttachmentInput[]
+}
+
+export type AttachmentInput =
+  | { kind: 'file'; path: string; name?: string }
+  | { kind: 'bytes'; bytes: Uint8Array; name: string }
+
+export interface AttachmentDescriptor {
+  id: string
+  name: string
+  mediaType: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp' | 'application/pdf'
+    | 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  size: number
+  available?: boolean
 }
 
 export interface RunOptions {
@@ -196,7 +211,7 @@ export interface RunOptions {
 export interface AgentSession {
   readonly sessionId: string
 
-  send(input: RunInput): Promise<{ runId: string }>
+  send(input: RunInput, options?: RunOptions): Promise<{ runId: string }>
   run(input: RunInput, options?: RunOptions): Promise<RunResult>
   subscribe(listener: (event: AgentEvent) => void): () => void
   getState(): SessionState
@@ -452,7 +467,7 @@ export type AgentEvent =
       type: 'run.state'
       runId: string
       status: 'started' | 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
-      userMessage?: { messageId: string; text: string }
+      userMessage?: { messageId: string; text: string; attachments?: AttachmentDescriptor[] }
     })
   | (EventBase & {
       type: 'run.phase'
@@ -612,7 +627,7 @@ export interface SessionState {
     status: Exclude<RunStatus, 'completed' | 'failed' | 'cancelled' | 'interrupted'>
     phase: RunPhase
     phaseDetail?: RunPhaseDetail
-    userMessage?: { messageId: string; text: string }
+    userMessage?: { messageId: string; text: string; attachments?: AttachmentDescriptor[] }
     assistantMessages: Array<{ messageId: string; text: string }>
     /** 当前轮次仍可展示的思考块，独立于正文和最终结果。 */
     thinkingBlocks?: ThinkingBlock[]
@@ -651,6 +666,7 @@ export interface PersistedMessage {
   messageId: string
   role: 'user' | 'assistant'
   text: string
+  attachments?: AttachmentDescriptor[]
   timestamp: number
 }
 

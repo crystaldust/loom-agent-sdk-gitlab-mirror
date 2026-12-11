@@ -1,6 +1,6 @@
 import type { SaxesParser, SaxesTagNS } from 'saxes'
-import type { ZipFile } from 'yauzl'
-import { type Media, type Parts, imageBytes, imageRelationships, maxDocument, parsePart, relNamespaces, withDocx } from './docxPackage.js'
+import type { Entry, ZipFile } from 'yauzl'
+import { type Media, type Parts, documentRelationships, imageBytes, maxDocument, maxMetadata, parsePart, relNamespaces, withDocx } from './docxPackage.js'
 
 const wordNs = new Set([
   'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
@@ -12,6 +12,77 @@ const ignoredWordElements = new Set([
   'del', 'moveFrom', 'object', 'txbxContent',
 ])
 const attr = (tag: SaxesTagNS, key: string) => tag.attributes[key]?.value
+const wordAttr = (tag: SaxesTagNS, key: string) =>
+  Object.values(tag.attributes).find(a => wordNs.has(a.uri) && a.local === key)?.value
+const enabled = (value: string | undefined) => value !== '0' && value !== 'false' && value !== 'off'
+const unverifiedStyle = 'DOCX style visibility cannot be verified. Export a copy containing only visible content.'
+
+async function readStyleVisibility(zip: ZipFile, part: Entry | undefined, signal: AbortSignal) {
+  type Style = { type?: string; parent?: string; hidden: boolean; conditional: boolean }
+  const styles = new Map<string, Style>()
+  const defaults = new Map<string, string>()
+  let current: Style | undefined
+  let depth = 0, defaultsDepth = 0, conditionalDepth = 0
+  let hiddenByDefault = false
+  if (part) await parsePart(zip, part, maxMetadata, signal, parser => {
+    parser.on('opentag', tag => {
+      if (++depth > 256 || (depth === 1 && (!wordNs.has(tag.uri) || tag.local !== 'styles'))) {
+        throw new Error(unverifiedStyle)
+      }
+      if (!wordNs.has(tag.uri)) return
+      if (depth === 2 && tag.local === 'style') {
+        const id = wordAttr(tag, 'styleId')
+        if (!id || styles.has(id)) throw new Error(unverifiedStyle)
+        const type = wordAttr(tag, 'type')
+        current = { type, hidden: false, conditional: false }
+        styles.set(id, current)
+        const defaultValue = wordAttr(tag, 'default')
+        if (type && defaultValue && enabled(defaultValue)) {
+          if (defaults.has(type)) throw new Error(unverifiedStyle)
+          defaults.set(type, id)
+        }
+      }
+      if (depth === 2 && tag.local === 'docDefaults') defaultsDepth = depth
+      if (depth === 3 && tag.local === 'basedOn' && current) current.parent = wordAttr(tag, 'val')
+      if (depth === 3 && tag.local === 'tblStylePr' && current) conditionalDepth = depth
+      if ((tag.local === 'vanish' || tag.local === 'webHidden') && enabled(wordAttr(tag, 'val'))) {
+        if (current) {
+          if (conditionalDepth) current.conditional = true
+          else current.hidden = true
+        } else if (defaultsDepth) hiddenByDefault = true
+      }
+    })
+    parser.on('closetag', () => {
+      if (depth === 2) current = undefined
+      if (defaultsDepth === depth) defaultsDepth = 0
+      if (conditionalDepth === depth) conditionalDepth = 0
+      depth--
+    })
+  })
+
+  const resolved = new Map<string, boolean>()
+  function hidden(id: string | undefined): boolean {
+    if (!id || !styles.has(id)) return false
+    const previous = resolved.get(id)
+    if (previous !== undefined) return previous
+    const chain = new Set<string>()
+    let next: string | undefined = id
+    let invisible = false
+    while (next) {
+      if (chain.has(next)) throw new Error(unverifiedStyle)
+      chain.add(next)
+      const style: Style | undefined = styles.get(next)
+      if (!style) throw new Error(unverifiedStyle)
+      if (style.conditional || (style.type === 'table' && style.hidden)) throw new Error(unverifiedStyle)
+      invisible ||= style.hidden
+      next = style.parent
+    }
+    resolved.set(id, invisible)
+    return invisible
+  }
+
+  return { hiddenByDefault, hidden, defaultStyle: (type: string) => hidden(defaults.get(type)) }
+}
 
 const drawingNamespace = (part: string) => new Set([
   'http://schemas.openxmlformats.org/drawingml/2006/' + part,
@@ -172,11 +243,14 @@ function drawingVisibility() {
 }
 
 // A top-level table row occupies one logical line. Formatting runs stay joined.
-function bodyReader(offset: number, limit: number | undefined, maxBytes: number, image: (id?: string) => string) {
+function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
+  styles: Awaited<ReturnType<typeof readStyleVisibility>>, image: (id?: string) => string) {
   const output = selectedLines(offset, limit, maxBytes)
   const grid = tableGrid(output)
   let drawingDepth = 0
   let runDepth = 0, runPropertiesDepth = 0, hiddenRunDepth = 0
+  let paragraphDepth = 0, paragraphPropertiesDepth = 0, tablePropertiesDepth = 0
+  let paragraphHidden = false
   let body = false, seenBody = false, depth = 0, skip = 0, text = false
   function configure(parser: SaxesParser<{ xmlns: true }>) {
     const compatibility = compatibilityFilter(parser)
@@ -193,9 +267,17 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
         grid.property(tag, depth, skip)
         // Direct run properties precede the content. Ignore old formatting inside rPrChange.
         if (!skip && runDepth && tag.local === 'rPr' && depth === runDepth + 1) runPropertiesDepth = depth
-        if (runPropertiesDepth && tag.local === 'vanish' && depth === runPropertiesDepth + 1) {
-          const val = Object.values(tag.attributes).find(a => a.uri === tag.uri && a.local === 'val')?.value
-          if (val !== '0' && val !== 'false' && val !== 'off') hiddenRunDepth = runDepth
+        if (!skip && paragraphDepth && tag.local === 'pPr' && depth === paragraphDepth + 1) paragraphPropertiesDepth = depth
+        if (!skip && tag.local === 'tblPr') tablePropertiesDepth = depth
+        if (runPropertiesDepth && depth === runPropertiesDepth + 1) {
+          if ((tag.local === 'vanish' || tag.local === 'webHidden') && enabled(wordAttr(tag, 'val')) ||
+              tag.local === 'rStyle' && styles.hidden(wordAttr(tag, 'val'))) hiddenRunDepth = runDepth
+        }
+        if (paragraphPropertiesDepth && depth === paragraphPropertiesDepth + 1 && tag.local === 'pStyle') {
+          paragraphHidden = styles.hidden(wordAttr(tag, 'val'))
+        }
+        if (tablePropertiesDepth && depth === tablePropertiesDepth + 1 && tag.local === 'tblStyle') {
+          if (styles.hidden(wordAttr(tag, 'val'))) throw new Error(unverifiedStyle)
         }
       }
       if (skip || hiddenRunDepth || (word && ignoredWordElements.has(tag.local)) || compatibility.skip(tag, depth)) {
@@ -216,7 +298,12 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
       if (!word) return
       grid.open(tag.local, depth)
       switch (tag.local) {
-        case 'r': runDepth = depth; break
+        case 'p': paragraphDepth = depth; paragraphHidden = styles.defaultStyle('paragraph'); break
+        case 'tbl': styles.defaultStyle('table'); break
+        case 'r':
+          runDepth = depth
+          if (paragraphHidden || styles.hiddenByDefault || styles.defaultStyle('character')) hiddenRunDepth = runDepth
+          break
         case 't': text = true; break
         case 'tab': output.write(grid.inCell ? ' ' : '\t'); break
         case 'cr': case 'br': if (grid.inCell) output.write(' '); else output.line(); break
@@ -235,6 +322,9 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
       visibility.close(depth)
       compatibility.close(depth)
       if (depth === runPropertiesDepth) runPropertiesDepth = 0
+      if (depth === paragraphPropertiesDepth) paragraphPropertiesDepth = 0
+      if (depth === tablePropertiesDepth) tablePropertiesDepth = 0
+      if (depth === paragraphDepth) { paragraphDepth = 0; paragraphHidden = false }
       if (depth === hiddenRunDepth) hiddenRunDepth = 0
       if (depth === runDepth) runDepth = 0
       depth--
@@ -254,9 +344,9 @@ function bodyReader(offset: number, limit: number | undefined, maxBytes: number,
 
 async function readBody(zip: ZipFile, parts: Parts, signal: AbortSignal,
   offset: number, limit: number | undefined, maxBytes: number, requested?: number) {
-  const targets = await imageRelationships(zip, parts, signal)
+  const { targets, styles } = await documentRelationships(zip, parts, signal)
   let number = 0, selected: Media | undefined
-  const body = bodyReader(offset, limit, maxBytes, id => {
+  const body = bodyReader(offset, limit, maxBytes, await readStyleVisibility(zip, styles, signal), id => {
     const media = id && targets.get(id)
     if (!media) return '[图片不可读取，仅支持内嵌 PNG/JPEG]'
     number++

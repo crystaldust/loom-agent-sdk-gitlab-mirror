@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { AttachmentListSchema } from '../../src/attachmentProtocol.js'
 import { ContainerBridgeServer } from '../../src/container/bridgeServer.js'
 import {
   ContainerSessionProxy,
@@ -169,6 +170,80 @@ server.start();
 }
 
 describe('Container Bridge + HostLlmProxy + Real Runtime E2E', { timeout: DEFAULT_INITIALIZE_TIMEOUT_MS + 30_000 }, () => {
+  it('reads a host-owned snapshot by ID through the Bridge after its source is removed', async () => {
+    const root = makeTempDir('loom-container-attachment-')
+    const workspaceRoot = join(root, 'workspace')
+    const bridgeHomeDir = join(root, 'home')
+    const fakeBundle = join(root, 'bin')
+    for (const directory of [workspaceRoot, bridgeHomeDir, fakeBundle]) mkdirSync(directory)
+    for (const file of ['loom-bridge', 'loom-runtime', 'rg']) writeFileSync(join(fakeBundle, file), '#!/bin/sh\n', { mode: 0o755 })
+    const name = '待核对 样本.docx'
+    const source = join(root, name)
+    writeFileSync(source, readFileSync(join(process.cwd(), 'examples/electron/tests/fixtures/到货 验收.docx')))
+    let modelError: unknown
+    let receivedText = ''
+    const server = createServer(async (req, res) => {
+      try {
+        const chunks: Buffer[] = []
+        for await (const chunk of req) chunks.push(Buffer.from(chunk))
+        const raw = Buffer.concat(chunks).toString('utf8')
+        expect(raw).not.toContain(source)
+        const { messages } = JSON.parse(raw) as { messages: { role: string; content: { type: string; content?: unknown; text?: string }[] }[] }
+        const blocks = messages.at(-1)?.content ?? []
+        const toolResult = blocks.find(block => block.type === 'tool_result')
+        if (toolResult) {
+          receivedText = JSON.stringify(toolResult.content)
+          sendFinalText(res, 'Read attachment through the bridge.')
+          return
+        }
+        const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n')
+        expect(text).toContain('Inspect my receipt.')
+        expect(text).not.toContain('青松仓库')
+        const [descriptor] = AttachmentListSchema.parse(JSON.parse(text.match(/SDK attachments: ([^\r\n]+)/)?.[1] ?? 'null'))
+        expect(descriptor?.name).toBe(name)
+        rmSync(source)
+        sendTextAndToolUse(res, 'Reading the snapshot.', [{ id: 'tool_fixture_read', name: 'Read', input: { attachment_id: descriptor!.id } }])
+      } catch (error) {
+        modelError = error
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { type: 'invalid_request_error', message: String(error) } }))
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    let session: ContainerSessionProxy | undefined
+    try {
+      session = await ContainerSessionProxy.create({
+        workspaceRoot,
+        persistence: 'disabled',
+        model: {
+          protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+          model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64_000, maxOutputTokens: 1024,
+        },
+        executionTarget: {
+          kind: 'docker', containerId: LOCKED_ID, networkMode: 'host-proxy', stateHomeDir: bridgeHomeDir,
+          mounts: [{ hostPath: workspaceRoot, containerPath: workspaceRoot }],
+        },
+        onEvent: () => {},
+      }, {
+        adapter: createHostBridgeSubprocessAdapter({
+          bundleDir: join(process.cwd(), 'dist', 'runtime', `${process.platform}-${process.arch}`), bridgeHomeDir,
+          containerMounts: [
+            { type: 'bind', source: fakeBundle, destination: '/opt/loom', rw: false },
+            { type: 'bind', source: workspaceRoot, destination: workspaceRoot, rw: true },
+          ],
+        }),
+        explicitBundleDir: fakeBundle,
+      })
+      const result = await session.run({ text: 'Inspect my receipt.', attachments: [{ kind: 'file', path: source }] }, { signal: AbortSignal.timeout(15_000) })
+      expect(modelError).toBeUndefined()
+      expect(result).toMatchObject({ status: 'completed', text: 'Read attachment through the bridge.' })
+      expect(receivedText).toContain('青松仓库')
+    } finally {
+      await session?.dispose().catch(() => {})
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it.each(['disabled', 'completed', 'disconnect', 'dispose'] as const)('keeps the thinking contract through the host proxy (%s)', async mode => {
     const root = makeTempDir('loom-container-thinking-')
     const workspaceRoot = join(root, 'workspace')

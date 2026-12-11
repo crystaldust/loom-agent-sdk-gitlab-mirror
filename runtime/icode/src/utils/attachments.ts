@@ -211,7 +211,6 @@ import {
 import { jsonStringify } from './slowOperations.js'
 import { isPDFExtension } from './pdfUtils.js'
 import { getLocalISODate } from '../constants/common.js'
-import { getPDFPageCount } from './pdf.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
 import { findRelevantMemories } from '../memdir/findRelevantMemories.js'
 import { memoryAge, memoryFreshnessText } from '../memdir/memoryAge.js'
@@ -1895,11 +1894,9 @@ async function processAtMentionedFiles(
           return null
         }
 
-        if (reference.legacyRange || parse(absoluteFilename).ext.toLowerCase() === '.docx') {
+        if (reference.legacyRange) {
           const access = await FileReadTool.checkPermissions({ file_path: absoluteFilename }, toolUseContext)
           if (access.behavior !== 'allow') return null
-        }
-        if (reference.legacyRange) {
           try {
             // An existing entry (even a dangling link) wins over the old syntax.
             await lstat(absoluteFilename)
@@ -1913,10 +1910,12 @@ async function processAtMentionedFiles(
           }
         }
         const { lineStart, lineEnd } = selected
+        const ext = parse(absoluteFilename).ext.toLowerCase()
+        const isDocument = ext === '.docx' || isPDFExtension(ext)
         // Check if it's a directory
         try {
-          const stats = await stat(absoluteFilename)
-          if (stats.isDirectory()) {
+          const stats = isDocument ? undefined : await stat(absoluteFilename)
+          if (stats?.isDirectory()) {
             try {
               const entries = await readdir(absoluteFilename, {
                 withFileTypes: true,
@@ -2966,6 +2965,9 @@ export async function generateFileAttachment(
     // Let the normal Read tool deliver the document or the requested page images.
     const ext = parse(filename).ext.toLowerCase()
     if (ext === '.docx' || isPDFExtension(ext)) {
+      const input = { file_path: filename }
+      if (!(await FileReadTool.validateInput(input, toolUseContext)).result ||
+          (await FileReadTool.checkPermissions(input, toolUseContext)).behavior !== 'allow') return null
       const stats = await getFsImplementation().stat(filename).catch(() => null)
       if (!stats?.isFile()) return null
       if (ext === '.docx') {
@@ -2976,7 +2978,7 @@ export async function generateFileAttachment(
       return {
         type: 'pdf_reference',
         filename,
-        pageCount: await getPDFPageCount(filename),
+        pageCount: null,
         fileSize: stats.size,
         displayPath: relative(getCwd(), filename),
       }

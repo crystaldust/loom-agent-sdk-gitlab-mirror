@@ -16,37 +16,13 @@ export const DOCUMENT_EXTENSIONS = new Set(['pdf'])
 export function parsePDFPageRange(
   pages: string,
 ): { firstPage: number; lastPage: number } | null {
-  const trimmed = pages.trim()
-  if (!trimmed) {
-    return null
-  }
-
-  // "N-" open-ended range
-  if (trimmed.endsWith('-')) {
-    const first = parseInt(trimmed.slice(0, -1), 10)
-    if (isNaN(first) || first < 1) {
-      return null
-    }
-    return { firstPage: first, lastPage: Infinity }
-  }
-
-  const dashIndex = trimmed.indexOf('-')
-  if (dashIndex === -1) {
-    // Single page: "5"
-    const page = parseInt(trimmed, 10)
-    if (isNaN(page) || page < 1) {
-      return null
-    }
-    return { firstPage: page, lastPage: page }
-  }
-
-  // Range: "1-10"
-  const first = parseInt(trimmed.slice(0, dashIndex), 10)
-  const last = parseInt(trimmed.slice(dashIndex + 1), 10)
-  if (isNaN(first) || isNaN(last) || first < 1 || last < 1 || last < first) {
-    return null
-  }
-  return { firstPage: first, lastPage: last }
+  const match = /^(\d+)(?:\s*-\s*(\d*))?$/.exec(pages.trim())
+  if (!match) return null
+  const first = Number(match[1])
+  if (!Number.isSafeInteger(first) || first < 1) return null
+  if (match[2] === '') return { firstPage: first, lastPage: Infinity }
+  const last = Number(match[2] ?? match[1])
+  return Number.isSafeInteger(last) && last >= first ? { firstPage: first, lastPage: last } : null
 }
 
 /**

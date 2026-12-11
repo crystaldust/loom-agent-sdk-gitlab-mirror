@@ -1,9 +1,13 @@
 import type { DockerExecutionTarget } from '@loom/agent-sdk'
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, posix, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { z } from 'zod'
 
 const text = z.string().trim().min(1)
+const exec = promisify(execFile)
+const fullContainerId = /^[0-9a-f]{64}$/
 const containerPath = text.refine(path => posix.isAbsolute(path) && !path.includes('\\'), 'Expected an absolute Linux path')
 const profileSchema = z.object({
   workspaceRoot: containerPath,
@@ -43,6 +47,15 @@ export function hardwareWorkspaceBinding(root: string, workspaceId: string, work
     hostStateDir: resolve(root, 'state'),
     mounts: [{ hostPath: resolve(root, 'workspace'), containerPath: workspaceRoot, readOnly: false }],
   }
+}
+
+export async function pinDockerTarget(target: DockerExecutionTarget, signal?: AbortSignal): Promise<DockerExecutionTarget> {
+  if (fullContainerId.test(target.containerId)) return target
+  const { stdout } = await exec(target.dockerBinary ?? 'docker',
+    ['container', 'inspect', '--format', '{{.Id}}', '--', target.containerId], { signal, timeout: 10_000 })
+  const containerId = stdout.trim()
+  if (!fullContainerId.test(containerId)) throw new Error('无法确认当前 Docker 容器的身份')
+  return { ...target, containerId }
 }
 
 export function readDockerProfile(args: readonly string[]): DockerProfile | undefined {

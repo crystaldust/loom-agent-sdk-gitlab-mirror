@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { WorkspaceBindingInputSchema, WorkspaceHistoryBindingSchema } from './workspaceScope.js'
 import { ArtifactVerifyCandidateFileSchema, ModelConfigSchema, SessionRuntimeTimeoutsSchema } from './v1.js'
 import { MAX_SKILLS_DIRS } from '../skillsStore.js'
+import { AttachmentListSchema, AttachmentReadReplySchema, AttachmentReadRequestSchema } from '../attachmentProtocol.js'
 
 export const BRIDGE_PROTOCOL_VERSION = 'v1' as const
 export const MAX_BRIDGE_FRAME_BYTES = 64 * 1024 * 1024
@@ -18,6 +19,7 @@ export const BRIDGE_METHODS = {
   sessionCreate: 'session/create',
   sessionResume: 'session/resume',
   sessionSend: 'session/send',
+  attachmentStatus: 'session/attachmentStatus',
   sessionRespond: 'session/respond',
   sessionCancel: 'session/cancel',
   sessionGetState: 'session/getState',
@@ -25,6 +27,7 @@ export const BRIDGE_METHODS = {
   historyList: 'history/list',
   historyMessages: 'history/messages',
   historyHas: 'history/has',
+  historyAttachmentIdentity: 'history/attachmentIdentity',
   historyDelete: 'history/delete',
   skillsList: 'skills/list',
 } as const
@@ -49,6 +52,13 @@ export const BridgeHistoryListParamsSchema = HistoryBindingParamsSchema.extend({
 })
 export const BridgeHistorySessionParamsSchema = HistoryBindingParamsSchema.extend({
   sessionId: z.string().min(1),
+})
+export const BridgeHistoryDeleteParamsSchema = BridgeHistorySessionParamsSchema.extend({
+  expectedLogId: z.string().min(1).max(256).nullable().optional(),
+})
+export const BridgeHistoryAttachmentIdentityResultSchema = z.strictObject({
+  logId: z.string().min(1).max(256).nullable(),
+  inScope: z.boolean(),
 })
 export const BridgeHistoryMessagesParamsSchema = BridgeHistorySessionParamsSchema.extend({
   before: z.string().optional(),
@@ -120,6 +130,13 @@ export const BridgeSessionResumeParamsSchema = z.object({
 }).strict()
 export type BridgeSessionResumeParams = z.infer<typeof BridgeSessionResumeParamsSchema>
 
+export const BridgeAttachmentSendParamsSchema = z.strictObject({
+  runId: z.string().uuid(),
+  text: z.string().min(1),
+  skill: z.union([z.string(), z.strictObject({ name: z.string(), args: z.string().optional() })]).optional(),
+  attachments: AttachmentListSchema,
+})
+
 export const BridgeRequestFrameSchema = z.object({
   kind: z.literal('req'),
   id: z.number().int().positive().safe(),
@@ -184,6 +201,23 @@ export const BridgeArtifactVerifyResFrameSchema = z.object({
 }).strict()
 export type BridgeArtifactVerifyResFrame = z.infer<typeof BridgeArtifactVerifyResFrameSchema>
 
+export const BridgeAttachmentReadReqFrameSchema = z.strictObject({
+  kind: z.literal('attachment.read.req'),
+  sessionId: z.string().min(1),
+  request: AttachmentReadRequestSchema,
+})
+export type BridgeAttachmentReadReqFrame = z.infer<typeof BridgeAttachmentReadReqFrameSchema>
+export const BridgeAttachmentReadResFrameSchema = z.strictObject({
+  kind: z.literal('attachment.read.res'),
+  requestId: z.string().uuid(),
+  reply: AttachmentReadReplySchema,
+})
+export type BridgeAttachmentReadResFrame = z.infer<typeof BridgeAttachmentReadResFrameSchema>
+export const BridgeAttachmentReadCancelFrameSchema = z.strictObject({
+  kind: z.literal('attachment.read.cancel'),
+  requestId: z.string().uuid(),
+})
+
 export const BridgeLlmReqFrameSchema = z.object({
   kind: z.literal('llm.req'),
   reqId: z.string().min(1),
@@ -234,6 +268,8 @@ export const BridgeContainerToHostFrameSchema = z.discriminatedUnion('kind', [
   BridgeResponseFrameSchema,
   BridgeEventFrameSchema,
   BridgeArtifactVerifyReqFrameSchema,
+  BridgeAttachmentReadReqFrameSchema,
+  BridgeAttachmentReadCancelFrameSchema,
   BridgeLlmReqFrameSchema,
   BridgeLlmAbortFrameSchema,
 ]).superRefine((frame, ctx) => {
@@ -251,6 +287,7 @@ export type BridgeContainerToHostFrame = z.infer<typeof BridgeContainerToHostFra
 export const BridgeHostToContainerFrameSchema = z.discriminatedUnion('kind', [
   BridgeRequestFrameSchema,
   BridgeArtifactVerifyResFrameSchema,
+  BridgeAttachmentReadResFrameSchema,
   BridgeLlmResHeadFrameSchema,
   BridgeLlmResChunkFrameSchema,
   BridgeLlmResEndFrameSchema,

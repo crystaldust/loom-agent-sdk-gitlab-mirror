@@ -8,10 +8,10 @@ const { getDocument, pdfjsModule } = await vi.hoisted(async () => {
   return { getDocument: vi.fn(), pdfjsModule: runtime.resolve('unpdf/pdfjs') }
 })
 vi.mock(pdfjsModule, () => ({ getDocument }))
-vi.mock('../../runtime/icode/src/utils/pdfUtils', () => ({ parsePDFPageRange: vi.fn() }))
+vi.mock('../../runtime/icode/src/utils/model/model', () => ({ getMainLoopModel: () => 'test-model' }))
 
 const path = fileURLToPath(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
-type Chunk = { items: Array<{ str: string; hasEOL?: boolean } | { type: string }> }
+type Chunk = { items: Array<{ str: string; hasEOL?: boolean; width?: number; height?: number; transform?: number[] } | { type: string }> }
 
 function mockPage(pull: (controller: ReadableStreamDefaultController<Chunk>) => void | Promise<void>) {
   const cancel = vi.fn<(reason: unknown) => void | Promise<void>>()
@@ -97,12 +97,62 @@ describe('local PDF text extraction', () => {
     const a = chunkPage([{ str: '汉' }, { type: 'beginMarkedContent' }], [{ str: '字', hasEOL: true }, { str: 'end' }])
     const b = chunkPage([{ str: 'next' }])
     mockDocument(a.page, b.page)
-    await expect(readPdfText(path, undefined, 100, new AbortController().signal)).resolves.toBe('[Page 1/2]\n汉 字\nend\n\n[Page 2/2]\nnext')
+    await expect(readPdfText(path, undefined, 100, new AbortController().signal)).resolves.toBe('[Page 1/2]\n汉字\nend\n\n[Page 2/2]\nnext')
     for (const { page } of [a, b]) {
       expect(page.cleanup).toHaveBeenCalledTimes(1)
       expect(page.stream.locked).toBe(false)
       expect(page.cancel).not.toHaveBeenCalled()
     }
+  })
+
+  it('preserves decimal and CJK joins while retaining gaps from PDF coordinates', async () => {
+    const at = (str: string, x: number, width: number) => ({
+      str, width, height: 10, transform: [10, 0, 0, 10, x, 0],
+    })
+    mockDocument(chunkPage([
+      at('总额', 0, 20), at('1,234', 24, 20), at('.56', 44, 10), at('元', 54, 10),
+    ]).page)
+    await expect(readPdfText(path, undefined, 100, new AbortController().signal)).resolves.toBe('[Page 1/1]\n总额 1,234.56元')
+  })
+
+  it('pages within a single PDF page without reading its entire tail', async () => {
+    const { page, pull } = chunkPage(
+      [{ str: 'first', hasEOL: true }],
+      [{ str: 'second', hasEOL: true }],
+      [{ str: 'third', hasEOL: true }],
+      [{ str: 'tail' }],
+    )
+    mockDocument(page)
+    await expect(readPdfText(path, '1', 256, new AbortController().signal, { offset: 2, limit: 1 })).resolves
+      .toBe('[Page 1/1]\nsecond\nMore lines on page 1. Continue with pages: "1", pdf_mode: "text", and offset: 3.')
+    expect(pull).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['1foo', '1-2foo', '1e4', '0', '2-1', '1-', '1-21'])('rejects invalid or unbounded pages %s', async pages => {
+    await expect(readPdfText(path, pages, 100, new AbortController().signal)).rejects.toThrow('Invalid PDF page range')
+  })
+
+  it.each(['open document', 'prepare page'])('can abort while waiting to %s', async stage => {
+    const signal = new AbortController()
+    let waiting!: () => void
+    const started = new Promise<void>(resolve => { waiting = resolve })
+    const destroy = vi.fn()
+    if (stage === 'open document') {
+      getDocument.mockImplementationOnce(() => {
+        waiting()
+        return { promise: new Promise(() => {}), destroy }
+      })
+    } else {
+      getDocument.mockReturnValueOnce({ destroy, promise: Promise.resolve({
+        numPages: 1, getPage: () => { waiting(); return new Promise(() => {}) },
+      }) })
+    }
+    const reading = readPdfText(path, undefined, 100, signal.signal)
+    await started
+    const reason = new Error('interrupted')
+    signal.abort(reason)
+    await expect(reading).rejects.toBe(reason)
+    expect(destroy).toHaveBeenCalledTimes(1)
   })
 
   it('fits an exact UTF-8 output budget and includes the empty-page hint', async () => {

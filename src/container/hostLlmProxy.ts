@@ -1,7 +1,9 @@
 import { normalizeBaseUrl } from '../env.js'
 import { errorMessage, scrubApiKey } from '../errors.js'
+import { AttachmentIdSchema, MAX_RUN_ATTACHMENTS, NATIVE_PDF_HOST_REFERENCE } from '../attachmentProtocol.js'
 import {
   LLM_STREAM_CHUNK_BYTES,
+  MAX_LLM_REQUEST_BODY_BYTES,
   type BridgeLlmAbortFrame,
   type BridgeLlmReqFrame,
 } from '../protocol/bridgeV1.js'
@@ -34,6 +36,7 @@ export class HostLlmProxy {
     private readonly model: ModelConfig,
     private readonly writer: PriorityNdjsonWriter,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
+    private readonly readNativePdf?: (attachmentId: string, signal: AbortSignal) => Promise<string>,
   ) {
     this.baseUrl = normalizeBaseUrl(model.baseUrl)
   }
@@ -77,6 +80,9 @@ export class HostLlmProxy {
     // sends llm.abort to cancel this request.
     try {
       let body = frame.body
+      if (body.includes(NATIVE_PDF_HOST_REFERENCE) && isAnthropicMessagesPath(frame.path)) {
+        body = await this.expandNativePdfs(body, controller.signal)
+      }
       if (this.baseUrl === DEEPSEEK_ANTHROPIC_ROOT && isAnthropicMessagesPath(frame.path)) {
         // Runtime 看到的是容器回环地址。宿主按真实端点补默认策略，并保留 Runtime 的主对话选择。
         const parsed: { thinking?: { type?: unknown } } | null = JSON.parse(body)
@@ -165,5 +171,39 @@ export class HostLlmProxy {
     } finally {
       this.activeControllers.delete(frame.reqId)
     }
+  }
+
+  private async expandNativePdfs(body: string, signal: AbortSignal): Promise<string> {
+    const input: unknown = JSON.parse(body)
+    const sources: Array<{ data: string }> = []
+    const scan = (value: unknown, depth: number): void => {
+      if (!value || typeof value !== 'object') return
+      if (depth > 48) throw new Error('Model request is too deeply nested')
+      const block = value as { type?: unknown; source?: { type?: unknown; media_type?: unknown; data?: unknown } }
+      if (block.type === 'document' && block.source?.type === 'base64'
+        && block.source.media_type === 'application/pdf' && typeof block.source.data === 'string'
+        && block.source.data.startsWith(NATIVE_PDF_HOST_REFERENCE)) {
+        sources.push(block.source as { data: string })
+        if (sources.length > MAX_RUN_ATTACHMENTS) throw new Error('Too many native PDF references')
+      }
+      for (const child of Object.values(value)) scan(child, depth + 1)
+    }
+    scan(input, 0)
+    if (!sources.length) return body
+    if (this.model.inputCapabilities?.nativePdf !== true || !this.readNativePdf) {
+      throw new Error('Native PDF input is not enabled for this session')
+    }
+    let bytes = Buffer.byteLength(body)
+    const loaded = new Map<string, string>()
+    for (const source of sources) {
+      signal.throwIfAborted()
+      const id = AttachmentIdSchema.parse(source.data.slice(NATIVE_PDF_HOST_REFERENCE.length))
+      const data = loaded.get(id) ?? await this.readNativePdf(id, signal)
+      loaded.set(id, data)
+      bytes += Buffer.byteLength(data) - Buffer.byteLength(source.data)
+      if (bytes > MAX_LLM_REQUEST_BODY_BYTES) throw new Error('Native PDFs exceed the model request budget')
+      source.data = data
+    }
+    return JSON.stringify(input)
   }
 }

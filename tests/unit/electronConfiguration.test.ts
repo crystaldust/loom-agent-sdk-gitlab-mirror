@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -19,9 +19,6 @@ import * as hostCatalog from '../../examples/electron/host-catalog.js'
 import * as platformKnowledge from '../../examples/electron/platform-knowledge.js'
 import * as projectNavigationMock from '../../examples/electron/project-navigation-mock.js'
 import { accountDirectoryName } from '../../examples/electron/result-history.js'
-import * as dockerAttachments from '../../examples/electron/docker-attachment.js'
-import * as attachments from '../../examples/electron/document-attachment.js'
-import { DOCX_MAX_FILE_SIZE, PDF_MAX_EXTRACT_SIZE } from '../../runtime/icode/src/constants/apiLimits.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
@@ -31,6 +28,7 @@ import { SessionOwner } from '../../src/sessionOwner.js'
 
 const require = createRequire(import.meta.url)
 const exampleDir = join(process.cwd(), 'examples', 'electron')
+const pinnedContainerId = 'a'.repeat(64)
 const mainScript = ts.transpileModule(readFileSync(join(exampleDir, 'main.ts'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText
@@ -93,6 +91,7 @@ async function fixture(
   const listSkills = vi.fn(async (_options: unknown): Promise<SkillsStatus> => ({
     status: 'loaded', directories: [], skills: [], warnings: [], totalSkills: 0, truncated: false,
   }))
+  const pinDockerTarget = vi.fn(async (target: { containerId: string }) => ({ ...target, containerId: pinnedContainerId }))
   const startupExit = Symbol('startup exit')
   const logError = vi.fn()
   const historyPage: { turns: PersistedTurn[]; nextCursor: string | null } = {
@@ -200,9 +199,7 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
-      : name === './docker-attachment' ? { pinDockerTarget: async (target: object) => ({ ...target, containerId: 'b'.repeat(64) }) }
-      : name === './document-attachment' ? attachments
-      : name === './docker-profile' ? { hardwareWorkspaceBinding, readDockerProfile }
+      : name === './docker-profile' ? { hardwareWorkspaceBinding, pinDockerTarget, readDockerProfile }
       : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
@@ -260,193 +257,105 @@ async function fixture(
   }
 }
 
-it.each(['文字 样本.pdf', '到货 验收.docx'])('submits only the selected %s for the active session and retains the draft on rejection', async sample => {
-  const send = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ runId: 'pdf-run' })
+it('sends only attachments selected in the active session, retaining the batch after a rejected send', async () => {
+  const send = vi.fn().mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ runId: 'attachment-run' })
   const f = await fixture(async () => ({
-    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
     send, dispose: async () => {},
   }))
   try {
-    await f.configure('fixture')
-    const source = join(f.dir, sample)
-    const bytes = readFileSync(join(exampleDir, 'tests/fixtures', sample))
-    writeFileSync(source, bytes)
-    const choose = f.handlers.get('agent:selectDocument')!
-    const submit = (id: string) => f.handlers.get('agent:send')!(f.trustedEvent, { text: '核对条款' }, id)
-    await expect(choose(f.trustedEvent, 'another instance')).rejects.toThrow('会话已变化')
-    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [source] })
-    const draft = await choose(f.trustedEvent, 'instance')
-    expect(Object.keys(draft).sort()).toEqual(['id', 'name'])
-    expect(draft.name).toBe(sample)
-    expect(f.showProjectDialog.mock.lastCall?.[1]).toMatchObject({ filters: [{ extensions: ['pdf', 'docx'] }] })
-    await expect(submit(source)).rejects.toThrow('附件已失效')
-    await expect(submit(draft.id)).rejects.toThrow('busy')
-    await expect(submit(draft.id)).resolves.toEqual({ runId: 'pdf-run' })
-    const mention = send.mock.lastCall![0].text.match(/@"([^"]+)"/)[1]
-    expect(readFileSync(join(f.dir, 'workspace', mention))).toEqual(bytes)
-    await expect(submit(draft.id)).rejects.toThrow('附件已失效')
+    await f.configure('fixture', { inputCapabilities: { images: true, nativePdf: false } })
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({
+      model: expect.objectContaining({ inputCapabilities: { images: true, nativePdf: false } }),
+    }))
+    const report = join(f.dir, '中文 #1.pdf')
+    const logo = join(f.dir, 'diagram.png')
+    const ignored = join(f.dir, 'removed.docx')
+    const choose = f.handlers.get('agent:selectAttachments')!
+    const remove = f.handlers.get('agent:removeAttachment')!
+    const submit = (ids: string[]) => f.handlers.get('agent:send')!(f.trustedEvent, { text: '核对条款' }, ids)
+    await expect(choose(f.trustedEvent, 'another-instance')).rejects.toThrow('会话已变化')
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [report, logo, ignored] })
+    const drafts = await choose(f.trustedEvent, 'instance')
+    expect(drafts).toEqual([report, logo, ignored].map(path => ({ id: expect.any(String), name: basename(path) })))
+    expect(f.showProjectDialog.mock.lastCall?.[1]).toMatchObject({
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ extensions: expect.arrayContaining(['pdf', 'docx', 'png']) }],
+    })
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(choose(f.trustedEvent, 'instance')).resolves.toEqual([])
+    await remove(f.trustedEvent, drafts[2].id)
+    await expect(f.handlers.get('agent:send')!(f.trustedEvent, {
+      text: '核对条款', attachments: [{ kind: 'file', path: ignored }],
+    })).rejects.toThrow('Invalid run input')
+    await expect(submit([drafts[2].id])).rejects.toThrow('附件选择已失效')
+    await expect(submit([report])).rejects.toThrow('附件选择已失效')
+    await expect(submit([drafts[0].id, drafts[0].id])).rejects.toThrow('附件选择无效')
+    const selected = drafts.slice(0, 2).map((item: { id: string }) => item.id)
+    await expect(submit(selected)).rejects.toThrow('busy')
+    expect((await f.bootstrap()).attachmentDrafts).toEqual(drafts.slice(0, 2))
+    await expect(submit(selected)).resolves.toEqual({ runId: 'attachment-run' })
+    expect(send).toHaveBeenLastCalledWith({
+      text: '核对条款',
+      skill: undefined,
+      attachments: [report, logo].map(path => ({ kind: 'file', path, name: basename(path) })),
+    })
+    expect(readdirSync(join(f.dir, 'workspace'))).toEqual([])
+    expect((await f.bootstrap()).attachmentDrafts).toEqual([])
+    await expect(submit(selected)).rejects.toThrow('附件选择已失效')
   } finally {
     f.cleanup()
   }
 })
 
-it('cancels a DOCX send during preparation, removes the copy and keeps the same draft available for retry', async () => {
-  const send = vi.fn().mockResolvedValue({ runId: 'retry' })
-  const cancel = vi.fn().mockResolvedValue({ confirmed: true })
+it('delegates cancellation during attachment admission to the SDK and leaves the selections for retry', async () => {
+  let rejectSend!: (err: Error) => void
+  const send = vi.fn().mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSend = reject }))
+    .mockResolvedValue({ runId: 'retried-run' })
+  const cancel = vi.fn(async () => {
+    rejectSend(new Error('Cancelled during preparation'))
+    return { confirmed: true }
+  })
   const f = await fixture(async () => ({
-    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance', persistence: { mode: 'disabled' } }),
+    getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
     send, cancel, dispose: async () => {},
   }))
-  const prepare = attachments.prepareDocumentReference
-  let staged!: () => void, release!: () => void
-  const stagedPromise = new Promise<void>(resolve => { staged = resolve })
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const interception = vi.spyOn(attachments, 'prepareDocumentReference').mockImplementationOnce(async (...args) => {
-    const prepared = await prepare(...args)
-    staged()
-    await gate
-    return prepared
-  })
   try {
     await f.configure('fixture')
-    const source = join(f.dir, '签章.docx')
-    cpSync(join(exampleDir, 'tests/fixtures/到货 验收.docx'), source)
-    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [source] })
-    const draft = await f.handlers.get('agent:selectDocument')!(f.trustedEvent, 'instance')
-    const submit = () => f.handlers.get('agent:send')!(f.trustedEvent, { text: '看印章' }, draft.id)
+    f.showProjectDialog.mockResolvedValueOnce({ canceled: false, filePaths: [join(f.dir, '验收.docx')] })
+    const [draft] = await f.handlers.get('agent:selectAttachments')!(f.trustedEvent, 'instance')
+    const submit = () => f.handlers.get('agent:send')!(f.trustedEvent, '核对', [draft.id])
     const pending = submit()
-    await stagedPromise
     expect(await f.handlers.get('agent:cancel')!(f.trustedEvent)).toEqual({ confirmed: true })
-    release()
-    await expect(pending).rejects.toThrow()
-    expect(send).not.toHaveBeenCalled()
-    expect(readdirSync(join(f.dir, 'workspace'))).toEqual([])
-    await expect(submit()).resolves.toEqual({ runId: 'retry' })
-    expect(send).toHaveBeenCalledTimes(1)
+    await expect(pending).rejects.toThrow('Cancelled during preparation')
+    expect(cancel).toHaveBeenCalledOnce()
+    await expect(submit()).resolves.toEqual({ runId: 'retried-run' })
   } finally {
-    release()
-    interception.mockRestore()
     f.cleanup()
   }
 })
 
-it.each(['invalid header', 'modified after selection'])('rejects a PDF with %s before copying it', async scenario => {
-  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-invalid-'))
-  try {
-    const workspace = join(root, 'workspace')
-    const source = join(root, '附件.pdf')
-    mkdirSync(workspace)
-    if (scenario === 'invalid header') writeFileSync(source, 'plain text')
-    else cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), source)
-    const selection = await attachments.selectDocument(source)
-    if (scenario === 'modified after selection') writeFileSync(source, '%PDF-replaced')
-    await expect(attachments.prepareDocumentReference(selection, workspace)).rejects.toThrow(
-      scenario === 'invalid header' ? 'PDF 标识' : '文件已变化',
-    )
-    expect(readdirSync(workspace)).toEqual([])
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it('rejects legacy Word files and mismatched DOCX headers before creating a workspace copy', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'loom-document-header-'))
-  try {
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace)
-    const legacy = join(root, 'report.doc')
-    cpSync(join(exampleDir, 'tests/fixtures/到货 验收.docx'), legacy)
-    await expect(attachments.selectDocument(legacy)).rejects.toThrow('PDF 或 DOCX')
-    const renamed = join(root, 'report.docx')
-    cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), renamed)
-    await expect(attachments.prepareDocumentReference(await attachments.selectDocument(renamed), workspace)).rejects.toThrow('ZIP 标识')
-    expect(readdirSync(workspace)).toEqual([])
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it('keeps the DOCX extension when staging a filename unsafe for @ references', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'loom-document-name-'))
-  try {
-    const source = join(root, 'report#1.DOCX')
-    cpSync(join(exampleDir, 'tests/fixtures/到货 验收.docx'), source)
-    const prepared = await attachments.prepareDocumentReference(await attachments.selectDocument(source), root)
-    expect(prepared.mention).toMatch(/^@"\.\/docx-attachment-[^/]+\/document\.docx"$/)
-    expect(readFileSync(join(root, prepared.mention.slice(2, -1)))).toEqual(readFileSync(source))
-    await prepared.discard?.()
-    expect(readdirSync(root)).toEqual(['report#1.DOCX'])
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it.each([
-  ['limit.pdf', Buffer.from('%PDF-1.7\n'), PDF_MAX_EXTRACT_SIZE],
-  ['limit.docx', Buffer.from([0x50, 0x4b, 3, 4]), DOCX_MAX_FILE_SIZE],
-] as const)('accepts %s at the Runtime size limit and rejects one more byte at selection', async (name, header, maxBytes) => {
-  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-limit-'))
-  try {
-    const source = join(root, name)
-    writeFileSync(source, header)
-    truncateSync(source, maxBytes)
-    const selection = await attachments.selectDocument(source)
-    await expect(attachments.prepareDocumentReference(selection, root)).resolves.toMatchObject({ mention: `@"./${name}"` })
-    truncateSync(source, maxBytes + 1)
-    await expect(attachments.selectDocument(source)).rejects.toThrow('100 MiB')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it('rejects a PDF grown past the size limit before host or Docker staging', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'loom-pdf-growth-'))
-  const copy = vi.fn(async () => async () => {})
-  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ copy })
-  try {
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace)
-    const source = join(root, 'external.pdf')
-    writeFileSync(source, '%PDF-1.7\n')
-    const selection = await attachments.selectDocument(source)
-    truncateSync(source, PDF_MAX_EXTRACT_SIZE + 1)
-    await expect(attachments.prepareDocumentReference(selection, workspace)).rejects.toThrow('100 MiB')
-    await expect(attachments.prepareDocumentReference(selection, '/work', {
-      kind: 'docker', containerId: 'a'.repeat(64), mounts: [{ hostPath: workspace, containerPath: '/work', readOnly: false }],
-    })).rejects.toThrow('100 MiB')
-    expect(readdirSync(workspace)).toEqual([])
-    expect(copy).not.toHaveBeenCalled()
-  } finally {
-    docker.mockRestore()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it('stages both workspace and external Docker PDFs in distinct locations', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loom-pdf-mount-'))
-  const discard = vi.fn(async () => {})
-  const copy = vi.fn(async () => discard)
-  const docker = vi.spyOn(dockerAttachments, 'dockerAttachmentWorkspace').mockReturnValue({ copy })
-  try {
-    const mounts = [{ hostPath: dir, containerPath: '/robot', readOnly: false }]
-    const workspace = join(dir, 'workspace')
-    mkdirSync(workspace)
-    for (const source of [join(workspace, '图纸.pdf'), join(dir, '图纸.pdf')]) {
-      cpSync(join(exampleDir, 'tests/fixtures/文字 样本.pdf'), source)
+it('rejects a native selection that returns after its session was replaced', async () => {
+  let nextInstance = 'original'
+  const f = await fixture(async () => {
+    const instance = nextInstance
+    return {
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: instance }),
+      dispose: async () => {},
     }
-    const prepare = async (source: string) => attachments.prepareDocumentReference(await attachments.selectDocument(source), '/robot/workspace', { kind: 'docker', containerId: 'a'.repeat(64), mounts })
-    const insideWorkspace = await prepare(join(workspace, '图纸.pdf'))
-    expect(insideWorkspace.mention).toContain('@"/robot/workspace/pdf-attachment-')
-    const first = await prepare(join(dir, '图纸.pdf'))
-    const second = await prepare(join(dir, '图纸.pdf'))
-    expect(first.mention).toContain('@"/robot/workspace/pdf-attachment-')
-    expect(new Set([insideWorkspace.mention, first.mention, second.mention]).size).toBe(3)
-    expect(copy).toHaveBeenCalledTimes(3)
-    await first.discard?.()
-    expect(discard).toHaveBeenCalledOnce()
+  })
+  let finishPicker!: (result: { canceled: boolean; filePaths: string[] }) => void
+  try {
+    await f.configure('fixture')
+    f.showProjectDialog.mockImplementationOnce(() => new Promise(resolve => { finishPicker = resolve }))
+    const choosing = f.handlers.get('agent:selectAttachments')!(f.trustedEvent, 'original')
+    nextInstance = 'replacement'
+    await f.configure('fixture', { userId: 'different-user' })
+    finishPicker({ canceled: false, filePaths: [join(f.dir, 'old.pdf')] })
+    await expect(choosing).rejects.toThrow('会话已变化')
+    expect((await f.bootstrap()).attachmentDrafts).toEqual([])
   } finally {
-    docker.mockRestore()
-    rmSync(dir, { recursive: true, force: true })
+    f.cleanup()
   }
 })
 
@@ -518,11 +427,11 @@ it.each([
       scene: 'hardware-skill-development', workspaceRoot: '/ros2_ws',
     })
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'b'.repeat(64) }),
+      workspaceRoot: '/ros2_ws', executionTarget: expect.objectContaining({ kind: 'docker', containerId: pinnedContainerId }),
       domainKnowledgeDir: hardwareProjectInfo.domainKnowledgeDir, skillsDirs: hardwareProjectInfo.skillsDirs,
     }))
     expect(f.listSkills).toHaveBeenCalledWith(expect.objectContaining({
-      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: expect.objectContaining({ containerId: 'b'.repeat(64) }),
+      skillsDirs: hardwareProjectInfo.skillsDirs, executionTarget: create.mock.calls[0]![0].executionTarget,
     }))
   } finally {
     create.mockRestore()
@@ -1539,7 +1448,7 @@ it('uses the Docker profile budget and pauses it while waiting for interaction',
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
       workspaceRoot: '/ros2_ws',
       outputDir: '/ros2_ws/delivery',
-      executionTarget: expect.objectContaining({ kind: 'docker', containerId: 'b'.repeat(64) }),
+      executionTarget: expect.objectContaining({ kind: 'docker', containerId: pinnedContainerId }),
       instructions: expect.stringContaining('当前场景为开发模组技能'),
       model: expect.objectContaining({ requestTimeoutMs: 120_000 }),
     }))

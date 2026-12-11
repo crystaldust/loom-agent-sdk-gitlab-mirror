@@ -1,8 +1,9 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate'
 import { afterEach, describe, expect, it } from 'vitest'
 import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
@@ -284,7 +285,8 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
       session = await SessionOwner.create({
         workspaceRoot: workspace, persistence: 'disabled', onEvent: () => {},
         model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
-          model: 'deepseek-flash', apiKey: 'sk-test-docx', maxContextTokens: 64000, maxOutputTokens: 2048 },
+          model: 'deepseek-flash', apiKey: 'sk-test-docx', maxContextTokens: 64000, maxOutputTokens: 2048,
+          inputCapabilities: { images: true } },
       }, { homeDir: makeTempDir('loom-docx-home-'), runtimePath: HOST_RUNTIME })
       const result = await session.run({ text: prompt(filename, filePath) })
       expect(result.status).toBe('completed')
@@ -452,9 +454,101 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
     expect(text).toContain('offset 2001')
   })
 
+  it('only adds authorized PDF and DOCX reference metadata without probing PDF pages', async () => {
+    const homeDir = realpathSync(makeTempDir('loom-doc-reference-'))
+    const workspaceRoot = join(homeDir, 'workspace')
+    const commandDir = join(homeDir, 'commands')
+    mkdirSync(workspaceRoot)
+    mkdirSync(commandDir)
+    const pdf = readFileSync(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
+    const docx = readFileSync(new URL('../../examples/electron/tests/fixtures/到货 验收.docx', import.meta.url))
+    const deniedPdf = join(homeDir, 'outside.pdf')
+    const deniedDocx = join(homeDir, 'outside.docx')
+    for (const [path, bytes] of [
+      [join(workspaceRoot, 'allowed.pdf'), pdf], [join(workspaceRoot, 'allowed.docx'), docx],
+      [deniedPdf, pdf], [deniedDocx, docx],
+    ] as const) writeFileSync(path, bytes)
+
+    const probeMarker = join(homeDir, 'pdfinfo-ran')
+    if (process.platform !== 'win32') {
+      writeFileSync(join(commandDir, 'pdfinfo'), '#!/bin/sh\ntouch "$SDK_TEST_PDFINFO_MARKER"\nprintf "Pages: 123\n"\n', { mode: 0o700 })
+    }
+    const requests: Record<string, unknown>[] = []
+    const server = createServer(async (req, res) => {
+      requests.push(await readJsonBody(req))
+      sendAnthropicSseText(res, 'References checked.')
+    })
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    let session: AgentSession | undefined
+    try {
+      session = await SessionOwner.create({
+        workspaceRoot, persistence: 'disabled', onEvent: () => {},
+        model: {
+          protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+          model: 'fixture', apiKey: 'fixture-key', maxContextTokens: 64_000, maxOutputTokens: 1024,
+        },
+      }, {
+        homeDir, runtimePath: HOST_RUNTIME,
+        baseEnv: { ...process.env, PATH: [commandDir, process.env.PATH].join(delimiter), SDK_TEST_PDFINFO_MARKER: probeMarker },
+      })
+      const text = `Compare @allowed.pdf @allowed.docx @"${deniedPdf}" @"${deniedDocx}"`
+      expect((await session.run({ text })).status).toBe('completed')
+      expect(requests).toHaveLength(1)
+      const messages = JSON.stringify(requests[0]!.messages)
+      expect(messages.match(/Referenced PDF:/g)).toHaveLength(1)
+      expect(messages.match(/Referenced DOCX:/g)).toHaveLength(1)
+      expect(messages).toMatch(/Referenced PDF: [^"]*allowed\.pdf/)
+      expect(messages).toMatch(/Referenced DOCX: [^"]*allowed\.docx/)
+      expect(messages).not.toContain('NATIVE-PDF-7319')
+      expect(messages).not.toContain('青松仓库')
+      expect(existsSync(probeMarker)).toBe(false)
+    } finally {
+      await session?.dispose()
+      server.close()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('cancels the attachment PDF renderer and removes its output directory', async () => {
+    const root = realpathSync(makeTempDir('loom-pdf-render-cancel-'))
+    const command = join(root, 'pdftoppm')
+    const marker = join(root, 'renderer-active')
+    writeFileSync(command, `#!/bin/sh
+if [ "$1" = "-v" ]; then echo 'pdftoppm version fixture' >&2; exit 0; fi
+for output do :; done
+printf '%s\\n%s\\n' "$$" "$(dirname "$output")" > "$SDK_TEST_RENDER_MARKER"
+while :; do sleep 0.1; done
+`, { mode: 0o700 })
+    const pdf = realpathSync(new URL('../../examples/electron/tests/fixtures/文字 样本.pdf', import.meta.url))
+    const reader = spawn(HOST_RUNTIME, ['--sdk-read-attachment', pdf], {
+      env: { ...process.env, PATH: [root, process.env.PATH].join(delimiter), TMPDIR: root,
+        LOOM_SDK_ATTACHMENT_READER: '1', SDK_TEST_RENDER_MARKER: marker },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const done = once(reader, 'close')
+    const chunks: Buffer[] = []
+    reader.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    reader.stdin.on('error', () => {})
+    reader.stdin.end(JSON.stringify({ pages: '1', pdf_mode: 'image' }))
+    try {
+      await expect.poll(() => existsSync(marker) && readFileSync(marker, 'utf8').endsWith('\n'), { timeout: 4000 }).toBe(true)
+      const [pid, outputDir] = readFileSync(marker, 'utf8').trimEnd().split('\n')
+      expect(existsSync(outputDir!)).toBe(true)
+      expect(reader.kill('SIGTERM')).toBe(true)
+      await expect.poll(() => reader.exitCode !== null || reader.signalCode !== null, { timeout: 2500 }).toBe(true)
+      expect(await done).toEqual([0, null])
+      expect(JSON.parse(Buffer.concat(chunks).toString('utf8'))).toMatchObject({ ok: false })
+      expect(existsSync(outputDir!)).toBe(false)
+      expect(() => process.kill(Number(pid), 0)).toThrow('ESRCH')
+    } finally {
+      if (reader.exitCode === null && reader.signalCode === null) reader.kill('SIGKILL')
+      await done
+    }
+  })
+
   const pdfCases = [
     { model: 'deepseek-flash', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
     { model: 'deepseek-flash', sample: '中文 CID 字体.pdf', mode: 'CJK text', expectedText: '采购合同审批' },
+    { model: 'opaque-gateway-alias', sample: '文字 样本.pdf', mode: 'text', expectedText: 'NATIVE-PDF-7319 page 1' },
     { model: 'native-pdf-model', sample: '文字 样本.pdf', mode: 'document' },
     { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'empty text layer' },
     { model: 'deepseek-flash', sample: '扫描 样本.pdf', mode: 'page image' },
@@ -476,9 +570,13 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
         if (model === 'deepseek-flash' && JSON.stringify(requests.at(-1)?.messages).includes('"type":"document"')) {
           res.writeHead(400).end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Only file and text document sources are supported.' } }))
         } else if (requests.length === 1) {
-          sendAnthropicSseToolUse(res, [{ id: 'read_pdf', name: 'Read', input: { file_path: filePath } }])
+          sendAnthropicSseToolUse(res, [{ id: 'read_pdf', name: 'Read', input: {
+            file_path: filePath, ...(mode === 'document' ? { pdf_mode: 'native' } : {}),
+          } }])
         } else if (mode === 'page image' && requests.length === 2) {
-          sendAnthropicSseToolUse(res, [{ id: 'read_page', name: 'Read', input: { file_path: filePath, pages: '2', pdf_mode: 'image' } }])
+          sendAnthropicSseToolUse(res, [{ id: 'read_page', name: 'Read', input: { file_path: filePath, pages: '2' } }])
+        } else if (mode === 'page image' && requests.length === 3) {
+          sendAnthropicSseToolUse(res, [{ id: 'read_out_of_range', name: 'Read', input: { file_path: filePath, pages: '2-3', pdf_mode: 'image' } }])
         } else {
           sendAnthropicSseText(res, '已读取。')
         }
@@ -489,21 +587,23 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
         session = await SessionOwner.create({
           workspaceRoot: workspace, persistence: 'disabled',
           model: { protocol: 'anthropic-messages', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/anthropic`,
-            model, apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048 },
+            model, apiKey: 'sk-test-pdf', maxContextTokens: 64000, maxOutputTokens: 2048,
+            inputCapabilities: { images: true, ...(mode === 'document' ? { nativePdf: true } : {}) } },
           onEvent: () => {},
         }, { homeDir: makeTempDir('loom-pdf-home-'), runtimePath: HOST_RUNTIME })
         const result = await session.run({ text: `请阅读 @"${filename}"` })
         expect(result.status).toBe('completed')
-        expect(requests).toHaveLength(mode === 'page image' ? 3 : 2)
+        expect(requests).toHaveLength(mode === 'page image' ? 4 : 2)
         expect(routes.every(route => route.split('?')[0] === '/anthropic/v1/messages')).toBe(true)
         const first = JSON.stringify(requests[0]!.messages)
         expect(first).toContain('Referenced PDF:')
         expect(first).toContain('Use Read')
         expect(first).not.toContain('PDF file read:')
+        expect(first).not.toMatch(/\d+ pages, /)
         if (expectedText) expect(first).not.toContain(expectedText)
         expect(first).not.toMatch(/"type":"(?:document|image)"/)
         expect(first).not.toContain(pdf.toString('base64'))
-        if (model === 'deepseek-flash') {
+        if (mode !== 'document') {
           const readMessages = JSON.stringify(requests[1]!.messages)
           expect(readMessages).not.toContain(pdf.toString('base64'))
           if (expectedText) {
@@ -516,12 +616,20 @@ describe('Real compiled Runtime E2E with controllable Anthropic SSE server', () 
             expect(readMessages).not.toContain('"type":"image"')
             if (mode === 'page image') {
               // Render the requested page independently with the locally installed Poppler.
-              const expected = execFileSync('pdftoppm', ['-f', '2', '-l', '2', '-singlefile', '-jpeg', '-r', '100', filePath])
+              const expected = execFileSync('pdftoppm', ['-f', '2', '-l', '2', '-singlefile', '-jpeg', '-r', '100', '-scale-to', '2000', filePath])
               const turns = requests[2]!.messages as { role: string; content: { type: string }[] }[]
               const images = turns.filter(turn => turn.role === 'user').flatMap(turn => turn.content).filter(b => b.type === 'image')
               expect(images).toMatchObject([{ type: 'image', source: {
                 type: 'base64', media_type: 'image/jpeg', data: expected.toString('base64'),
               } }])
+              const finalMessages = requests[3]!.messages as {
+                role: string; content: { type: string; tool_use_id?: string; content?: string; is_error?: boolean }[]
+              }[]
+              const finalBlocks = finalMessages.filter(turn => turn.role === 'user').flatMap(turn => turn.content)
+              expect(finalBlocks.filter(block => block.type === 'image')).toHaveLength(1)
+              expect(finalBlocks.find(block => block.tool_use_id === 'read_out_of_range')).toMatchObject({
+                type: 'tool_result', is_error: true, content: expect.stringContaining('exceeds the PDF page count'),
+              })
             }
           }
           return

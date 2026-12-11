@@ -17,16 +17,21 @@ afterEach(() => {
 const word = 'http://purl.oclc.org/ooxml/wordprocessingml/main'
 const mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
 const paragraph = (text: string) => '<x:p><x:r><x:t>' + text + '</x:t></x:r></x:p>'
-function docx(body: string, opts: { mime?: string; external?: boolean; doctype?: boolean; utf16?: boolean } = {}) {
+function docx(body: string, opts: { mime?: string; external?: boolean; doctype?: boolean; utf16?: boolean; styles?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'docx-read-'))
   temp.push(dir)
   const path = join(dir, 'article.docx')
   const main = (opts.doctype ? '<!DOCTYPE document>' : '') + '<x:document xmlns:x="' + word + '"><x:body>' + body + '</x:body></x:document>'
   writeFileSync(path, zipSync({
     '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="parts/article.xml" ' + (opts.external ? 'TargetMode="External"' : '') + '/></Relationships>'),
-    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/parts/article.xml" ContentType="' + (opts.mime ?? mime) + '"/></Types>'),
+    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/parts/article.xml" ContentType="' + (opts.mime ?? mime) + '"/>' +
+      (opts.styles ? '<Override PartName="/parts/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' : '') + '</Types>'),
     'parts/article.xml': opts.utf16 ? Buffer.from('\uFEFF' + main, 'utf16le') : strToU8(main),
     'word/header1.xml': strToU8(paragraph('不得包含的页眉')),
+    ...(opts.styles ? {
+      'parts/_rels/article.xml.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="s1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/styles" Target="styles.xml"/></Relationships>'),
+      'parts/styles.xml': strToU8('<x:styles xmlns:x="' + word + '">' + opts.styles + '</x:styles>'),
+    } : {}),
   }))
   return path
 }
@@ -55,6 +60,18 @@ it('honors direct run vanish values and ignores historical or foreign properties
     hidden.map(prop => run(prop, '<x:t>内部备注</x:t><x:tab/><x:br/>')).join('') +
     visible.map(prop => run(prop, '<x:t>公开</x:t>')).join('') + '</x:p>'
   expect(await read(docx(body))).toMatchObject({ content: '公开'.repeat(visible.length), totalLines: 1 })
+})
+it('omits hidden content inherited through a DOCX character style', async () => {
+  const styles = '<x:style x:type="character" x:styleId="Root"><x:rPr><x:vanish/></x:rPr></x:style>' +
+    '<x:style x:type="character" x:styleId="Derived"><x:basedOn x:val="Root"/></x:style>'
+  const path = docx('<x:p><x:r><x:rPr><x:rStyle x:val="Derived"/></x:rPr><x:t>隐含文字</x:t></x:r>' +
+    '<x:r><x:t>可见文字</x:t></x:r></x:p>', { styles })
+  await expect(read(path)).resolves.toMatchObject({ content: '可见文字' })
+})
+it('fails closed for an unresolved DOCX style inheritance chain', async () => {
+  const styles = '<x:style x:type="character" x:styleId="Derived"><x:basedOn x:val="Missing"/></x:style>'
+  const path = docx('<x:p><x:r><x:rPr><x:rStyle x:val="Derived"/></x:rPr><x:t>未知可见性</x:t></x:r></x:p>', { styles })
+  await expect(read(path)).rejects.toThrow('style visibility cannot be verified')
 })
 it('distinguishes paragraph tab stops from tabs in visible runs', async () => {
   const p = '<x:p><x:pPr><x:tabs><x:tab x:pos="720"/></x:tabs></x:pPr><x:r><x:t>甲</x:t><x:tab/><x:t>乙</x:t></x:r></x:p>'

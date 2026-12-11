@@ -26,6 +26,12 @@ function rejectDirectStart(): never {
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
 
+  if (args.length === 2 && args[0] === '--sdk-read-attachment' && process.env.LOOM_SDK_ATTACHMENT_READER === '1') {
+    const { runSdkAttachmentReader } = await import('./utils/sdkAttachmentReader.js')
+    await runSdkAttachmentReader(args[1]!)
+    return
+  }
+
   if (process.platform === 'linux' && args.length === 4 && args[0] === LINUX_SHELL_GUARD_ARG) {
     await runLinuxShellProcessGuard(args[1]!, args[2]!, args[3]!)
     return

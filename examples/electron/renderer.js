@@ -44,6 +44,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const hardwareSetupStatus = document.getElementById('hardwareSetupStatus')
   const permissionModeInput = document.getElementById('permissionModeInput')
   const thinkingCheckbox = document.getElementById('thinkingCheckbox')
+  const imageInputCheckbox = document.getElementById('imageInputCheckbox')
+  const nativePdfCheckbox = document.getElementById('nativePdfCheckbox')
   const permissionModeWarning = document.getElementById('permissionModeWarning')
   const dkInput = document.getElementById('dkInput')
   const skillsDirsInput = document.getElementById('skillsDirsInput')
@@ -56,12 +58,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
   const messagesEl = document.getElementById('messages')
   const promptInput = document.getElementById('promptInput')
   const cancelBtn = document.getElementById('cancelBtn')
-  const attachDocumentBtn = document.getElementById('attachDocumentBtn')
-  const removeDocumentBtn = document.getElementById('removeDocumentBtn')
+  const attachBtn = document.getElementById('attachBtn')
   const attachmentDraft = document.getElementById('attachmentDraft')
-  const attachmentName = document.getElementById('attachmentName')
-  let selectedDocument = null
-  let selectingDocument = false
+  let selectedAttachments = []
+  let selectingAttachments = false
   const sendBtn = document.getElementById('sendBtn')
   const skillControls = document.getElementById('skillControls')
   const skillSelect = document.getElementById('skillSelect')
@@ -473,6 +473,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         const node = createMessageNode(msg.role)
         setMessageText(node, msg.text, true)
         setMessageTime(node, msg.timestamp)
+        setMessageAttachments(node, msg.attachments, turn.runId)
         messageNodes.set(msg.messageId, node)
         fragment.appendChild(node)
         appended += 1
@@ -619,14 +620,20 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     refreshAnnouncedSession()
   }
 
-  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
+  function restoreLiveSession({ sessionState, history, streamingTimestamps, thinkingEnabled, inputCapabilities,
+    attachmentDrafts, nextCursor, userId, initialSkills, scene }, events, keepPreview = false) {
     const instanceChanged = (sessionState?.sessionInstanceId ?? null) !== activeSessionInstanceId
     if (instanceChanged) {
-      selectedDocument = null
+      selectedAttachments = attachmentDrafts ?? []
+      renderAttachmentDraft()
       window.appDiagram?.close()
     }
     activeThinkingEnabled = thinkingEnabled === true
-    if (instanceChanged && sessionState) thinkingCheckbox.checked = activeThinkingEnabled
+    if (instanceChanged && sessionState) {
+      thinkingCheckbox.checked = activeThinkingEnabled
+      imageInputCheckbox.checked = inputCapabilities?.images === true
+      nativePdfCheckbox.checked = inputCapabilities?.nativePdf === true
+    }
     activeSessionId = sessionState?.sessionId ?? null
     activeSessionInstanceId = sessionState?.sessionInstanceId ?? null
     lastSequence = sessionState?.sequence ?? 0
@@ -660,7 +667,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
             timestamp: item.timestamp, finishedAt: item.thinkingFinishedAt,
           })
         }
-        else appendMessage(item.id, item.role, item.text, item.timestamp, true)
+        else {
+          const node = appendMessage(item.id, item.role, item.text, item.timestamp, true)
+          setMessageAttachments(node, item.attachments, item.runId)
+        }
       }
       for (const runId of thinkingRuns.keys()) {
         if (runId !== run?.runId) finishThinkingRun(runId)
@@ -668,7 +678,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       if (liveHistoryState) upsertHistoryBanner({ ...liveHistoryState, mode: 'live' })
       const lastResult = sessionState?.lastResult
       if (lastResult) renderInvokedSkills(lastResult.runId, lastResult.invokedSkills)
-      if (run?.userMessage) appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
+      if (run?.userMessage && !messageNodes.has(run.userMessage.messageId)) {
+        const node = appendMessage(run.userMessage.messageId, 'user', run.userMessage.text)
+        setMessageAttachments(node, run.userMessage.attachments, run.runId)
+      }
       for (const message of run?.assistantMessages ?? []) {
         // The active-run snapshot can contain messages already completed in history.
         if (!messageNodes.has(message.messageId)) {
@@ -829,6 +842,23 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (timestamp !== undefined) setMessageTime(node, timestamp)
     scrollToBottom()
     return node
+  }
+
+  function setMessageAttachments(node, attachments, runId) {
+    if (!attachments?.length) return
+    const list = document.createElement('div')
+    list.className = 'attachment-list'
+    list.dataset.attachmentRun = runId
+    list.setAttribute('aria-label', '附件')
+    for (const attachment of attachments) {
+      const chip = document.createElement('span')
+      chip.className = 'attachment-chip'
+      chip.textContent = attachment.name
+      if (attachment.available === false) chip.textContent += '（不可用）'
+      list.append(chip)
+    }
+    node.querySelector('.attachment-list')?.remove()
+    node.querySelector('.msg-text')?.after(list)
   }
 
   function getThinkingRun(runId) {
@@ -1377,10 +1407,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const drawingActive = sceneVisible && activeScene === 'drawing'
     const developmentActive = sceneVisible && activeScene === 'hardware-skill-development'
     sendBtn.disabled = !sessionReady || !liveAccountSelected || switchingSession || running || Boolean(previewState)
-    sendBtn.disabled ||= selectingDocument
-    attachDocumentBtn.disabled = removeDocumentBtn.disabled = sendBtn.disabled
-    attachmentDraft.hidden = !selectedDocument || !sceneVisible
-    attachmentName.textContent = attachmentDraft.hidden ? '' : selectedDocument.name
+    sendBtn.disabled ||= selectingAttachments
+    attachBtn.disabled = sendBtn.disabled
+    attachmentDraft.hidden = !selectedAttachments.length || !sceneVisible
+    for (const button of attachmentDraft.querySelectorAll('button')) button.disabled = sendBtn.disabled
     drawingModeBadge.hidden = !drawingActive && !developmentActive
     drawingModeBadge.textContent = developmentActive ? '开发模组技能' : '应用绘图'
     skillControls.hidden = drawingActive || !sessionReady || !liveAccountSelected || !activeSkills || Boolean(previewState)
@@ -1400,6 +1430,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     addUserForm.querySelector('[type="submit"]').disabled = userSelect.disabled
     permissionModeInput.disabled = switchingSession
     thinkingCheckbox.disabled = switchingSession
+    imageInputCheckbox.disabled = switchingSession
+    nativePdfCheckbox.disabled = switchingSession
     sessionSceneInput.disabled = switchingSession || workspaceInput.readOnly
     workspaceField.hidden = sessionSceneInput.value === 'drawing'
   }
@@ -1463,7 +1495,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         statusHintText = ''
         if (!previewState) {
           if (ev.status === 'started' && ev.userMessage) {
-            appendMessage(ev.userMessage.messageId, 'user', ev.userMessage.text, ev.timestamp)
+            const node = appendMessage(ev.userMessage.messageId, 'user', ev.userMessage.text, ev.timestamp)
+            setMessageAttachments(node, ev.userMessage.attachments, ev.runId)
           }
           setStatus(`正在回复 (${ev.status}) · run #${ev.runId.slice(0, 8)}`, 'running')
         }
@@ -1536,6 +1569,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
             ev.result.status === 'completed' ? 'ready' : 'error',
           )
           if (ev.result.status !== 'completed') {
+            const attachmentList = messagesEl.querySelector(`[data-attachment-run="${CSS.escape(ev.runId)}"]`)
+            for (const chip of attachmentList?.children ?? []) chip.textContent += '（不可用）'
             appendMessage(
               `status-${ev.runId}`,
               'system',
@@ -1692,6 +1727,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         userId,
         permissionMode,
         thinking: thinkingCheckbox.checked,
+        inputCapabilities: { images: imageInputCheckbox.checked, nativePdf: nativePdfCheckbox.checked },
         persistence,
         startupRequestId,
       })
@@ -2049,10 +2085,12 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     running = true
     updateControls()
     try {
-      const attachment = selectedDocument
-      await window.agentChat.send({ text, skill }, attachment?.id)
-      if (instanceId === activeSessionInstanceId && selectedDocument === attachment) {
-        selectedDocument = null
+      const attachmentIds = selectedAttachments.map(attachment => attachment.id)
+      await window.agentChat.send({ text, skill }, attachmentIds.length ? attachmentIds : undefined)
+      if (instanceId === activeSessionInstanceId && attachmentIds.length) {
+        const sent = new Set(attachmentIds)
+        selectedAttachments = selectedAttachments.filter(attachment => !sent.has(attachment.id))
+        renderAttachmentDraft()
         updateControls()
       }
       if (skill && instanceId === activeSessionInstanceId) {
@@ -2068,30 +2106,50 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     }
   }
 
-  attachDocumentBtn.onclick = async () => {
+  function renderAttachmentDraft() {
+    attachmentDraft.replaceChildren(...selectedAttachments.map(attachment => {
+      const chip = document.createElement('span')
+      chip.className = 'attachment-chip'
+      const name = document.createElement('span')
+      name.textContent = attachment.name
+      const remove = document.createElement('button')
+      remove.type = 'button'
+      remove.className = 'btn-ghost btn-sm'
+      remove.textContent = '移除'
+      remove.setAttribute('aria-label', '移除 ' + attachment.name)
+      remove.onclick = async () => {
+        const instanceId = activeSessionInstanceId
+        try {
+          await window.agentChat.removeAttachment(attachment.id)
+          if (instanceId !== activeSessionInstanceId) return
+          selectedAttachments = selectedAttachments.filter(item => item.id !== attachment.id)
+          renderAttachmentDraft()
+          updateControls()
+        } catch (error) {
+          if (instanceId === activeSessionInstanceId) setStatus(error.message || '移除附件失败', 'error')
+        }
+      }
+      chip.append(name, remove)
+      return chip
+    }))
+  }
+
+  attachBtn.onclick = async () => {
     const instanceId = activeSessionInstanceId
-    selectingDocument = true
+    selectingAttachments = true
     updateControls()
     try {
-      const attachment = await window.agentChat.selectDocument(instanceId)
-      if (attachment && instanceId === activeSessionInstanceId) selectedDocument = attachment
+      const attachments = await window.agentChat.selectAttachments(instanceId)
+      if (instanceId === activeSessionInstanceId && attachments.length) {
+        selectedAttachments = [...selectedAttachments, ...attachments]
+        renderAttachmentDraft()
+      }
     } catch (error) {
       if (instanceId === activeSessionInstanceId) setStatus(error.message || '选择附件失败', 'error')
     } finally {
-      selectingDocument = false
+      selectingAttachments = false
       updateControls()
     }
-  }
-  removeDocumentBtn.onclick = async () => {
-    const attachment = selectedDocument
-    if (!attachment) return
-    try {
-      await window.agentChat.removeDocument(attachment.id)
-      if (selectedDocument === attachment) selectedDocument = null
-    } catch (error) {
-      setStatus(error.message || '移除附件失败', 'error')
-    }
-    updateControls()
   }
   sendBtn.onclick = doSend
   cancelBtn.onclick = async () => {

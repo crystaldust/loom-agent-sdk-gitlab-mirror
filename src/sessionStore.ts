@@ -46,6 +46,7 @@ import {
   type TurnStartedRecord,
 } from './journalSchema.js'
 import type { PersistedMessage, PersistedSessionSummary, PersistedTurn } from './types.js'
+import type { WorkspaceHistoryBinding } from './protocol/workspaceScope.js'
 
 const BACKWARD_CHUNK_BYTES = JOURNAL_READ_CHUNK_BYTES
 
@@ -586,6 +587,9 @@ export function readAccountSessionMessages(
               messageId: started.messageId,
               role: 'user',
               text: started.text,
+              ...(started.attachments ? { attachments: started.attachments.map(item => ({
+                ...item, available: finished?.status === 'completed',
+              })) } : {}),
               timestamp: started.ts,
               seq: started.seq,
             },
@@ -630,11 +634,12 @@ export function readAccountSessionMessages(
       return {
         runId: t.runId,
         status: t.finished ? t.finished.status : 'pending',
-        messages: t.messages.map(({ messageId, role, text, timestamp }) => ({
+        messages: t.messages.map(({ messageId, role, text, timestamp, attachments }) => ({
           messageId,
           role,
           text,
           timestamp,
+          ...(attachments ? { attachments } : {}),
         })),
         ...(error ? { error } : {}),
       }
@@ -661,14 +666,21 @@ export async function hasPersistedSessionState(
   const accountKey = resolveAccountKeyFromUserId(options.userId)
   const sdkPaths = resolveReadOnlyStoragePaths(internalDeps, accountKey, 'session_recovery_failed')
   if (!sdkPaths) return false
-  if (internalDeps?.historyWorkspaceBinding &&
-    !isWorkspaceBindingInScope(sdkPaths, sessionId, internalDeps.historyWorkspaceBinding)) return false
-  const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
-  if (!match) return false
+  return readPersistedSessionLogId(sdkPaths, sessionId, internalDeps?.historyWorkspaceBinding) !== undefined
+}
 
-  const { fd } = openValidatedJournalHandle(match.journalPath, sessionId, match.projectKey, sdkPaths.accountKey)
+export function readPersistedSessionLogId(
+  sdkPaths: SdkStoragePaths,
+  sessionId: string,
+  workspaceBinding?: WorkspaceHistoryBinding,
+): string | undefined {
+  if (workspaceBinding && !isWorkspaceBindingInScope(sdkPaths, sessionId, workspaceBinding)) return undefined
+  const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeStoreRecoveryError })
+  if (!match) return undefined
+
+  const { fd, header } = openValidatedJournalHandle(match.journalPath, sessionId, match.projectKey, sdkPaths.accountKey)
   closeSync(fd)
-  return true
+  return header.logId
 }
 
 export function resolvePersistedOpenPlan(

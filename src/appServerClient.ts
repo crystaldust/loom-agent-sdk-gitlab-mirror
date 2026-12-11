@@ -34,6 +34,7 @@ import {
   ThreadStartResultSchema,
   type InitializeResult,
   type ArtifactVerifyRespondParams,
+  type AttachmentReadRespondParams,
   type PermissionRespondParams,
   type ServerEvent,
   type ThreadStartParams,
@@ -425,11 +426,13 @@ export class AppServerClient {
     accountKey?: string,
     timeoutMs = DEFAULT_SESSION_DELETE_TIMEOUT_MS,
     workspaceBinding?: WorkspaceHistoryBinding,
+    expectedLogId?: string | null,
   ): Promise<boolean> {
     this.ensureReady()
     const raw = await this.callRpc(
       APP_SERVER_METHODS.sessionDelete,
-      { sessionId, ...(accountKey ? { accountKey } : {}), ...(workspaceBinding ? { workspaceBinding } : {}) },
+      { sessionId, ...(accountKey ? { accountKey } : {}), ...(workspaceBinding ? { workspaceBinding } : {}),
+        ...(expectedLogId !== undefined ? { expectedLogId } : {}) },
       { phase: 'session_delete', budgetMs: timeoutMs },
     )
     const parsed = SessionDeleteResultSchema.safeParse(raw)
@@ -456,6 +459,13 @@ export class AppServerClient {
     })
     const parsed = OkResultSchema.safeParse(raw)
     return parsed.success && parsed.data.ok
+  }
+
+  async respondAttachmentRead(params: AttachmentReadRespondParams): Promise<void> {
+    await this.callRpc(APP_SERVER_METHODS.attachmentReadRespond, params, {
+      phase: 'artifact_verify',
+      budgetMs: DEFAULT_CONTROL_RPC_TIMEOUT_MS,
+    })
   }
 
   private async waitForStderrDrain(timeoutMs: number): Promise<void> {

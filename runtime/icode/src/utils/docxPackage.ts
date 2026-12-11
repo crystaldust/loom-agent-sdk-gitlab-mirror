@@ -15,7 +15,7 @@ const officeDocument = new Set([
   'http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument',
 ])
 const documentType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
-const maxMetadata = 1024 * 1024
+export const maxMetadata = 1024 * 1024
 export const maxDocument = 8 * 1024 * 1024
 const attr = (tag: SaxesTagNS, key: string) => tag.attributes[key]?.value
 // Validate the directory size, streamed size and CRC for XML and selected media alike.
@@ -110,11 +110,12 @@ export type Media = { entry: Entry; type: string }
 const maxImageBytes = 16 * 1024 * 1024
 
 // Resolve only package-local relationships. Never open the target as a host path or URL.
-export async function imageRelationships(zip: ZipFile, parts: Parts, signal: AbortSignal) {
+export async function documentRelationships(zip: ZipFile, parts: Parts, signal: AbortSignal) {
   const targets = new Map<string, Media>()
+  let styles: Entry | undefined
   const base = posix.dirname(parts.main)
   const rels = parts.entries.get(posix.join(base, '_rels', posix.basename(parts.main) + '.rels'))
-  if (!rels) return targets
+  if (!rels) return { targets, styles }
   const ids = new Set<string>()
   await parsePart(zip, rels, maxMetadata, signal, parser => {
     parser.on('opentag', tag => {
@@ -123,19 +124,36 @@ export async function imageRelationships(zip: ZipFile, parts: Parts, signal: Abo
       if (!id) return
       if (ids.has(id)) throw new Error('Duplicate DOCX relationship ID.')
       ids.add(id)
-      if (!imageRelTypes.has(attr(tag, 'Type')) ||
-          (attr(tag, 'TargetMode') ?? 'Internal') !== 'Internal') return
+      const relationshipType = attr(tag, 'Type')
+      const isStyles = relationshipType && relNamespaces.has(relationshipType.slice(0, -'/styles'.length)) &&
+        relationshipType.endsWith('/styles')
+      if (!imageRelTypes.has(relationshipType) && !isStyles) return
+      if ((attr(tag, 'TargetMode') ?? 'Internal') !== 'Internal') {
+        if (isStyles) throw new Error('External DOCX styles cannot be verified. Export a copy containing only visible content.')
+        return
+      }
       const target = attr(tag, 'Target')
-      if (!target || /[\\:#?]/.test(target) || target.startsWith('//')) return
+      if (!target || /[\\:#?]/.test(target) || target.startsWith('//')) {
+        if (isStyles) throw new Error('Invalid DOCX styles relationship.')
+        return
+      }
       const name = posix.normalize(target.startsWith('/') ? target.slice(1) : posix.join(base, target))
       const entry = parts.entries.get(name)
       const type = parts.typeOf(name)
+      if (isStyles) {
+        if (styles || name.startsWith('../') || !entry || entry.isEncrypted() ||
+            type !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml') {
+          throw new Error('DOCX styles cannot be verified. Export a copy containing only visible content.')
+        }
+        styles = entry
+        return
+      }
       if (!name.startsWith('../') && entry && !entry.isEncrypted() && (type === 'image/png' || type === 'image/jpeg')) {
         targets.set(id, { entry, type })
       }
     })
   })
-  return targets
+  return { targets, styles }
 }
 
 export async function imageBytes(zip: ZipFile, media: Media, signal: AbortSignal) {

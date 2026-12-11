@@ -15,6 +15,7 @@ import {
   listSkills,
   type AgentEvent,
   type AgentSession,
+  type AttachmentDescriptor,
   type DockerExecutionTarget,
   type InteractionResponse,
   type PendingInteraction,
@@ -44,9 +45,7 @@ import { mockProjectNavigation, mockProjectToolIdPrefix } from './project-naviga
 import { checkProjectNavigation } from './project-navigation-smoke'
 import { createTimingLog, ToolActivityTracker, type ToolActivity } from './tool-activity'
 import { RunBudget } from './run-budget'
-import { pinDockerTarget } from './docker-attachment'
-import { discardDocumentOnFailure, prepareDocumentReference, selectDocument, type SelectedDocument } from './document-attachment'
-import { hardwareWorkspaceBinding, readDockerProfile, type DockerProfile } from './docker-profile'
+import { hardwareWorkspaceBinding, pinDockerTarget, readDockerProfile, type DockerProfile } from './docker-profile'
 import { importHardwareProject, restoreHardwareProject, type HardwareProject, type HardwareProjectSource } from './hardware-project'
 import { listHardwareDockerContexts, prepareHardwareDocker } from './hardware-docker'
 
@@ -72,7 +71,10 @@ interface ChatRecord {
   toolActivity?: ToolActivity
   diagram?: StoredDiagram
   hostActions?: HostActionResult
+  attachments?: AttachmentDescriptor[]
 }
+
+export type AttachmentSelection = { id: string; name: string }
 
 export interface SessionStartInput {
   baseUrl: string
@@ -87,6 +89,7 @@ export interface SessionStartInput {
   userId?: string
   permissionMode?: SessionPermissionMode
   thinking?: boolean
+  inputCapabilities?: { images?: boolean; nativePdf?: boolean }
   persistence?: SessionPersistenceMode
   maxContextTokens?: number | null
   maxOutputTokens?: number
@@ -102,6 +105,8 @@ interface SessionView {
   history: ChatRecord[]
   streamingTimestamps?: Record<string, number>
   thinkingEnabled?: boolean
+  inputCapabilities?: SessionStartInput['inputCapabilities']
+  attachmentDrafts?: AttachmentSelection[]
   nextCursor: string | null
   userId?: string
   initialSkills?: SkillsStatus
@@ -117,9 +122,7 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   session: AgentSession
   sessionInstanceId: string
   workspaceRoot: string
-  attachmentTarget?: DockerExecutionTarget
-  selectedDocument?: SelectedDocument
-  documentPreparation?: AbortController
+  attachmentSelections: Map<string, string>
   history: Map<string, ChatRecord>
   streamingTimestamps: Map<string, number>
   allowedHostActions: ReadonlySet<string>
@@ -766,8 +769,10 @@ function forwardEventToRenderer(event: AgentEvent): void {
     liveChat.history.set(toolActivity.id, { id: toolActivity.id, role: 'system', text: '', runId: event.runId, toolActivity })
   }
   if (event.type === 'run.state' && event.status === 'started' && event.userMessage) {
-    const { messageId: id, text } = event.userMessage
-    liveChat.history.set(id, { id, role: 'user', text, runId: event.runId, timestamp: event.timestamp })
+    const { messageId: id, text, attachments } = event.userMessage
+    liveChat.history.set(id, { id, role: 'user', text, runId: event.runId, timestamp: event.timestamp,
+      ...(attachments?.length ? { attachments } : {}),
+    })
   } else if (event.type === 'thinking.delta' || event.type === 'thinking.completed') {
     // 只在打开的会话中保留显示副本，随普通消息保持顺序供窗口重载。
     const { blockId: id, runId } = event
@@ -802,9 +807,14 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
   } else if (event.type === 'run.completed') {
     for (const [id, record] of liveChat.history) {
-      if (record.runId !== event.runId || record.role !== 'thinking') continue
-      if (record.status === 'streaming') liveChat.history.delete(id)
-      else record.thinkingFinishedAt = event.timestamp
+      if (record.runId !== event.runId) continue
+      if (record.role === 'thinking') {
+        if (record.status === 'streaming') liveChat.history.delete(id)
+        else record.thinkingFinishedAt = event.timestamp
+      }
+      if (record.attachments && event.result.status !== 'completed') {
+        record.attachments = record.attachments.map(attachment => ({ ...attachment, available: false }))
+      }
     }
     if (liveChat.runBudget?.exceeded) {
       executionBudgetMessage = `本轮执行达到 ${executionBudgetMs() / 1_000} 秒预算，已停止。`
@@ -854,7 +864,6 @@ function forwardEventToRenderer(event: AgentEvent): void {
     }
     if (drawingRun?.runId === event.runId) finishDrawingRun(liveChat)
   } else if (event.type === 'session.state' && event.state === 'closed') {
-    liveChat.documentPreparation?.abort()
     stopRunBudget(liveChat)
     finishDrawingRun(liveChat)
     disposeDrawingWorkspace(liveChat.drawingWorkspace)
@@ -895,6 +904,8 @@ function captureSessionView(): SessionView {
     history: [...liveChat.history.values()],
     streamingTimestamps: Object.fromEntries(liveChat.streamingTimestamps),
     thinkingEnabled: liveChat.thinkingEnabled,
+    inputCapabilities: liveChat.inputCapabilities,
+    attachmentDrafts: [...liveChat.attachmentSelections].map(([id, path]) => ({ id, name: basename(path) })),
     nextCursor: liveChat.nextCursor,
     userId: liveChat.userId,
     initialSkills: liveChat.initialSkills,
@@ -905,8 +916,8 @@ function captureSessionView(): SessionView {
 function historyRecords(turns: DemoTurn[]): Map<string, ChatRecord> {
   const records = new Map<string, ChatRecord>()
   for (const { runId, status, messages, error, diagram, hostActions } of turns) {
-    for (const { messageId: id, role, text, timestamp } of messages) {
-      records.set(id, { id, role, text, runId, timestamp })
+    for (const { messageId: id, role, text, timestamp, attachments } of messages) {
+      records.set(id, { id, role, text, runId, timestamp, ...(attachments?.length ? { attachments } : {}) })
     }
     if (status !== 'completed') {
       const id = `status-${runId}`
@@ -1019,8 +1030,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
   const effectiveSkillsDirs = skillsDirs?.map(sessionToolPath)
   const effectiveKnowledgeDir = domainKnowledgeDir && sessionToolPath(domainKnowledgeDir)
   const { executionTarget } = targetOptions()
-  const pinnedTarget = executionTarget && await pinDockerTarget(executionTarget, startupShutdown.signal)
-  const sessionTarget = pinnedTarget ? { executionTarget: pinnedTarget } : {}
+  const sessionTarget = executionTarget ? { executionTarget: await pinDockerTarget(executionTarget, startupShutdown.signal) } : {}
   const initialSkills = effectiveSkillsDirs
     ? await listSkills({ skillsDirs: effectiveSkillsDirs, ...sessionTarget, signal: startupShutdown.signal })
     : undefined
@@ -1075,6 +1085,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
         maxContextTokens,
         maxOutputTokens,
         thinking: config.thinking,
+        inputCapabilities: config.inputCapabilities,
         requestTimeoutMs: 120_000,
         timeouts: {
           responseHeadersMs: 120_000,
@@ -1140,15 +1151,18 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
     }, { allowEphemeralKey: true })
     liveChat = {
       session, sessionInstanceId: sessionState.sessionInstanceId, history, nextCursor: page.nextCursor, userId, initialSkills, scene,
-      workspaceRoot: options.workspaceRoot, attachmentTarget: pinnedTarget, allowedHostActions: knowledge.allowedHostActions, projectDesign, drawingWorkspace,
+      workspaceRoot: options.workspaceRoot, allowedHostActions: knowledge.allowedHostActions, projectDesign, drawingWorkspace,
+      attachmentSelections: new Map(),
       knowledgeDir: !dockerProfile ? effectiveKnowledgeDir : undefined,
       streamingTimestamps: new Map(),
       thinkingEnabled: config.thinking === true,
+      inputCapabilities: config.inputCapabilities,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
     }
     return {
       sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills, scene, workspaceRoot,
       thinkingEnabled: liveChat.thinkingEnabled,
+      inputCapabilities: liveChat.inputCapabilities,
       ...(saved ? { savedApiKeyMask: maskApiKey(config.apiKey) } : {}),
     }
   } catch (err) {
@@ -1418,6 +1432,13 @@ function registerIpc(): void {
     if (raw.thinking !== undefined && typeof raw.thinking !== 'boolean') {
       throw new Error('thinking 必须是布尔值')
     }
+    if (raw.inputCapabilities !== undefined) {
+      const capabilities = assertPlainRecord(raw.inputCapabilities, 'model inputCapabilities')
+      if (Object.entries(capabilities).some(([name, enabled]) =>
+        (name !== 'images' && name !== 'nativePdf') || typeof enabled !== 'boolean')) {
+        throw new Error('模型输入能力只接受 images 和 nativePdf 布尔配置')
+      }
+    }
     const typedInput = raw as unknown as SessionStartInput
     const saved = loadSavedSettings()
     const resolvedBaseUrl =
@@ -1462,52 +1483,46 @@ function registerIpc(): void {
     return previewDemoAction(action.data, userId)
   })
 
-  ipcMain.handle('agent:selectDocument', async (evt, instanceId: unknown) => {
+  ipcMain.handle('agent:selectAttachments', async (evt, instanceId: unknown): Promise<AttachmentSelection[]> => {
     assertTrustedIpcSender(evt)
     const chat = liveChat
     if (!chat || instanceId !== chat.sessionInstanceId) throw new Error('会话已变化')
     const result = await dialog.showOpenDialog(mainWindow!, {
-      title: '选择文档附件', filters: [{ name: 'PDF 和 Word 文档', extensions: ['pdf', 'docx'] }], properties: ['openFile'],
+      title: '选择附件',
+      filters: [{ name: '文档和图片', extensions: ['pdf', 'docx', 'png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      properties: ['openFile', 'multiSelections'],
     })
-    if (result.canceled || !result.filePaths.length) return null
-    const attachment = await selectDocument(result.filePaths[0])
     if (liveChat !== chat || manager.getSession() !== chat.session) throw new Error('会话已变化')
-    chat.selectedDocument = attachment
-    return { id: attachment.id, name: attachment.name }
+    if (result.canceled) return []
+    return result.filePaths.map(path => {
+      const id = randomUUID()
+      chat.attachmentSelections.set(id, path)
+      return { id, name: basename(path) }
+    })
   })
 
-  ipcMain.handle('agent:removeDocument', (evt, id: unknown) => {
+  ipcMain.handle('agent:removeAttachment', (evt, id: unknown) => {
     assertTrustedIpcSender(evt)
-    if (liveChat?.selectedDocument && liveChat.selectedDocument.id === id) delete liveChat.selectedDocument
+    if (typeof id === 'string') liveChat?.attachmentSelections.delete(id)
   })
 
-  ipcMain.handle('agent:send', async (evt, input: unknown, attachmentId?: unknown) => {
+  ipcMain.handle('agent:send', async (evt, input: unknown, attachmentIds?: unknown) => {
     assertTrustedIpcSender(evt)
     const run = readRunInput(input)
-    if (attachmentId === undefined) return runWithBudget(run, (session, runInput) => session.send(runInput))
+    if (attachmentIds === undefined) return runWithBudget(run, (session, runInput) => session.send(runInput))
+    if (!Array.isArray(attachmentIds) || !attachmentIds.every(id => typeof id === 'string')
+      || new Set(attachmentIds).size !== attachmentIds.length) throw new Error('附件选择无效，请重新选择')
     const chat = liveChat
-    const attachment = chat?.selectedDocument
-    if (!chat || !attachment || attachment.id !== attachmentId) throw new Error('附件已失效，请重新选择')
-    if (chat.documentPreparation) throw new Error('正在准备文档附件')
-    const preparation = new AbortController()
-    const signal = AbortSignal.any([startupShutdown.signal, preparation.signal])
-    chat.documentPreparation = preparation
-    let discard: (() => Promise<void>) | undefined
-    try {
-      const prepared = await prepareDocumentReference(attachment, chat.workspaceRoot, chat.attachmentTarget, signal)
-      discard = prepared.discard
-      signal.throwIfAborted()
-      // From this point cancellation belongs to the SDK run. No await before submission.
-      delete chat.documentPreparation
-      if (liveChat !== chat || chat.selectedDocument !== attachment || manager.getSession() !== chat.session) throw new Error('附件或会话已变化')
-      const result = await runWithBudget({ ...run, text: run.text + '\n' + prepared.mention }, (session, runInput) => session.send(runInput))
-      if (chat.selectedDocument === attachment) delete chat.selectedDocument
-      return result
-    } catch (error) {
-      return discardDocumentOnFailure(error, discard)
-    } finally {
-      if (chat.documentPreparation === preparation) delete chat.documentPreparation
-    }
+    if (!chat || manager.getSession() !== chat.session) throw new Error('当前会话尚未就绪')
+    const attachments = attachmentIds.map(id => {
+      const path = chat.attachmentSelections.get(id)
+      if (!path) throw new Error('附件选择已失效，请重新选择')
+      return { kind: 'file' as const, path, name: basename(path) }
+    })
+    const result = await runWithBudget({ ...run, ...(attachments.length ? { attachments } : {}) },
+      (session, runInput) => session.send(runInput))
+    for (const id of attachmentIds) chat.attachmentSelections.delete(id)
+    return result
   })
 
   ipcMain.handle('agent:run', async (evt, input: unknown) => {
@@ -1532,13 +1547,7 @@ function registerIpc(): void {
 
   ipcMain.handle('agent:cancel', async (evt) => {
     assertTrustedIpcSender(evt)
-    const session = manager.getSession()
-    const pending = liveChat?.session === session && liveChat?.documentPreparation
-    if (pending) {
-      pending.abort(new Error('已取消文档发送'))
-      if (!session?.getState().activeRun) return { confirmed: true }
-    }
-    return session?.cancel() ?? { confirmed: true }
+    return manager.getSession()?.cancel() ?? { confirmed: true }
   })
 
   ipcMain.handle('agent:getState', async (evt) => {

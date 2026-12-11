@@ -18,6 +18,7 @@ import {
   type SdkStoragePaths,
 } from './internalDeps.js'
 import { enumerateSdkProjectDirs } from './journalFiles.js'
+import { isWorkspaceBindingInScope } from './container/workspaceBinding.js'
 import {
   DEFAULT_CANCEL_SETTLE_TIMEOUT_MS,
   DEFAULT_SESSION_RESUME_TIMEOUT_MS,
@@ -37,6 +38,7 @@ import { resolveRuntimePath, validateExecutableFile } from './runtimeResolver.js
 import {
   inspectJournalRunForRecovery,
   readAccountSessionMessages,
+  readPersistedSessionLogId,
   resolvePersistedOpenPlan,
   validateHistoryLimitTurns,
 } from './sessionStore.js'
@@ -45,11 +47,15 @@ import {
   validateSkillsDirsInput,
 } from './skillsStore.js'
 import { getWindowsLocalPathIssue } from './windowsLocalPath.js'
+import { AttachmentStore } from './attachmentStore.js'
+import { readAttachmentSnapshot } from './attachmentReader.js'
+import { MAX_CONCURRENT_ATTACHMENT_READS, SDK_ATTACHMENT_CAPABILITY, type AttachmentReadReply, type AttachmentReadRequest } from './attachmentProtocol.js'
 import type {
   AgentErrorCode,
   AgentEvent,
   AgentSession,
   ArtifactFileRef,
+  AttachmentDescriptor,
   CompactionSummary,
   ContextWarningLevel,
   DomainKnowledgeMode,
@@ -102,6 +108,10 @@ interface ActiveRunState {
   runId: string
   userMessage: NonNullable<ActiveRunSnapshot['userMessage']>
   admitted: boolean
+  attachmentController?: AbortController
+  attachmentReadCount: number
+  ownsAttachments?: boolean
+  attachmentFinalizing?: boolean
   cancelRequested?: boolean
   status: 'admitting' | 'running' | 'waiting_input' | 'waiting_approval' | 'cancelling'
   phase: RunPhase
@@ -247,6 +257,10 @@ export async function deletePersistedSessionState(
   activeDeleteSessions.add(leaseKey)
 
   try {
+    const workspaceBinding = internalDeps?.historyWorkspaceBinding
+    const attachmentScope = { homeDir: sdkPaths.realHomeDir, accountKey, sessionId }
+    const pendingAttachmentDeletions = await AttachmentStore.pendingDeletions(attachmentScope)
+    if (workspaceBinding && !isWorkspaceBindingInScope(sdkPaths, sessionId, workspaceBinding)) return false
     const artifactsCheck = inspectRelativeChainReadOnly(
       sdkPaths.realHomeDir,
       [...sdkPaths.artifactsRootSegments, sessionId],
@@ -287,7 +301,19 @@ export async function deletePersistedSessionState(
       }
     }
 
-    if (!hasAnyTarget) return false
+    if (!hasAnyTarget) {
+      for (const logId of pendingAttachmentDeletions) {
+        await new AttachmentStore({ ...attachmentScope, logId }).discardAll()
+      }
+      return pendingAttachmentDeletions.length > 0
+    }
+
+    const logId = readPersistedSessionLogId(sdkPaths, sessionId)
+    const expectedLogId = internalDeps?.expectedLogId
+    if (expectedLogId !== undefined && logId !== undefined && expectedLogId !== logId) {
+      throw new AgentSdkError('session_recovery_failed', `Persisted session journal changed before deletion: ${sessionId}`)
+    }
+    const snapshotStore = logId ? new AttachmentStore({ ...attachmentScope, logId }) : undefined
 
     const runtimePath = resolveRuntimePath(internalDeps?.runtimePath)
     const runtimeConfigDir = ensureSdkDirectoryChain(
@@ -308,13 +334,20 @@ export async function deletePersistedSessionState(
       onExit: () => {},
     })
     let deleted: boolean | undefined
+    let marked = false
     try {
       await client.start()
+      const supportsConditionalDelete = client.capabilities.includes(SDK_ATTACHMENT_CAPABILITY)
+      marked = await snapshotStore?.markDeletion() ?? false
+      if ((marked || expectedLogId !== undefined) && !supportsConditionalDelete) {
+        throw new AgentSdkError('protocol_mismatch', 'Runtime does not support conditional attachment deletion')
+      }
       deleted = await client.deletePersistedSession(
         sessionId,
         sdkPaths.accountKey,
         internalDeps?.sessionDeleteTimeoutMs,
-        internalDeps?.historyWorkspaceBinding,
+        workspaceBinding,
+        supportsConditionalDelete ? (expectedLogId !== undefined ? expectedLogId : (logId ?? null)) : undefined,
       )
     } finally {
       try {
@@ -324,7 +357,13 @@ export async function deletePersistedSessionState(
         if (deleted !== undefined) throw deleteCleanupError(err)
       }
     }
-    return deleted
+    const remainingLogId = readPersistedSessionLogId(sdkPaths, sessionId)
+    const oldPending = pendingAttachmentDeletions.filter(id => id !== remainingLogId)
+    if (marked && logId && logId !== remainingLogId && !oldPending.includes(logId)) oldPending.push(logId)
+    for (const pendingLogId of oldPending) {
+      await new AttachmentStore({ ...attachmentScope, logId: pendingLogId }).discardAll()
+    }
+    return deleted || oldPending.length > 0
   } finally {
     activeDeleteSessions.delete(leaseKey)
   }
@@ -560,6 +599,8 @@ export class SessionOwner implements AgentSession {
   private persistenceState: SessionPersistenceState
   private sdkPaths: SdkStoragePaths
   private logId?: string
+  private snapshotStore?: AttachmentStore
+  private attachmentPreparation?: { controller: AbortController; done: Promise<unknown> }
   private persistenceLocked = false
   private persistenceFailureMessage?: string
   private leaseKey?: string
@@ -845,6 +886,9 @@ export class SessionOwner implements AgentSession {
       }
       const effectivePermissionMode = started.permissionMode ?? permissionMode
       owner.permissionMode = effectivePermissionMode
+      if (owner.logId && !internalDeps?.readAttachment && client.capabilities.includes(SDK_ATTACHMENT_CAPABILITY)) {
+        await owner.reconcileAttachmentSnapshots()
+      }
       result = finishStartup(owner)
       throwIfStartupAborted(signal)
       emitStartupProgress(onStartupProgress, { phase: 'ready', status: 'completed', elapsedMs: 0 })
@@ -892,8 +936,109 @@ export class SessionOwner implements AgentSession {
     }
   }
 
-  async send(input: RunInput): Promise<{ runId: string }> {
-    return this.startRun(input).admission
+  async send(input: RunInput, options?: RunOptions): Promise<{ runId: string }> {
+    const signal = options?.signal
+    validateSignal(signal, 'send options.signal')
+    if (signal?.aborted) throw new AgentSdkError('session_closed', 'Send was aborted before starting')
+    const prepared = this.hasAttachmentInput(input) ? await this.prepareAttachments(input, signal) : undefined
+    const { runId, admission } = this.startPreparedRun(input, prepared)
+    const onAbort = () => {
+      if (this.activeRun?.runId === runId) void this.cancel().catch(() => {})
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    try {
+      return await admission
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  getAttachmentLogId(): string | undefined {
+    return this.logId
+  }
+
+  getAttachmentRunStatus(runId: string): { present: boolean; status?: 'completed' | 'failed' | 'cancelled' | 'interrupted' } {
+    if (!this.logId) return { present: false }
+    const inspected = inspectJournalRunForRecovery(this.sdkPaths, this.sessionId, this.logId, runId)
+    if (!inspected.matchingLog) throw new AgentSdkError('session_recovery_failed', 'Attachment journal identity could not be verified')
+    return { present: inspected.hasTurnStarted, status: inspected.turnFinishedStatus }
+  }
+
+  hasAttachmentCapability(): boolean {
+    return this.client.capabilities.includes(SDK_ATTACHMENT_CAPABILITY)
+  }
+
+  sendWithAttachmentDescriptors(input: RunInput, runId: string, attachments: AttachmentDescriptor[]): Promise<{ runId: string }> {
+    if (!this.internalDeps?.readAttachment || !this.hasAttachmentCapability()) {
+      throw new AgentSdkError('protocol_mismatch', 'Attachment bridge capability unavailable')
+    }
+    return this.startRun(input, undefined, { runId, attachments }).admission
+  }
+
+  private hasAttachmentInput(input: RunInput): boolean {
+    if (input?.attachments === undefined) return false
+    if (!Array.isArray(input.attachments)) throw new AgentSdkError('invalid_config', 'RunInput.attachments must be an array')
+    return input.attachments.length > 0
+  }
+
+  private getSnapshotStore(): AttachmentStore {
+    this.snapshotStore ??= new AttachmentStore({
+      homeDir: this.sdkPaths.realHomeDir,
+      accountKey: this.sdkPaths.accountKey,
+      sessionId: this.sessionId,
+      ...(this.logId ? { logId: this.logId } : { sessionInstanceId: this.sessionInstanceId }),
+    })
+    return this.snapshotStore
+  }
+
+  private async reconcileAttachmentSnapshots(): Promise<void> {
+    const store = this.getSnapshotStore()
+    for (const runId of await store.listPendingRunIds()) {
+      const inspected = inspectJournalRunForRecovery(this.sdkPaths, this.sessionId, this.logId!, runId)
+      if (!inspected.matchingLog) continue
+      if (inspected.turnFinishedStatus === 'completed') await store.complete(runId)
+      else if (!inspected.hasTurnStarted || inspected.turnFinishedStatus) await store.discard(runId)
+    }
+  }
+
+  private async prepareAttachments(input: RunInput, signal?: AbortSignal): Promise<{
+    runId: string; attachments: AttachmentDescriptor[]; ownsAttachments: true
+  }> {
+    this.validateRunPreconditions(input)
+    if (!this.hasAttachmentCapability()) throw new AgentSdkError('protocol_mismatch', 'Runtime does not support SDK attachments')
+    const controller = new AbortController()
+    const bounded = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000), ...(signal ? [signal] : [])])
+    const runId = randomUUID()
+    const store = this.getSnapshotStore()
+    const done = store.prepare(runId, input.attachments!, bounded)
+    this.attachmentPreparation = { controller, done }
+    try {
+      const attachments = await done
+      bounded.throwIfAborted()
+      if (attachments.some(item => item.mediaType.startsWith('image/')) && this.options.model.inputCapabilities?.images !== true) {
+        throw new AgentSdkError('invalid_config', 'Model image input is not enabled for this session')
+      }
+      return { runId, attachments, ownsAttachments: true }
+    } catch (error) {
+      await store.discard(runId)
+      if (error instanceof AgentSdkError) throw error
+      throw new AgentSdkError('invalid_config', errorMessage(error), error)
+    } finally {
+      this.attachmentPreparation = undefined
+    }
+  }
+
+  private startPreparedRun(input: RunInput,
+    prepared: { runId: string; attachments: AttachmentDescriptor[]; ownsAttachments?: boolean } | undefined,
+    resolveResult?: (result: RunResult) => void,
+  ) {
+    try {
+      return this.startRun(input, resolveResult, prepared)
+    } catch (error) {
+      if (prepared?.ownsAttachments) void this.snapshotStore?.discard(prepared.runId).catch(() => {})
+      throw error
+    }
   }
 
   async run(input: RunInput, options?: RunOptions): Promise<RunResult> {
@@ -920,7 +1065,8 @@ export class SessionOwner implements AgentSession {
 
     let resolveResult!: (result: RunResult) => void
     const result = new Promise<RunResult>(resolve => { resolveResult = resolve })
-    const { runId: targetRunId, admission } = this.startRun(input, resolveResult)
+    const prepared = this.hasAttachmentInput(input) ? await this.prepareAttachments(input, signal) : undefined
+    const { runId: targetRunId, admission } = this.startPreparedRun(input, prepared, resolveResult)
     const onAbort = () => {
       if (this.activeRun?.runId === targetRunId) {
         void this.cancel()
@@ -957,7 +1103,7 @@ export class SessionOwner implements AgentSession {
         this.persistenceFailureMessage ?? 'Session persistence has failed; close and resume this session',
       )
     }
-    if (this.activeRun !== null) {
+    if (this.activeRun !== null || this.attachmentPreparation) {
       throw new AgentSdkError('session_busy', 'Another run is currently active')
     }
     const text = input?.text
@@ -977,13 +1123,14 @@ export class SessionOwner implements AgentSession {
   private startRun(
     input: RunInput,
     resolveResult?: (result: RunResult) => void,
+    prepared?: { runId: string; attachments: AttachmentDescriptor[]; ownsAttachments?: boolean },
   ): { runId: string; admission: Promise<{ runId: string }> } {
     let { text, skillInvocation } = this.validateRunPreconditions(input)
     this.flushPendingReadyEvent()
     // Re-check after ready listeners in case a re-entrant callback disposed or started another run.
     ;({ text, skillInvocation } = this.validateRunPreconditions(input))
 
-    const runId = randomUUID()
+    const runId = prepared?.runId ?? randomUUID()
     const requiresAdmission = this.persistenceState.mode !== 'disabled'
     let settleResolve!: () => void
     const settledPromise = new Promise<void>((resolve) => {
@@ -1008,7 +1155,11 @@ export class SessionOwner implements AgentSession {
 
     const run: ActiveRunState = {
       runId,
-      userMessage: { messageId: runId, text: scrubApiKey(text, this.options.model.apiKey) },
+      userMessage: { messageId: runId, text: scrubApiKey(text, this.options.model.apiKey),
+        ...(prepared ? { attachments: prepared.attachments } : {}) },
+      ownsAttachments: prepared?.ownsAttachments,
+      attachmentController: new AbortController(),
+      attachmentReadCount: 0,
       admitted: false,
       status: requiresAdmission ? 'admitting' : 'running',
       phase: requiresAdmission ? 'admitting' : 'waiting_model',
@@ -1060,6 +1211,7 @@ export class SessionOwner implements AgentSession {
         threadId: this.threadId,
         text,
         messageId: runId,
+        ...(prepared ? { attachments: prepared.attachments } : {}),
         ...(skillInvocation
           ? {
               skill: skillInvocation.name,
@@ -1116,6 +1268,15 @@ export class SessionOwner implements AgentSession {
           }
         }
         if (!run.admitted) {
+          if (run.ownsAttachments && this.snapshotStore) {
+            try {
+              const status = this.logId ? this.getAttachmentRunStatus(run.runId) : { present: false }
+              if (!status.present) await this.snapshotStore.discard(run.runId)
+            } catch (error) {
+              this.emitDiagnostic('warn', `Could not reconcile unacknowledged attachments: ${errorMessage(error)}`, 'session_persistence_failed')
+            }
+          }
+          if (this.activeRun !== run || this.runtimeExitSettlingPromise) return
           this.activeRun = null
           run.admittedDoneResolve?.()
           run.settleResolve()
@@ -1303,6 +1464,12 @@ export class SessionOwner implements AgentSession {
   }
 
   async cancel(): Promise<{ confirmed: boolean }> {
+    if (this.attachmentPreparation) {
+      const { controller, done } = this.attachmentPreparation
+      controller.abort()
+      await done.catch(() => {})
+      return { confirmed: true }
+    }
     const run = this.activeRun
     if (this.lifecycle === 'ready') this.flushPendingReadyEvent()
     if (!run || this.activeRun !== run) return { confirmed: true }
@@ -1318,6 +1485,7 @@ export class SessionOwner implements AgentSession {
     run.cancelRequested = true
     run.cancelPromise = Promise.resolve().then(() => this.cancelRun(run, admittedWhenCancelled, deadline))
     run.submissionValidation?.abort()
+    run.attachmentController?.abort()
     if (admittedWhenCancelled) {
       this.expireInteractions(run.runId, 'run_cancelled')
     }
@@ -1372,6 +1540,8 @@ export class SessionOwner implements AgentSession {
       throw err
     })
     this.disposePromise = pending
+    this.attachmentPreparation?.controller.abort()
+    this.activeRun?.attachmentController?.abort()
     this.activeRun?.submissionValidation?.abort()
     if (this.startupSettled && !wasClosing) {
       this.emit({
@@ -1385,6 +1555,7 @@ export class SessionOwner implements AgentSession {
   }
 
   private async doDispose(): Promise<void> {
+    await this.attachmentPreparation?.done.catch(() => {})
     if (this.runtimeExitSettlingPromise) {
       await this.runtimeExitSettlingPromise.catch(() => {})
     }
@@ -1405,6 +1576,7 @@ export class SessionOwner implements AgentSession {
             message: 'Session disposed while run was active',
           },
         })
+        await run.settledPromise
       }
     }
 
@@ -1426,6 +1598,7 @@ export class SessionOwner implements AgentSession {
       }
       throw err
     }
+    if (!this.logId) await this.snapshotStore?.discardAll()
     this.releaseResources()
     this.lifecycle = 'closed'
     this.lifecycleError = undefined
@@ -2222,6 +2395,13 @@ export class SessionOwner implements AgentSession {
         break
       }
 
+      case 'attachment_read_request': {
+        if (run?.runId === event.runId && run.admitted && run.attachmentController) {
+          void this.respondAttachmentRequest(event, run)
+        }
+        break
+      }
+
       case 'compaction_status': {
         if (!run) break
         const now = Date.now()
@@ -2543,6 +2723,8 @@ export class SessionOwner implements AgentSession {
     error: AgentSdkError,
     exit?: { exitCode: number | null; signal: NodeJS.Signals | null; stderrTail: string },
   ): Promise<void> {
+    this.attachmentPreparation?.controller.abort()
+    await this.attachmentPreparation?.done.catch(() => {})
     let reclaimed = false
     try {
       await this.reclaimRuntime()
@@ -2566,9 +2748,17 @@ export class SessionOwner implements AgentSession {
           error: { code: error.code, message: error.message },
         })
       }
+      await run.settledPromise
     }
 
-    if (reclaimed) this.releaseResources()
+    if (reclaimed) {
+      if (!this.logId) {
+        await this.snapshotStore?.discardAll().catch(err => {
+          this.emitDiagnostic('error', `Attachment cleanup failed: ${errorMessage(err)}`, 'session_persistence_failed')
+        })
+      }
+      this.releaseResources()
+    }
 
     if (this.startupSettled && exit?.stderrTail && (this.lifecycle === 'unavailable' || this.lifecycle === 'closing')) {
       this.emitDiagnostic('error', error.message, error.code, exit)
@@ -2596,6 +2786,15 @@ export class SessionOwner implements AgentSession {
     const inspected = this.logId
       ? inspectJournalRunForRecovery(this.sdkPaths, this.sessionId, this.logId, run.runId)
       : { foundJournal: false, matchingLog: false, hasTurnStarted: false }
+
+    if (run.ownsAttachments && this.snapshotStore && inspected.matchingLog && (!inspected.hasTurnStarted || inspected.turnFinishedStatus)) {
+      try {
+        if (inspected.turnFinishedStatus === 'completed') await this.snapshotStore.complete(run.runId)
+        else await this.snapshotStore.discard(run.runId)
+      } catch (err) {
+        this.emitDiagnostic('error', `Attachment recovery failed: ${errorMessage(err)}`, 'session_persistence_failed')
+      }
+    }
 
     if (!run.admitted && !inspected.hasTurnStarted) {
       this.activeRun = null
@@ -2645,6 +2844,72 @@ export class SessionOwner implements AgentSession {
   }): void {
     const run = this.activeRun
     if (!run) return
+    if (run.attachmentFinalizing) return
+    run.attachmentController?.abort()
+    if (run.ownsAttachments && this.snapshotStore && (run.turnFinished || !this.logId)) {
+      run.attachmentFinalizing = true
+      const store = this.snapshotStore
+      const finalize = async () => {
+        const status = run.turnFinished?.persistenceFailed && this.logId
+          ? this.getAttachmentRunStatus(run.runId).status
+          : outcome.status
+        if (status === 'completed') await store.complete(run.runId)
+        else if (status) await store.discard(run.runId)
+      }
+      void finalize().then(() => this.finishActiveRun(run, outcome), error => {
+        this.finishActiveRun(run, {
+          status: 'failed',
+          error: { code: 'session_persistence_failed', message: scrubApiKey(errorMessage(error), this.options.model.apiKey) },
+        })
+      })
+      return
+    }
+    this.finishActiveRun(run, outcome)
+  }
+
+  private async respondAttachmentRequest(event: AttachmentReadRequest, run: ActiveRunState): Promise<void> {
+    const signal = run.attachmentController!.signal
+    if (signal.aborted) return
+    const respond = async (reply: AttachmentReadReply) => {
+      if (this.activeRun !== run || signal.aborted || this.lifecycle !== 'ready') return
+      await this.client.respondAttachmentRead({ threadId: this.threadId, requestId: event.requestId, reply }).catch(() => {})
+    }
+    if (run.attachmentReadCount >= MAX_CONCURRENT_ATTACHMENT_READS) {
+      await respond({ ok: false, error: 'Too many concurrent attachment reads. Retry after another read finishes.' })
+      return
+    }
+    run.attachmentReadCount++
+    let reply: AttachmentReadReply
+    try {
+      if (this.internalDeps?.readAttachment) {
+        reply = await this.internalDeps.readAttachment({
+          requestId: event.requestId, runId: event.runId, attachmentId: event.attachmentId, selection: event.selection,
+        }, signal)
+      } else {
+        const resolved = await this.getSnapshotStore().resolve(event.attachmentId, run.runId)
+        if (!resolved) throw new Error('Attachment is unavailable in this session')
+        if (event.selection.pdf_mode === 'native' && this.options.model.inputCapabilities?.nativePdf !== true) {
+          throw new Error('Native PDF input is not enabled for this session')
+        }
+        reply = await readAttachmentSnapshot(resolved.path, event.selection, signal, this.internalDeps?.runtimePath)
+        if (reply.ok && reply.content.some(item => item.type === 'image')
+            && this.options.model.inputCapabilities?.images !== true) {
+          throw new Error('Model image input is not enabled for this session')
+        }
+      }
+    } catch (error) {
+      reply = { ok: false, error: scrubApiKey(errorMessage(error), this.options.model.apiKey).slice(0, 2048) || 'Attachment read failed' }
+    } finally {
+      run.attachmentReadCount--
+    }
+    await respond(reply)
+  }
+
+  private finishActiveRun(run: ActiveRunState, outcome: {
+    status: RunResult['status']
+    error?: { code: AgentErrorCode; message: string }
+  }): void {
+    if (this.activeRun !== run) return
 
     this.discardThinking(run, block => !block.completed)
     const fallbackDeltaText = Array.from(run.accumulatedTextByMessage.values()).join('')

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { AttachmentListSchema } from './attachmentProtocol.js'
 import { ACCOUNT_KEY_PATTERN, PROJECT_KEY_PATTERN, SESSION_ID_PATTERN, WINDOWS_RESERVED_NAMES } from './internalDeps.js'
 
 export const JOURNAL_FORMAT = 'loom-agent-sdk-journal' as const
@@ -40,6 +41,7 @@ export const TurnStartedRecordSchema = z.object({
   runId: z.string().min(1),
   messageId: z.string().min(1),
   text: z.string(),
+  attachments: AttachmentListSchema.optional(),
   seq: z.number().int().positive(),
   ts: z.number().finite().nonnegative(),
 }).strict()

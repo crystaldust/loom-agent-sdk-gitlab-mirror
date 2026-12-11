@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, SessionStartInput, SettingsUpdate } from './main'
+import type { AttachmentSelection, ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, SessionStartInput, SettingsUpdate } from './main'
 import type { DemoTurn, StoredDiagram } from './result-history'
 import type { DiagramView } from './app-design'
 import type { DialogAction, ProjectLocator } from './host-actions'
@@ -29,16 +29,17 @@ contextBridge.exposeInMainWorld('agentChat', {
   configure: (config: SessionStartInput): Promise<ConfiguredSessionState> =>
     ipcRenderer.invoke('agent:configure', config),
   listSkills: (skillsDirs: string[]): Promise<SkillsStatus> => ipcRenderer.invoke('agent:listSkills', skillsDirs),
-  selectDocument: (instanceId: string): Promise<{ id: string; name: string } | null> => ipcRenderer.invoke('agent:selectDocument', instanceId),
-  removeDocument: (id: string): Promise<void> => ipcRenderer.invoke('agent:removeDocument', id),
-  send: (input: string | RunInput, attachmentId?: string): Promise<{ runId: string }> => ipcRenderer.invoke('agent:send', input, attachmentId),
+  selectAttachments: (instanceId: string): Promise<AttachmentSelection[]> => ipcRenderer.invoke('agent:selectAttachments', instanceId),
+  removeAttachment: (id: string): Promise<void> => ipcRenderer.invoke('agent:removeAttachment', id),
+  send: (input: string | Omit<RunInput, 'attachments'>, attachmentIds?: string[]): Promise<{ runId: string }> =>
+    ipcRenderer.invoke('agent:send', input, attachmentIds),
   copyMessage: (text: string): Promise<void> => ipcRenderer.invoke('agent:copyMessage', text),
   resolveProject: (locator: ProjectLocator, userId?: string): Promise<ProjectResolution> =>
     ipcRenderer.invoke('demo:resolveProject', locator, userId),
   previewHostAction: (action: DialogAction, userId?: string): Promise<HostActionPreview> =>
     ipcRenderer.invoke('demo:previewHostAction', action, userId),
   saveDiagramPng: (view: DiagramView, png: Uint8Array): Promise<boolean> => ipcRenderer.invoke('agent:saveDiagramPng', view, png),
-  run: (input: string | RunInput): Promise<RunResult> => ipcRenderer.invoke('agent:run', input),
+  run: (input: string | Omit<RunInput, 'attachments'>): Promise<RunResult> => ipcRenderer.invoke('agent:run', input),
   respond: (response: InteractionResponse): Promise<ResponseReceipt> =>
     ipcRenderer.invoke('agent:respond', response),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),

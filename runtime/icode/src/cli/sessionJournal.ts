@@ -55,6 +55,7 @@ import {
   TurnFinishedRecordSchema,
   TurnStartedRecordSchema,
 } from '../../../../src/journalSchema.js'
+import type { AttachmentDescriptor } from '../../../../src/types.js'
 import type { WorkspaceBindingInput, WorkspaceHistoryBinding } from '../../../../src/protocol/workspaceScope.js'
 import type { Message } from '../types/message.js'
 import { randomUUID } from '../utils/crypto.js'
@@ -497,7 +498,7 @@ export class SessionJournalWriter {
     }
   }
 
-  appendTurnStarted(input: { runId: string; text: string; ts?: number }): number {
+  appendTurnStarted(input: { runId: string; text: string; attachments?: AttachmentDescriptor[]; ts?: number }): number {
     const seq = this.nextSeq++
     const offset = this.appendRecordSync(
       {
@@ -505,6 +506,7 @@ export class SessionJournalWriter {
         runId: input.runId,
         messageId: input.runId,
         text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
         seq,
         ts: input.ts ?? Date.now(),
       },
@@ -1125,6 +1127,7 @@ export async function deletePersistedSessionUnderLock(options: {
   accountKey?: string
   sessionId: string
   workspaceBinding?: WorkspaceHistoryBinding
+  expectedLogId?: string | null
 }): Promise<{ deleted: boolean }> {
   let sessionId: string
   try {
@@ -1181,6 +1184,20 @@ export async function deletePersistedSessionUnderLock(options: {
     const match = locateUniqueJournalCandidate({ sdkPaths, sessionId, makeError: makeJournalRecoveryError })
     if (options.workspaceBinding && !isWorkspaceBindingInScope(sdkPaths, sessionId, options.workspaceBinding)) {
       return { deleted: false }
+    }
+    if (options.expectedLogId !== undefined && match) {
+      const { fd, size } = openSafeJournalFile({ filePath: match.journalPath, access: 'ro', makeError: makeJournalRecoveryError })
+      try {
+        const { header } = readAndValidateJournalHeader({
+          fd, validEnd: size, expectedSessionId: sessionId, expectedProjectKey: match.projectKey,
+          expectedAccountKey: sdkPaths.accountKey, filePath: match.journalPath, makeError: makeJournalRecoveryError,
+        })
+        if (options.expectedLogId !== header.logId) {
+          throw new SessionRecoveryError(`Persisted session journal changed before deletion: ${sessionId}`)
+        }
+      } finally {
+        closeSync(fd)
+      }
     }
     const existedJournal = match !== null
     const artifactsReCheck = inspectRelativeChainReadOnly(
