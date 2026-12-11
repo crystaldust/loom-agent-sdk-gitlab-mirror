@@ -12,6 +12,7 @@ type DrawingContext = {
   scene?: ExampleScene
   projectDesign?: ProjectDesignStore
   drawingRun?: DrawingRun
+  drawingRequested?: boolean
   allowedHostActions: ReadonlySet<string>
 }
 
@@ -34,7 +35,7 @@ export function validateDrawingSubmission(project: ProjectDesignStore, context: 
   if (context?.projectDesign !== project) return { ok: false, error: '当前会话没有可用的项目版本' }
   if (!filesCount && readHostActionResult(data, context.allowedHostActions)) return { ok: true }
   const kind = resultKind(data)
-  if (context.scene === 'assistant' && !drawing?.skillInvoked && kind !== PROJECT_DESIGN_RESULT_KIND && kind !== 'app-design') {
+  if (context.scene === 'assistant' && !context.drawingRequested && kind !== PROJECT_DESIGN_RESULT_KIND && kind !== 'app-design') {
     return { ok: true }
   }
   if (drawing?.store !== project || drawing.runId !== runId) {

@@ -2,13 +2,12 @@ import { EventEmitter } from 'node:events'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
-import { readDockerProfile } from '../../examples/electron/docker-profile.js'
-import { hardwareWorkspaceBinding } from '../../examples/electron/hardware-project.js'
+import { hardwareWorkspaceBinding, readDockerProfile } from '../../examples/electron/docker-profile.js'
 import * as appDesign from '../../examples/electron/app-design.js'
 import * as projectDesign from '../../examples/electron/project-design.js'
 import * as drawingRun from '../../examples/electron/drawing-run.js'
@@ -24,7 +23,7 @@ import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
 import { ContainerSessionProxy } from '../../src/container/containerSessionProxy.js'
-import { createSessionManager, type PersistedTurn, type RunInput, type SessionOptions, type SkillsStatus } from '../../src/index.js'
+import { createSessionManager, type InteractionResponse, type PendingInteraction, type PersistedTurn, type RunInput, type SessionOptions, type SkillsStatus } from '../../src/index.js'
 import { SessionOwner } from '../../src/sessionOwner.js'
 
 const require = createRequire(import.meta.url)
@@ -109,8 +108,8 @@ async function fixture(
   const webContentsListeners = new Map<string, (...args: any[]) => void>()
   const electron = {
     app: {
-      requestSingleInstanceLock: () => true,
       whenReady: () => Promise.resolve(), getPath: () => dir, setPath: () => {},
+      requestSingleInstanceLock: () => true,
       on: (event: string, callback: (...args: any[]) => Promise<any>) => appEvents.set(event, callback),
       quit: () => {}, exit: (code: number) => { exitCodes.push(code) },
     },
@@ -151,6 +150,7 @@ async function fixture(
   }
   const context = {
     require: (name: string) => name === 'electron' ? electron
+      : name === 'node:os' ? { homedir: () => dir }
       : name === '@loom/agent-sdk' ? {
           createSessionManager,
           listSkills,
@@ -196,8 +196,8 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
-      : name === './docker-profile' ? { readDockerProfile }
-      : name === './hardware-project' ? { hardwareWorkspaceBinding, importHardwareProject, restoreHardwareProject }
+      : name === './docker-profile' ? { hardwareWorkspaceBinding, readDockerProfile }
+      : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {
           listHardwareDockerContexts: async () => ({ names: ['colima', 'colima-tb3-loom'], current: 'colima' }),
           prepareHardwareDocker,
@@ -414,6 +414,20 @@ it('passes the profile workspace to all Docker history operations', async () => 
 })
 
 describe('Electron configuration persistence', () => {
+  it('starts a plain assistant when the working directory contains host drawing storage', async () => {
+    const f = await fixture(async () => ({
+      getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
+      dispose: async () => {},
+    }))
+    try {
+      await expect(f.configure('fixture', { workspaceRoot: f.dir, permissionMode: 'bypassPermissions' }))
+        .resolves.toMatchObject({ scene: 'assistant' })
+      expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'bypassPermissions' }))
+    } finally {
+      f.cleanup()
+    }
+  })
+
   it('uses the bundled reference directory for the former generated default', async () => {
     const f = await fixture(async () => ({
       getState: () => ({ lifecycle: 'ready', sessionId: 'test', sessionInstanceId: 'instance' }),
@@ -703,7 +717,9 @@ it.each(['workspaceRoot', 'domainKnowledgeDir', 'skillsDirs'])(
   async field => {
     const f = await fixture(async () => ({ getState: () => ({ lifecycle: 'ready' }), dispose: async () => {} }))
     try {
-      await expect(f.configure('fixture', { [field]: field === 'skillsDirs' ? [f.dir] : f.dir }))
+      const storage = projectDesign.projectDesignStorageRoot(f.dir, f.dir)
+      mkdirSync(storage, { recursive: true })
+      await expect(f.configure('fixture', { [field]: field === 'skillsDirs' ? [storage] : storage }))
         .rejects.toThrow(/正式设计存储重合/)
       expect(f.create).not.toHaveBeenCalled()
       expect(f.listSkills).not.toHaveBeenCalled()
@@ -771,6 +787,59 @@ it('rechecks the authorized workspace after the skill scan', async () => {
   }
 })
 
+it('keeps ordinary assistant approvals available until the drawing skill is invoked', async () => {
+  const respond = vi.fn(async (_response: InteractionResponse) => {})
+  const approvals = ['ordinary-bash', 'drawing-bash']
+  const runId = 'assistant-run'
+  const f = await fixture(async (input) => {
+    const options = input as SessionOptions
+    const event = { sessionId: 'chat', sessionInstanceId: 'chat', runId, timestamp: Date.now() }
+    const pendingInteractions: PendingInteraction[] = []
+    const request = (interactionId: string) => {
+      const interaction = { interactionId, runId, kind: 'approval', toolName: 'Bash', toolUseId: interactionId, input: {} } as const
+      pendingInteractions.push(interaction)
+      options.onEvent({ ...event, sequence: pendingInteractions.length, type: 'interaction.requested', interaction })
+    }
+    return {
+      sessionId: 'chat', respond,
+      getState: () => ({ lifecycle: 'ready', sessionId: 'chat', sessionInstanceId: 'chat',
+        activeRun: pendingInteractions.length ? { runId, pendingInteractions } : undefined }),
+      send: async () => {
+        options.onEvent({ ...event, sequence: 0, type: 'run.state', status: 'started' })
+        request(approvals[0])
+        return { runId }
+      },
+      invokeDrawing: () => {
+        const skill = { name: appDesign.APP_DESIGN_SKILL, trigger: 'model', skillDir: '', skillFile: '' } as const
+        options.onEvent({ ...event, sequence: 2, type: 'context.skill_invoked', skill })
+        request(approvals[1])
+      },
+      dispose: async () => options.onEvent({ ...event, sequence: 4, type: 'session.state', state: 'closed' }),
+    }
+  })
+  try {
+    f.listSkills.mockResolvedValue({ status: 'loaded', directories: [], warnings: [], totalSkills: 1, truncated: false,
+      skills: [{ name: appDesign.APP_DESIGN_SKILL, description: '', skillDir: '', skillFile: '', userInvocable: true, disableModelInvocation: false }],
+    })
+    await f.configure('fixture', { skillsDirs: [join(f.dir, 'skills')] })
+    const ipcRespond = f.handlers.get('agent:respond')!
+    await f.handlers.get('agent:send')!(f.trustedEvent, '普通助手任务')
+    expect((await f.bootstrap()).sessionState.activeRun.pendingInteractions.map(({ interactionId }: PendingInteraction) => interactionId))
+      .toEqual([approvals[0]])
+    await ipcRespond(f.trustedEvent, { interactionId: approvals[0], kind: 'approval', decision: 'allow' })
+    expect(respond).toHaveBeenCalledWith({ interactionId: approvals[0], kind: 'approval', decision: 'allow' })
+    const session = await f.create.mock.results[0].value as unknown as { invokeDrawing: () => void }
+    session.invokeDrawing()
+    expect(respond).toHaveBeenCalledWith(expect.objectContaining({ interactionId: approvals[1], decision: 'deny' }))
+    expect((await f.bootstrap()).sessionState.activeRun.pendingInteractions).toEqual([])
+    await expect(ipcRespond(f.trustedEvent, { interactionId: approvals[1], kind: 'approval', decision: 'allow' }))
+      .rejects.toThrow(/额外工具权限/)
+  } finally {
+    await f.appEvents.get('before-quit')!({ preventDefault() {} })
+    f.cleanup()
+  }
+})
+
 it('keeps chat and history available while a corrupt old formal version blocks drawing', async () => {
   const send = vi.fn(async (_input: RunInput) => ({ runId: 'chat-after-migration' }))
   const f = await fixture(async (input) => {
@@ -789,7 +858,7 @@ it('keeps chat and history available while a corrupt old formal version blocks d
     const userId = 'migration-warning'
     const accountKey = accountDirectoryName(userId)
     const root = realpathSync(f.dir)
-    const designs = join(root, 'project-designs')
+    const designs = projectDesign.projectDesignStorageRoot(root, root)
     const oldWorkspace = join(root, 'drawing-workspaces', accountKey)
     const versions = projectDesign.legacyProjectDesignDirectory(designs, oldWorkspace, userId)
     const oldVersion = join(versions, '1.json')
@@ -820,7 +889,14 @@ it('keeps chat and history available while a corrupt old formal version blocks d
     await expect(sendMessage(f.trustedEvent, '开始绘图')).rejects.toThrow(/旧账户设计无法迁移/)
     expect(send).toHaveBeenCalledTimes(1)
     expect(readFileSync(oldVersion, 'utf8')).toBe('{')
-    expect(existsSync(join(designs, accountKey, 'app-design.json'))).toBe(false)
+    expect(existsSync(join(designs, 'accounts', accountKey, 'app-design.json'))).toBe(false)
+
+    const { design, goals, review } = diagramMock.mockDrawingResult({ revision: null, design: null, goals: [], review: [] }, false)
+    const version = JSON.stringify({ revision: '1', design, goals, review, confirmations: [] })
+    writeFileSync(oldVersion, version)
+    const reopened = await f.configure('fixture', { userId, scene: 'drawing' })
+    expect(readDesign(f.trustedEvent, { sessionId: reopened.sessionState.sessionId, userId }).data).toEqual(design)
+    expect(readFileSync(oldVersion, 'utf8')).toBe(version)
   } finally {
     await f.appEvents.get('before-quit')!({ preventDefault() {} })
     f.cleanup()
@@ -854,7 +930,7 @@ it.each([
     const userId = 'draft-import'
     const accountKey = accountDirectoryName(userId)
     const root = realpathSync(f.dir)
-    const designs = join(root, 'project-designs')
+    const designs = projectDesign.projectDesignStorageRoot(root, root)
     const oldWorkspace = join(root, 'drawing-workspaces', accountKey)
     const versions = projectDesign.legacyProjectDesignDirectory(designs, oldWorkspace, userId)
     mkdirSync(versions, { recursive: true })
@@ -881,7 +957,7 @@ it.each([
     expect(baseline).toMatchObject(expected === undefined
       ? { revision: null, design: null }
       : { revision: expect.stringMatching(/^legacy:/), design: { title: expected } })
-    expect(existsSync(join(designs, accountKey, 'app-design.json'))).toBe(false)
+    expect(existsSync(join(designs, 'accounts', accountKey, 'app-design.json'))).toBe(false)
     expect(readFileSync(hashedPath, 'utf8')).toBe(hashed)
     expect(readFileSync(originalPath, 'utf8')).toBe(original)
   } finally {
@@ -893,6 +969,7 @@ it.each([
 it('shares one formal app-design.json between assistant and drawing sessions', async () => {
   let run = 0
   let formalPath: string
+  let customCatalog: string
   const labels = ['助手首稿', '绘图场景修改', '常驻助手续改']
   const f = await fixture(async (input) => {
     const options = input as SessionOptions
@@ -911,7 +988,8 @@ it('shares one formal app-design.json between assistant and drawing sessions', a
         options.onEvent({ ...event, sequence: 1, type: 'run.state', status: 'started' })
         const skill = { name: appDesign.APP_DESIGN_SKILL, trigger: 'model', skillDir: '', skillFile: '' } as const
         options.onEvent({ ...event, sequence: 2, type: 'context.skill_invoked', skill })
-        const { currentDesignPath } = JSON.parse(readFileSync(contextPath, 'utf8'))
+        const { currentDesignPath, catalogPath } = JSON.parse(readFileSync(contextPath, 'utf8'))
+        if (run === 1) expect(readFileSync(catalogPath, 'utf8')).toBe(customCatalog)
         const baseline = JSON.parse(readFileSync(currentDesignPath, 'utf8'))
         const previousIndex = Math.min(run - 2, labels.length - 1)
         expect(baseline.revision).toBe(run === 1 ? null : String(previousIndex + 1))
@@ -942,7 +1020,12 @@ it('shares one formal app-design.json between assistant and drawing sessions', a
     const userId = 'shared-account'
     const workspace = join(f.dir, 'general-workspace')
     mkdirSync(workspace)
-    formalPath = join(realpathSync(f.dir), 'project-designs', accountDirectoryName(userId), 'app-design.json')
+    const custom = join(f.dir, 'custom-knowledge')
+    mkdirSync(custom)
+    customCatalog = '\n' + readFileSync(join(exampleDir, 'domainKnowledge', 'cethik_skills_cascade.json'), 'utf8')
+    writeFileSync(join(custom, 'hardware_cascade.json'), customCatalog)
+    writeFileSync(join(custom, 'README.md'), '# Custom knowledge\n')
+    formalPath = join(projectDesign.projectDesignStorageRoot(f.dir, f.dir), 'accounts', accountDirectoryName(userId), 'app-design.json')
     f.listSkills.mockResolvedValue({
       status: 'loaded', directories: [], warnings: [], truncated: false, totalSkills: 1,
       skills: [{ name: appDesign.APP_DESIGN_SKILL, description: '', skillDir: '', skillFile: '',
@@ -953,6 +1036,7 @@ it('shares one formal app-design.json between assistant and drawing sessions', a
     for (const scene of ['assistant', 'drawing', 'assistant']) {
       const { sessionState } = await f.configure('fixture', {
         scene, workspaceRoot: workspace, userId, skillsDirs: [exampleDir], permissionMode: 'bypassPermissions',
+        ...(run === 0 && { domainKnowledgeDir: custom }),
       })
       if (run) expect((await read(f.trustedEvent, { sessionId: sessionState.sessionId, userId })).data.title).toBe(labels[run - 1])
       await send(f.trustedEvent, '请改图')
@@ -1026,6 +1110,8 @@ it('saves final project designs and binds changes to the proposal shown in the q
     expect(options.permissionMode).toBe('default')
     const hostContext = /<host_drawing_context>\n(.+)\n<\/host_drawing_context>/.exec(options.instructions!)![1]
     contextPath = JSON.parse(hostContext).contextPath
+    expect(options.workspaceRoot).toBe(dirname(contextPath))
+    expect(basename(options.workspaceRoot)).toMatch(/^\.loom-drawing-session-/)
     expect(existsSync(contextPath)).toBe(false)
     return {
       sessionId: options.sessionId,
@@ -1140,7 +1226,7 @@ it('saves final project designs and binds changes to the proposal shown in the q
       }),
       expect.objectContaining({ diagram: expect.any(Object) }),
     ])
-    const store = new projectDesign.ProjectDesignStore(join(realpathSync(f.dir), 'project-designs', accountDirectoryName()))
+    const store = new projectDesign.ProjectDesignStore(join(projectDesign.projectDesignStorageRoot(f.dir, f.dir), 'accounts', accountDirectoryName()))
     expect(store.read()).toMatchObject({ revision: '3', goals: [{ acceptance: '人工确认后才派单' }] })
     expect(existsSync(contextPath!)).toBe(false)
     expect(runPaths.every(path => !existsSync(path))).toBe(true)

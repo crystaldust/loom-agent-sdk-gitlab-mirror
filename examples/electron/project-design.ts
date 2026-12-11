@@ -54,7 +54,7 @@ export type ProjectDesignVersion = {
 }
 
 const versionName = /^(\d+)\.json$/
-const maxJsonBytes = 2 * 1024 * 1024
+const maxDesignJsonBytes = 2 * 1024 * 1024
 
 function requirementOnly({ id, source, condition, acceptance }: Goal): Goal {
   return { id, source, condition, acceptance }
@@ -80,6 +80,10 @@ export function legacyProjectDesignDirectory(root: string, workspace: string, us
   return join(root, hash(JSON.stringify([userId ?? null, workspace])))
 }
 
+export function projectDesignStorageRoot(homeDir: string, userData: string): string {
+  return join(realpathSync(homeDir), '.loom', 'agent-sdk', 'electron-demo', hash(realpathSync(userData)))
+}
+
 function within(root: string, target: string): boolean {
   const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32'
   const rel = caseInsensitive ? relative(root.toLowerCase(), target.toLowerCase()) : relative(root, target)
@@ -92,7 +96,7 @@ type CheckedToolRoot = {
 }
 
 /** 固定已校验的真实目录，并记录 SDK 启动用的路径。 */
-export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[]): Map<string, CheckedToolRoot> {
+export function assertProjectDesignIsolation(storeRoot: string, toolRoots: string[], workspaceAncestor?: string): Map<string, CheckedToolRoot> {
   const existing = lstatSync(storeRoot, { throwIfNoEntry: false })
   if (existing && (!existing.isDirectory() || realpathSync(storeRoot) !== storeRoot)) {
     throw new Error('正式设计存储目录已变化')
@@ -111,7 +115,7 @@ export function assertProjectDesignIsolation(storeRoot: string, toolRoots: strin
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(`无法校验绘图工具目录 ${root}：${detail}`, { cause: error })
     }
-    if ([literal, realPath].some(path => within(path, storeRoot) || within(storeRoot, path))) {
+    if ([literal, realPath].some(path => within(storeRoot, path) || (root !== workspaceAncestor && within(path, storeRoot)))) {
       throw new Error('绘图工具目录与正式设计存储重合，请选择项目专用工作区')
     }
     // Windows SDK 验证原路径，拒绝符号链接、junction 和设备路径。
@@ -120,16 +124,16 @@ export function assertProjectDesignIsolation(storeRoot: string, toolRoots: strin
 }
 
 /** 读取交互提议和项目版本时拒绝链接、特殊文件及超大输入。 */
-export function readDesignJson(path: string): string | undefined {
+export function readDesignJson(path: string, maxBytes = maxDesignJsonBytes): string | undefined {
   const info = lstatSync(path, { throwIfNoEntry: false })
   if (!info) return
-  if (!info.isFile() || info.size > maxJsonBytes || realpathSync(path) !== path) {
-    throw new Error('设计数据必须是指定位置的普通文件，且不得超过 2 MiB')
+  if (!info.isFile() || info.size > maxBytes || realpathSync(path) !== path) {
+    throw new Error(`设计数据必须是指定位置的普通文件，且不得超过 ${maxBytes / 1024 / 1024} MiB`)
   }
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
   try {
     const opened = fstatSync(fd)
-    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > maxJsonBytes) {
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > maxBytes) {
       throw new Error('设计文件在读取前已变化')
     }
     const buffer = Buffer.alloc(opened.size + 1)
@@ -238,8 +242,14 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
     }
     if (gaps) {
       if (item.status === 'pending') throw new Error(`${label} 请根据技能清单复核为 met 或 unmet`)
-      const evidence = [...skillIds, ...[...nodeIds, ...(rule ? [rule.nodeId] : [])]
-        .flatMap(id => byNode.get(id)?.data.skillIds ?? [])]
+      const evidenceNodes = new Set(nodeIds)
+      if (rule) evidenceNodes.add(rule.nodeId)
+      for (const id of edgeIds) {
+        const { source, target } = byEdge.get(id)!
+        evidenceNodes.add(source)
+        evidenceNodes.add(target)
+      }
+      const evidence = [...skillIds, ...Array.from(evidenceNodes).flatMap(id => byNode.get(id)?.data.skillIds ?? [])]
       const reason = firstCapabilityGap(gaps, evidence)
       if (item.status === 'met' && reason) throw new Error(`${label} 依赖缺失能力，应标为 unmet：${reason}`)
     }
@@ -251,7 +261,7 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
 
 function checkedDesignFile(design: AppDesign, project: z.infer<typeof projectMetadataSchema>) {
   const file = { ...design, project }
-  if (Buffer.byteLength(JSON.stringify(file, null, 2) + '\n') > maxJsonBytes) {
+  if (Buffer.byteLength(JSON.stringify(file, null, 2) + '\n') > maxDesignJsonBytes) {
     throw new Error('绘图成果超过 2 MiB')
   }
   return file
@@ -259,7 +269,8 @@ function checkedDesignFile(design: AppDesign, project: z.infer<typeof projectMet
 
 /** 旧文件只有经用户确认才可作为首次结构化提交的输入。 */
 export function readLegacyDesignDraft(path: string): ProjectDesignVersion | undefined {
-  const raw = readDesignJson(path)
+  // 旧版曾写出超过读取上限的缩进 JSON，保留原文件并限量读取用于迁移。
+  const raw = readDesignJson(path, 4 * maxDesignJsonBytes)
   if (raw === undefined || raw.trim() === 'null') return
   return { revision: `legacy:${hash(raw)}`, design: parseAppDesign(JSON.parse(raw)), goals: [], review: [] }
 }
@@ -273,9 +284,15 @@ export class ProjectDesignStore {
   }
 
   /** 将旧账户正式版本迁入单文件存储。旧目录只读。 */
-  migrate(legacyDirectory: string): void {
+  migrate(legacyDirectories: string[], previousFile?: string): void {
     try {
-      this.migrateSavedVersion(legacyDirectory)
+      if (readDesignJson(this.path) === undefined && !legacyDirectories.some(directory => this.migrateSavedVersion(directory))) {
+        const raw = previousFile ? readDesignJson(previousFile) : undefined
+        if (raw !== undefined) {
+          const { project, design } = this.parseSavedDesign(raw)
+          this.save(checkedDesignFile(design, project))
+        }
+      }
       this.migrationFailure = undefined
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -284,10 +301,9 @@ export class ProjectDesignStore {
     }
   }
 
-  private migrateSavedVersion(legacyDirectory: string): void {
-    if (readDesignJson(this.path) !== undefined) return
+  private migrateSavedVersion(legacyDirectory: string): boolean {
     const previous = lstatSync(legacyDirectory, { throwIfNoEntry: false })
-    if (!previous) return
+    if (!previous) return false
     if (!previous.isDirectory() || realpathSync(legacyDirectory) !== legacyDirectory) {
       throw new Error('旧正式设计目录已变化')
     }
@@ -295,20 +311,25 @@ export class ProjectDesignStore {
       const revision = versionName.exec(name)?.[1]
       return revision === undefined ? max : Math.max(max, Number(revision))
     }, 0)
-    if (!latest) return
+    if (!latest) return false
     const raw = readDesignJson(join(legacyDirectory, `${latest}.json`))
     const { design, ...project } = legacyVersionSchema.parse(JSON.parse(raw ?? 'null'))
     if (project.revision !== String(latest)) throw new Error('正式图的版本号与存储位置不一致')
     this.save(checkedDesignFile(parseAppDesign(design), project))
+    return true
   }
 
   readSaved(): ProjectDesignVersion | undefined {
     if (this.migrationFailure) throw this.migrationFailure
     const raw = readDesignJson(this.path)
     if (raw === undefined) return
+    const { project, design } = this.parseSavedDesign(raw)
+    return { revision: project.revision, design, ...normalizeGoalReview(project) }
+  }
+
+  private parseSavedDesign(raw: string) {
     const { project, ...design } = JSON.parse(raw)
-    const metadata = projectMetadataSchema.parse(project)
-    return { revision: metadata.revision, design: parseAppDesign(design), ...normalizeGoalReview(metadata) }
+    return { project: projectMetadataSchema.parse(project), design: parseAppDesign(design) }
   }
 
   read(): ProjectDesignVersion {

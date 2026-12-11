@@ -7,8 +7,8 @@ import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { goalProposalSchema, readDesignJson, type Goal, type GoalChange, type GoalConfirmation, type ProjectDesignStore } from './project-design'
-import { writePrivateJsonFile } from './settings'
-import { readDiagramCatalog, type DiagramCatalog } from './diagram-availability'
+import { writePrivateFile, writePrivateJsonFile } from './settings'
+import type { DiagramCatalog } from './diagram-availability'
 
 type Question = Extract<PendingInteraction, { kind: 'question' }>
 type DrawingQuestion = Question & {
@@ -50,7 +50,6 @@ export class DrawingRun {
   readonly proposalPath: string
   readonly confirmations = new Map<string, GoalConfirmation>()
   runId?: string
-  skillInvoked = false
   private readonly directory: string
   private readonly questions = new Map<string, BoundQuestion>()
   private cancelled = false
@@ -65,11 +64,9 @@ export class DrawingRun {
     this.currentDesignPath = join(this.directory, 'current-design.json')
     this.proposalPath = join(this.directory, 'goal-proposal.json')
     try {
+      const snapshotPath = catalog && context ? join(this.directory, basename(catalog.path)) : undefined
+      if (snapshotPath && catalog) writePrivateFile(snapshotPath, catalog.contents)
       this.catalog = catalog
-      if (context && catalog) {
-        copyFileSync(catalog.path, join(this.directory, basename(catalog.path)))
-        this.catalog = readDiagramCatalog(this.directory) ?? null
-      }
       writePrivateJsonFile(this.currentDesignPath, this.base)
       if (context) {
         const authoringPath = join(this.directory, 'authoring.md')
@@ -78,7 +75,7 @@ export class DrawingRun {
           currentDesignPath: this.currentDesignPath,
           proposalPath: this.proposalPath,
           baseRevision: this.base.revision,
-          catalogPath: this.catalog?.path,
+          catalogPath: snapshotPath,
           authoringPath: context.authoringSource ? authoringPath : undefined,
           previousSaveError: context.previousSaveError,
         })

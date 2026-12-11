@@ -50,6 +50,7 @@ function restrictionsForGroup(levels: z.infer<typeof skillsByLevel>): Map<string
 type ModuleSkill = z.infer<typeof moduleCatalog>['modules'][number]['skills'][number]
 export type DiagramCatalog = {
   path: string
+  contents: string
   moduleIds: ReadonlySet<string>
   modules?: ReadonlyMap<string, ReadonlyMap<string, ModuleSkill>>
   restrictions: DiagramSkillRestrictions
@@ -96,6 +97,10 @@ function moduleRestrictions(modules: NonNullable<DiagramCatalog['modules']>): Di
 export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalog): void {
   const { workflow, systemDesign } = design
   const modulePrefixes = catalog?.modules ? Array.from(catalog.moduleIds, id => id + '.') : []
+  const rawSkillIds = new Set<string>()
+  for (const skills of catalog?.modules?.values() ?? []) {
+    for (const id of skills.keys()) rawSkillIds.add(id)
+  }
   for (const { data: { module } } of [...workflow.nodes, ...systemDesign.nodes]) {
     if (!module) continue
     if (!catalog) throw new Error('无法读取模组技能清单，无法绘制包含指定模组的双图')
@@ -112,7 +117,7 @@ export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalo
         throw new Error(`模组 ${module} 的清单已列出技能 ${id.slice('gap.'.length)}，请使用真实技能 ID`)
       }
     }
-    if (!module && modulePrefixes.some(prefix => id.startsWith(prefix))) {
+    if (!module && (rawSkillIds.has(id) || modulePrefixes.some(prefix => id.startsWith(prefix)))) {
       throw new Error(`技能 ${id} 须填写模组，使用清单中的模组 ID`)
     }
   }
@@ -202,11 +207,12 @@ export function readDiagramCatalog(directory: string): DiagramCatalog | undefine
         if (read === 0) break
         length += read
       }
-      if (length > stat.size) throw new Error('Catalog changed while reading')
-      const data: unknown = JSON.parse(buffer.toString('utf8', 0, length))
+      if (length !== stat.size) throw new Error('Catalog changed while reading')
+      const contents = buffer.toString('utf8', 0, length)
+      const data: unknown = JSON.parse(contents)
       if (data && typeof data === 'object' && 'modules' in data) {
         const modules = indexModuleCatalog(moduleCatalog.parse(data).modules)
-        return { path: file, moduleIds: new Set(modules.keys()), modules, restrictions: moduleRestrictions(modules) }
+        return { path: file, contents, moduleIds: new Set(modules.keys()), modules, restrictions: moduleRestrictions(modules) }
       }
       const { deviceModels, exampleDevices, platform } = legacyCatalog.parse(data)
       const models = new Map(deviceModels.map(model => [model.id, restrictionsForGroup(model.skillsByLevel)]))
@@ -219,6 +225,7 @@ export function readDiagramCatalog(directory: string): DiagramCatalog | undefine
       }
       return {
         path: file,
+        contents,
         moduleIds: new Set([...models.keys(), ...exampleDevices.map(device => device.id)]),
         restrictions: Object.fromEntries(restrictions),
       }

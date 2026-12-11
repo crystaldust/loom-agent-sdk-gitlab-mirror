@@ -4,8 +4,8 @@ import { lstat, realpath } from 'node:fs/promises'
 import { join, posix } from 'node:path'
 import { promisify } from 'node:util'
 import { checkDockerWorkspace, getContainerMountSpecs } from '@loom/agent-sdk'
-import type { DockerProfile } from './docker-profile'
-import { ensureHardwareArtifacts, hardwareWorkspaceBinding, HARDWARE_BUNDLE_MOUNT, type HardwareProject } from './hardware-project'
+import { hardwareWorkspaceBinding, type DockerProfile } from './docker-profile'
+import { ensureHardwareArtifacts, HARDWARE_BUNDLE_MOUNT, type HardwareProject } from './hardware-project'
 import { isWithin, type QywxOperation } from './qywx-config'
 
 const exec = promisify(execFile)
@@ -83,7 +83,7 @@ async function prepareProjectDocker(project: HardwareProject, signal?: AbortSign
     SDK_ROOT: workingDirectory,
     QYWX_DIR: posix.join(workingDirectory, '.qywx'),
     QYWX_WORKSPACE: workspaceRoot,
-    WORKSPACE_INSTALL: posix.join(workspaceRoot, 'install'),
+    WORKSPACE_INSTALL: project.installDirectory,
     ROS_LOG_DIR: posix.join(workspaceRoot, 'log', 'ros'),
   }
   for (const artifact of project.artifacts) {
@@ -173,7 +173,7 @@ async function checkWorkspaceMountPoint(workspace: string, target: string) {
 }
 
 async function checkProjectEnvironment(project: HardwareProject, containerId: string, signal?: AbortSignal) {
-  const { domainKnowledgeDir, skillsDirs, workingDirectory, workspaceRoot } = project.info
+  const { domainKnowledgeDir, skillsDirs, workingDirectory } = project.info
   const checks: NonNullable<DockerProfile['hardwareChecks']> = [{ name: '容器和绑定挂载', status: 'passed' }]
   const probe = (script: string, args: string[], workdir = workingDirectory) => docker(
     ['container', 'exec', '--workdir', workdir, containerId, '/bin/bash', '--noprofile', '--norc', '-ec', script, 'loom-hardware-preflight', ...args], signal,
@@ -227,8 +227,7 @@ async function checkProjectEnvironment(project: HardwareProject, containerId: st
       '(( i += 1 )); done',
     ].join('\n'), resources)
     const unavailable = missing ? missing.split('\n').map(index => resources[Number(index)]) : []
-    const install = posix.join(workspaceRoot, 'install')
-    const blocking = unavailable.filter(path => !canWaitForBuild || !isWithin(install, path))
+    const blocking = unavailable.filter(path => !canWaitForBuild || !isWithin(project.installDirectory, path))
     if (blocking.length) {
       checks.push({ name, status: 'failed', detail: `资源不可访问：${blocking.join('、')}` })
       return

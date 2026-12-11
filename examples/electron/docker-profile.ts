@@ -36,6 +36,14 @@ export type DockerProfile = Omit<z.infer<typeof profileSchema>, 'executionTarget
   }[]
 }
 
+export function hardwareWorkspaceBinding(root: string, workspaceId: string, workspaceRoot: string) {
+  return {
+    workspaceId,
+    hostStateDir: resolve(root, 'state'),
+    mounts: [{ hostPath: resolve(root, 'workspace'), containerPath: workspaceRoot, readOnly: false }],
+  }
+}
+
 export function readDockerProfile(args: readonly string[]): DockerProfile | undefined {
   const option = args.indexOf('--docker')
   if (option === -1) return undefined

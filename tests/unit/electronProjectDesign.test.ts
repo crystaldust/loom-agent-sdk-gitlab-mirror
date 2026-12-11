@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { PendingInteraction, RunResult } from '../../src/types.js'
-import { APP_DESIGN_SKILL } from '../../examples/electron/app-design.js'
+import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
 import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
@@ -28,6 +28,26 @@ it('requires a structured account submission for local diagrams', () => {
 })
 
 describe('Electron 项目设计保存', () => {
+  it('保留旧版超限缩进图稿，并按实际持久化字节数拒绝过大的正式稿', () => withStore((store, root) => {
+    const legacy = join(root, 'app-design.json')
+    const data = structuredClone(mockAppDesign)
+    for (let i = 0; i < 12000; i++) {
+      data.systemDesign.nodes.push({ id: `check-${i}`, position: { x: 0, y: i }, data: { level: 'basic', label: '检查设备状态' } })
+    }
+    const compact = JSON.stringify(data)
+    const pretty = JSON.stringify(parseAppDesign(data), null, 2) + '\n'
+    expect(Buffer.byteLength(compact)).toBeLessThan(2 * 1024 * 1024)
+    expect(Buffer.byteLength(pretty)).toBeGreaterThan(2 * 1024 * 1024)
+    writeFileSync(legacy, pretty)
+    expect(readLegacyDesignDraft(legacy)?.design?.systemDesign.nodes).toHaveLength(data.systemDesign.nodes.length)
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const saved = readFileSync(store.path, 'utf8')
+    const submission = { ...mockDrawingResult(first, false), design: data }
+    expect(() => store.commit(first, submission, [])).toThrow('绘图成果超过 2 MiB')
+    expect(readFileSync(store.path, 'utf8')).toBe(saved)
+    expect(readFileSync(legacy, 'utf8')).toBe(pretty)
+  }))
+
   it('拒绝漏走必经任务，修正后允许提交，校验本身不保存', () => withStore(store => {
     const base = store.read()
     const result = mockDrawingResult(base, false)
@@ -83,6 +103,18 @@ describe('Electron 项目设计保存', () => {
       expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('清单没有模组 other-module') })
       task.data.module = 'uav'
       expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('应标为 unmet') })
+      const { goalId, note } = result.review[0]
+      const edgeOnly = { ...result, review: [{ goalId, note, status: 'met', workflowEdgeIds: ['yes'] }] }
+      const verifyEdgeOnly = () => validateDrawingSubmission(store, {
+        projectDesign: store, drawingRun: run, allowedHostActions: new Set(),
+      }, { runId: 'run-catalog', data: edgeOnly, filesCount: 0, signal: new AbortController().signal })
+      expect(verifyEdgeOnly()).toMatchObject({ ok: false, error: expect.stringContaining('应标为 unmet') })
+      expect(() => run.commit(edgeOnly)).toThrow('应标为 unmet')
+      edgeOnly.review[0].workflowEdgeIds = ['receive']
+      expect(verifyEdgeOnly()).toEqual({ ok: true })
+      edgeOnly.review[0].workflowEdgeIds = ['yes']
+      edgeOnly.review[0].status = 'unmet'
+      expect(verifyEdgeOnly()).toEqual({ ok: true })
       result.review[0].status = 'pending'
       expect(validate()).toMatchObject({ ok: false, error: expect.stringContaining('met 或 unmet') })
       result.review[0].status = 'unmet'
@@ -234,7 +266,7 @@ describe('Electron 项目设计保存', () => {
     writeFileSync(join(root, 'versions', '1.json'), JSON.stringify({
       revision: '1', design, goals: [{ ...goals[0], mustVisit }], review: [legacyReview], confirmations: [],
     }))
-    store.migrate(join(root, 'versions'))
+    store.migrate([join(root, 'versions')])
     expect(store.read()).toMatchObject({ goals, review })
     expect(store.read().goals[0]).not.toHaveProperty('mustVisit')
     expect(JSON.parse(readFileSync(store.path, 'utf8'))).toMatchObject({
@@ -251,7 +283,7 @@ describe('Electron 项目设计保存', () => {
     mkdirSync(legacyDirectory)
     writeFileSync(legacyFile, '{')
 
-    expect(() => store.migrate(legacyDirectory)).toThrow()
+    expect(() => store.migrate([legacyDirectory])).toThrow()
     expect(() => store.read()).toThrow(/旧账户设计无法迁移/)
     expect(() => store.verify(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
     expect(() => store.commit(empty, submission, [])).toThrow(/旧账户设计无法迁移/)
@@ -261,12 +293,23 @@ describe('Electron 项目设计保存', () => {
     const { design, goals, review } = submission
     const recovered = JSON.stringify({ revision: '7', design, goals, review, confirmations: [] })
     writeFileSync(legacyFile, recovered)
-    store.migrate(legacyDirectory)
+    store.migrate([legacyDirectory])
 
     const base = store.read()
     expect(base).toMatchObject({ revision: '7', design, goals, review })
     expect(store.commit(base, mockDrawingResult(base, false), []).revision).toBe('8')
     expect(readFileSync(legacyFile, 'utf8')).toBe(recovered)
+  }))
+
+  it('copies an existing single-file design into protected storage and leaves its source intact', () => withStore((store, root) => {
+    const previous = new ProjectDesignStore(join(root, 'previous'))
+    const base = previous.read()
+    const version = previous.commit(base, mockDrawingResult(base, false), [])
+    const original = readFileSync(previous.path, 'utf8')
+    store.migrate([join(root, 'missing-versions')], previous.path)
+    expect(store.read()).toEqual(version)
+    store.commit(version, mockDrawingResult(version, false), [])
+    expect(readFileSync(previous.path, 'utf8')).toBe(original)
   }))
 
   it('以工作区旧图为起点，拒绝另一会话重复提交同一版本', () => withStore((store, root) => {

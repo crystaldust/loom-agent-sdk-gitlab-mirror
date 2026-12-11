@@ -1,10 +1,12 @@
 import { app, clipboard, dialog, nativeImage, type BaseWindow, type BrowserWindow, type SaveDialogOptions } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, join, sep } from 'node:path'
 import { createAgentSession } from '@loom/agent-sdk'
 import { APP_DESIGN_SKILL, skillLevels, type AppDesign, type DiagramView } from './app-design'
-import { ResultHistory } from './result-history'
+import { projectDesignStorageRoot } from './project-design'
+import { accountDirectoryName, ResultHistory } from './result-history'
 import {
   mockAppDesign, mockAppDesignRevisionPrompt, mockAssistantDrawingPrompt, mockCatalogDesignPrompt, mockDrawingClarificationAnswer,
   mockDrawingClarificationPrompt, mockDrawingEditLabel, mockDrawingEditPrompt, mockDrawingGoalChoice, mockDrawingCancelChoice,
@@ -26,6 +28,10 @@ const legacyAppDesign = {
       id, ...data, componentSkillIds: mockAppDesign.systemDesign.edges.filter(edge => edge.source === id).map(edge => edge.target),
     })),
   },
+}
+
+function accountBaselinePath(userId?: string): string {
+  return join(projectDesignStorageRoot(homedir(), app.getPath('userData')), 'accounts', accountDirectoryName(userId), 'app-design.json')
 }
 
 export async function checkDiagramDemo(window: BrowserWindow, closeSession: () => Promise<void>): Promise<void> {
@@ -374,7 +380,7 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
 
   await closeSession()
   const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
-  const designPath = join(app.getPath('userData'), 'project-designs', userId === undefined ? 'default' : hash(userId), 'app-design.json')
+  const designPath = accountBaselinePath(userId)
   const workspaceDesign = JSON.parse(readFileSync(designPath, 'utf8'))
   if (workspaceDesign.schemaVersion !== 2 || workspaceDesign.title !== mockAppDesign.title
     || workspaceDesign.project.revision !== '2') {
@@ -611,8 +617,7 @@ async function checkAssistantDrawing(window: BrowserWindow): Promise<void> {
       if (followup.data?.baseRevision !== '2' || followup.files.length) throw new Error('Assistant edited a different baseline');
     })()
   `)
-  const accountKey = createHash('sha256').update(userId).digest('hex')
-  const path = join(app.getPath('userData'), 'project-designs', accountKey, 'app-design.json')
+  const path = accountBaselinePath(userId)
   const saved = JSON.parse(readFileSync(path, 'utf8'))
   if (saved.project.revision !== '3' || saved.title !== mockAppDesign.title
     || !saved.workflow.nodes.some((node: AppDesign['workflow']['nodes'][number]) => node.data.label === mockDrawingFollowupLabel)) {
@@ -844,7 +849,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
   const otherUserId = 'drawing-account-b'
   const workspace = join(app.getPath('userData'), 'old-shared-drawing-workspace')
   mkdirSync(workspace, { recursive: true })
-  const store = join(app.getPath('userData'), 'project-designs')
+  const store = projectDesignStorageRoot(homedir(), app.getPath('userData'))
   mkdirSync(store, { recursive: true })
   const editProbe = join(store, 'edit-probe.json')
   writeFileSync(editProbe, 'original', { flag: 'wx' })
@@ -1088,7 +1093,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       await waitFor(() => node('userSelect').value === otherUserId && !firstCard() && node('sendBtn').disabled,
         'account switch hides previous cards');
       const other = await window.agentChat.configure({ ...options, userId: otherUserId, scene: 'drawing', persistence: 'disabled' });
-      if (other.history.some(item => item.diagram) || other.workspaceRoot === ${JSON.stringify(accountDirectory)}) {
+      if (other.history.some(item => item.diagram) || other.workspaceRoot.startsWith(${JSON.stringify(accountDirectory + sep)})) {
         throw new Error('Account B inherited account A drawings');
       }
       const otherRun = await window.agentChat.run('生成账户 B 的双图');
@@ -1115,7 +1120,7 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       }
       const restored = await window.agentChat.configure({ ...options, userId, sessionId, persistence: 'resume_only', scene: 'assistant' });
       if (restored.scene !== 'drawing' || restored.sessionState.persistence.mode !== 'resume_only'
-        || restored.workspaceRoot === ${JSON.stringify(accountDirectory)}
+        || restored.workspaceRoot === ${JSON.stringify(accountDirectory)} || restored.workspaceRoot === newSession.workspaceRoot
         || !restored.history.some(item => item.id === 'design-workspace' && item.diagram?.data?.title === savedTitle)) {
         throw new Error('Resuming did not reload the account design');
       }
