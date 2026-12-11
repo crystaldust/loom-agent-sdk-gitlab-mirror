@@ -102,5 +102,132 @@ class TestEvidence(unittest.TestCase):
         self.assertIn(b"Isolated SITL", proc.stderr)
 
 
+class TestOfflineContractChecker(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.stubs = self.root / "ros_stubs"
+        (self.stubs / "agent_interfaces").mkdir(parents=True)
+        (self.stubs / "rclpy.py").write_text(
+            "def init(args=None): pass\n"
+            "def try_shutdown(): pass\n"
+            "class _Node:\n"
+            "    def destroy_node(self): pass\n"
+            "def create_node(name): return _Node()\n"
+        )
+        (self.stubs / "agent_interfaces/__init__.py").write_text("")
+        (self.stubs / "agent_interfaces/srv.py").write_text(
+            "class ExecuteTask:\n"
+            "    class Request:\n"
+            "        def __init__(self, request_json=''): self.request_json = request_json\n"
+            "    class Response:\n"
+            "        def __init__(self): self.response_json = ''\n"
+            "class ListCapabilities:\n"
+            "    class Request: pass\n"
+            "    class Response:\n"
+            "        def __init__(self):\n"
+            "            self.capability_ids = []\n"
+            "            self.manifest_json = ''\n"
+        )
+
+        self.uav = self.root / "uav_qywx"
+        self.aero = self.uav / "sim/aerostack2"
+        self.top_cap = self.uav / "capabilities_uav"
+        self.aero.mkdir(parents=True)
+        self.top_cap.mkdir(parents=True)
+
+        (self.aero / "flight.py").write_text(
+            "class Flight:\n"
+            "    def __init__(self, node, out):\n"
+            "        self.track = (out / 'telemetry.jsonl').open('w')\n"
+        )
+        (self.aero / "three-step-mission.json").write_text(json.dumps({
+            "mission_id": "legacy-3",
+            "agent_id": "uav1",
+            "steps": [
+                {"step_id": "s1", "capability_id": "takeoff", "params": {"takeoff_alt_m": 1.5}},
+                {"step_id": "s2", "capability_id": "goto_waypoints", "params": {"auto_takeoff": False}},
+                {"step_id": "s3", "capability_id": "return", "params": {"auto_takeoff": False}},
+            ],
+        }))
+        self.write_fixture(extra_manifest_param=False, include_runtime_manifest=True, reject_negative=True)
+
+    def write_fixture(self, *, extra_manifest_param, include_runtime_manifest, reject_negative):
+        spiral_params = {
+            "pre_alt_m": {"type": "number", "default": 0.5, "required": True},
+            "radius_m": {"type": "number", "default": 0.4, "required": True},
+        }
+        if extra_manifest_param:
+            spiral_params["motion_backend"] = {"type": "string", "default": "px4"}
+        base_caps = [
+            {"id": "takeoff", "params": {}},
+            {"id": "goto_waypoints", "params": {}},
+            {"id": "return", "params": {}},
+        ]
+        top_manifest = {"capabilities": [*base_caps, {"id": "spiral_takeoff", "params": spiral_params}]}
+        run_manifest = {"capabilities": [*base_caps, *([{"id": "spiral_takeoff", "params": spiral_params}] if include_runtime_manifest else [])]}
+        (self.top_cap / "capabilities_manifest.json").write_text(json.dumps(top_manifest))
+        (self.aero / "capabilities_manifest.json").write_text(json.dumps(run_manifest))
+
+        guard = "if any(isinstance(v, (int, float)) and v <= 0 for v in params.values()): raise ValueError('must be > 0')" if reject_negative else "pass"
+        (self.aero / "qywx-executor.py").write_text(
+            "import json\nfrom pathlib import Path\nfrom flight import Flight\n"
+            "class Executor:\n"
+            "    def __init__(self, node, output, agent):\n"
+            "        self.flight = Flight(node, output)\n"
+            "        self.manifest = (Path(__file__).parent / 'capabilities_manifest.json').read_text()\n"
+            "    def list_capabilities(self, _req, res):\n"
+            "        res.capability_ids = ['goto_waypoints', 'return', 'spiral_takeoff', 'takeoff']\n"
+            "        res.manifest_json = self.manifest\n"
+            "        return res\n"
+            "    def execute(self, req, res):\n"
+            "        body = json.loads(req.request_json)\n"
+            "        steps = body.get('steps', [])\n"
+            "        try:\n"
+            "            if len(steps) == 1 and steps[0].get('capability_id') == 'spiral_takeoff':\n"
+            "                params = steps[0].get('params', {})\n"
+            "                if set(params) - {'pre_alt_m', 'radius_m'}: raise ValueError('Unsupported param')\n"
+            f"                {guard}\n"
+            "            elif [s.get('capability_id') for s in steps] != ['takeoff', 'goto_waypoints', 'return']:\n"
+            "                raise ValueError('bad steps')\n"
+            "        except ValueError as e:\n"
+            "            res.response_json = json.dumps({'accepted': False, 'status': 'Rejected', 'error': str(e)})\n"
+            "            return res\n"
+            "        res.response_json = json.dumps({'accepted': True, 'status': 'Accepted'})\n"
+            "        return res\n"
+        )
+
+    def run_checker(self):
+        env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(self.stubs)}
+        return subprocess.run(
+            [sys.executable, "-B", SCRIPTS / "check-contract.py", "spiral_takeoff", "--workdir", self.aero],
+            env=env, text=True, capture_output=True,
+        )
+
+    def test_accepts_valid_contract_and_rejects_common_bare_agent_bugs(self):
+        ok = self.run_checker()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)["ok"])
+
+        # Bug A-01/A-02/A-05: runtime sim/aerostack2 manifest missing new capability
+        self.write_fixture(extra_manifest_param=False, include_runtime_manifest=False, reject_negative=True)
+        missing = self.run_checker()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("runtime sim/aerostack2 manifest", missing.stderr)
+
+        # Bug A-04: manifest declares a default parameter rejected by executor allowlist
+        self.write_fixture(extra_manifest_param=True, include_runtime_manifest=True, reject_negative=True)
+        mismatch = self.run_checker()
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("REJECTED its own manifest default parameters", mismatch.stderr)
+
+        # Bug: negative radius accepted instead of rejected
+        self.write_fixture(extra_manifest_param=False, include_runtime_manifest=True, reject_negative=False)
+        neg = self.run_checker()
+        self.assertNotEqual(neg.returncode, 0)
+        self.assertIn("ACCEPTED negative parameter", neg.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

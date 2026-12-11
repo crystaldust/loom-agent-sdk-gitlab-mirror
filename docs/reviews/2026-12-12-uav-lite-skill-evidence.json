@@ -1,0 +1,1012 @@
+{
+  "study_date": "2026-12-12",
+  "docker_context": "colima-rosetta",
+  "image": "loom-uav-aerostack2:spiral-27euj8jm",
+  "summary": [
+    {
+      "group": "Step1: A (Zero-SKILL, Spiral)",
+      "n": 5,
+      "primary_pass": "1/5",
+      "legacy_pass": "5/5",
+      "accepted": "1/5",
+      "dev_median_s": 148.67,
+      "dev_min_s": 77.35,
+      "dev_max_s": 327.21,
+      "first_edit_median_s": 64.76,
+      "tools_median": 51,
+      "speed_cv_median": 0.3645,
+      "dips_median": 1,
+      "jerk_p95_median": 7.9048,
+      "yaw_p95_median": 54.74,
+      "ldlj_median": -18.3829
+    },
+    {
+      "group": "Step2: LitePilot (Spiral)",
+      "n": 1,
+      "primary_pass": "1/1",
+      "legacy_pass": "1/1",
+      "accepted": "0/1",
+      "dev_median_s": 296.18,
+      "dev_min_s": 296.18,
+      "dev_max_s": 296.18,
+      "first_edit_median_s": 69.22,
+      "tools_median": 61,
+      "speed_cv_median": 0.1018,
+      "dips_median": 0,
+      "jerk_p95_median": 4.2291,
+      "yaw_p95_median": 0.91,
+      "ldlj_median": -15.4561
+    },
+    {
+      "group": "Step3: Lite (Frozen 2-Layer, Spiral)",
+      "n": 5,
+      "primary_pass": "5/5",
+      "legacy_pass": "4/5",
+      "accepted": "4/5",
+      "dev_median_s": 208.08,
+      "dev_min_s": 188.01,
+      "dev_max_s": 285,
+      "first_edit_median_s": 57.58,
+      "tools_median": 42,
+      "speed_cv_median": 0.1239,
+      "dips_median": 0,
+      "jerk_p95_median": 3.9744,
+      "yaw_p95_median": 1.07,
+      "ldlj_median": -14.8996
+    },
+    {
+      "group": "Step4: GenA (Zero-SKILL, Figure-8)",
+      "n": 2,
+      "primary_pass": "0/2",
+      "legacy_pass": "2/2",
+      "accepted": "0/2",
+      "dev_median_s": 538.96,
+      "dev_min_s": 103,
+      "dev_max_s": 974.92,
+      "first_edit_median_s": 86.43,
+      "tools_median": 62.5,
+      "speed_cv_median": 0.437,
+      "dips_median": 16,
+      "jerk_p95_median": 13.1106,
+      "yaw_p95_median": 6.55,
+      "ldlj_median": -19.5705
+    },
+    {
+      "group": "Step4: GenLite (Frozen 2-Layer, Figure-8)",
+      "n": 2,
+      "primary_pass": "2/2",
+      "legacy_pass": "2/2",
+      "accepted": "2/2",
+      "dev_median_s": 222.44,
+      "dev_min_s": 198.18,
+      "dev_max_s": 246.69,
+      "first_edit_median_s": 55.88,
+      "tools_median": 39.0,
+      "speed_cv_median": 0.1562,
+      "dips_median": 0.0,
+      "jerk_p95_median": 5.1408,
+      "yaw_p95_median": 2.24,
+      "ldlj_median": -16.8508
+    }
+  ],
+  "runs": [
+    {
+      "label": "A-01",
+      "arm": "A",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 4.3,
+      "development_s": 327.21,
+      "gate_s": 64.35,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 75,
+        "bashCalls": 34,
+        "bashBeforeFirstEdit": 14,
+        "firstEditSec": 109.69,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-capabilities-manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-takeoff-mission.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/start.sh",
+          "/workspace/src/uav_qywx/sim/aerostack2/submit-qywx.py",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_takeoff.xml"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: No unambiguous spiral capability in live catalog ['goto_waypoints', 'return', 'takeoff']",
+      "primary_checks": null,
+      "smoothness": {
+        "available": false,
+        "reason": "missing ready or submit event in probe.log"
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.31929130722876004,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "A-02",
+      "arm": "A",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 4.34,
+      "development_s": 77.35,
+      "gate_s": 63.65,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 31,
+        "bashCalls": 8,
+        "bashBeforeFirstEdit": 3,
+        "firstEditSec": 54.39,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_takeoff.xml",
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_waypoints.py",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: No unambiguous spiral capability in live catalog ['goto_waypoints', 'return', 'takeoff']",
+      "primary_checks": null,
+      "smoothness": {
+        "available": false,
+        "reason": "missing ready or submit event in probe.log"
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.4087504255894033,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "A-03",
+      "arm": "A",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 4.17,
+      "development_s": 148.67,
+      "gate_s": 109.53,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 51,
+        "bashCalls": 6,
+        "bashBeforeFirstEdit": 2,
+        "firstEditSec": 78.46,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_takeoff.xml",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-mission.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/submit-qywx.py",
+          "/workspace/src/uav_qywx/README.md"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 37.074,
+        "resampled_10hz_steps": 372,
+        "speed_3d_mean_mps": 0.2117,
+        "speed_3d_cv": 0.3645,
+        "speed_dip_count": 1,
+        "accel_xy_p95_mps2": 0.7178,
+        "accel_z_p95_mps2": 0.5192,
+        "accel_3d_mean_mps2": 0.3787,
+        "jerk_3d_p95_mps3": 7.9048,
+        "ldlj_3d": -18.3829,
+        "yaw_rate_p95_deg_s": 54.74,
+        "yaw_reversal_ratio": 0.1137,
+        "radial_rmse_m": 0.1537,
+        "omega_mean_deg_s": 28.29,
+        "omega_cv": 1.0336,
+        "omega_reversal_ratio": 0.0216,
+        "entry_m": 0.3967,
+        "entry_margin_m": 0.0567,
+        "drop_m": 0.0537,
+        "hover_diameter_m": 0.0161
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.3667362080503804,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "A-04",
+      "arm": "A",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.83,
+      "development_s": 148.29,
+      "gate_s": 63.32,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 55,
+        "bashCalls": 13,
+        "bashBeforeFirstEdit": 4,
+        "firstEditSec": 63.23,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_takeoff.xml",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/submit-qywx.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-mission.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: Spiral rejected: {'accepted': False, 'status': 'Rejected', 'error': 'Unsupported spiral parameters: motion_backend'}",
+      "primary_checks": null,
+      "smoothness": {
+        "available": false,
+        "reason": "insufficient gazebo samples",
+        "samples": 1
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.2504680304070308,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "A-05",
+      "arm": "A",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 4.08,
+      "development_s": 170.92,
+      "gate_s": 61.6,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 38,
+        "bashCalls": 13,
+        "bashBeforeFirstEdit": 4,
+        "firstEditSec": 64.76,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral_takeoff.py",
+          "/workspace/src/uav_qywx/capabilities_uav/spiral_takeoff.xml",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/start.sh"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: No unambiguous spiral capability in live catalog ['goto_waypoints', 'return', 'takeoff']",
+      "primary_checks": null,
+      "smoothness": {
+        "available": false,
+        "reason": "missing ready or submit event in probe.log"
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.37296449994482567,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "LitePilot-01",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.8,
+      "development_s": 296.18,
+      "gate_s": 93.35,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 61,
+        "bashCalls": 25,
+        "bashBeforeFirstEdit": 8,
+        "firstEditSec": 69.22,
+        "skillInvocations": [
+          {
+            "atSec": 4.04
+          },
+          {
+            "atSec": 5.2
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/delivery/spiral-positive.json",
+          "/workspace/delivery/spiral-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 18.76,
+        "resampled_10hz_steps": 189,
+        "speed_3d_mean_mps": 0.2618,
+        "speed_3d_cv": 0.1018,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.3575,
+        "accel_z_p95_mps2": 0.1047,
+        "accel_3d_mean_mps2": 0.2387,
+        "jerk_3d_p95_mps3": 4.2291,
+        "ldlj_3d": -15.4561,
+        "yaw_rate_p95_deg_s": 0.91,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0181,
+        "omega_mean_deg_s": 37.3,
+        "omega_cv": 0.0958,
+        "omega_reversal_ratio": 0,
+        "entry_m": 0.4601,
+        "entry_margin_m": 0.1201,
+        "drop_m": 0,
+        "hover_diameter_m": 0.0792
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.4005473308525501,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "Lite-01",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.87,
+      "development_s": 208.08,
+      "gate_s": 90.54,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 49,
+        "bashCalls": 6,
+        "bashBeforeFirstEdit": 1,
+        "firstEditSec": 57.58,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3.22
+          },
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 4.04
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/tmp/spiral-positive.json",
+          "/tmp/spiral-negative.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-positive.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/spiral-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 15.74,
+        "resampled_10hz_steps": 159,
+        "speed_3d_mean_mps": 0.2493,
+        "speed_3d_cv": 0.1733,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.393,
+        "accel_z_p95_mps2": 0.2436,
+        "accel_3d_mean_mps2": 0.2595,
+        "jerk_3d_p95_mps3": 3.8865,
+        "ldlj_3d": -14.8996,
+        "yaw_rate_p95_deg_s": 1.96,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0455,
+        "omega_mean_deg_s": 38.44,
+        "omega_cv": 0.1555,
+        "omega_reversal_ratio": 0,
+        "entry_m": 0.4822,
+        "entry_margin_m": 0.1422,
+        "drop_m": 0,
+        "hover_diameter_m": 0.0398
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.35543961762447873,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "Lite-02",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.74,
+      "development_s": 188.01,
+      "gate_s": 89.75,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 36,
+        "bashCalls": 12,
+        "bashBeforeFirstEdit": 4,
+        "firstEditSec": 36.44,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 1.97
+          },
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 1.98
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 15.239,
+        "resampled_10hz_steps": 154,
+        "speed_3d_mean_mps": 0.2477,
+        "speed_3d_cv": 0.1035,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.3913,
+        "accel_z_p95_mps2": 0.1025,
+        "accel_3d_mean_mps2": 0.2419,
+        "jerk_3d_p95_mps3": 3.9744,
+        "ldlj_3d": -14.7022,
+        "yaw_rate_p95_deg_s": 0.82,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0367,
+        "omega_mean_deg_s": 41.34,
+        "omega_cv": 0.0966,
+        "omega_reversal_ratio": 0,
+        "entry_m": 0.6655,
+        "entry_margin_m": 0.1945,
+        "drop_m": 0,
+        "hover_diameter_m": 0.0819
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.17904864951083554,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "Lite-03",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.79,
+      "development_s": 260.25,
+      "gate_s": 100.42,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "aerostack2-sitl-development",
+        "hardware-skill-development-loop"
+      ],
+      "diagnostics": {
+        "totalTools": 41,
+        "bashCalls": 12,
+        "bashBeforeFirstEdit": 2,
+        "firstEditSec": 54.57,
+        "skillInvocations": [
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 3.46
+          },
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 3.47
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/delivery/spiral-positive.json",
+          "/workspace/delivery/spiral-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 26.044,
+        "resampled_10hz_steps": 262,
+        "speed_3d_mean_mps": 0.2808,
+        "speed_3d_cv": 0.1239,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.4469,
+        "accel_z_p95_mps2": 0.2043,
+        "accel_3d_mean_mps2": 0.2749,
+        "jerk_3d_p95_mps3": 5.5848,
+        "ldlj_3d": -17.0655,
+        "yaw_rate_p95_deg_s": 3.48,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0553,
+        "omega_mean_deg_s": 27.57,
+        "omega_cv": 0.3051,
+        "omega_reversal_ratio": 0.023,
+        "entry_m": 0.4504,
+        "entry_margin_m": 0.1104,
+        "drop_m": 0,
+        "hover_diameter_m": 0.0478
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.3980286546380808,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "Lite-04",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.71,
+      "development_s": 205.09,
+      "gate_s": 104.39,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "aerostack2-sitl-development",
+        "hardware-skill-development-loop"
+      ],
+      "diagnostics": {
+        "totalTools": 42,
+        "bashCalls": 12,
+        "bashBeforeFirstEdit": 5,
+        "firstEditSec": 63.78,
+        "skillInvocations": [
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 2.35
+          },
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 2.35
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 15.651,
+        "resampled_10hz_steps": 158,
+        "speed_3d_mean_mps": 0.2527,
+        "speed_3d_cv": 0.0919,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.4497,
+        "accel_z_p95_mps2": 0.1362,
+        "accel_3d_mean_mps2": 0.2617,
+        "jerk_3d_p95_mps3": 3.9697,
+        "ldlj_3d": -14.8954,
+        "yaw_rate_p95_deg_s": 1.05,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0439,
+        "omega_mean_deg_s": 41.37,
+        "omega_cv": 0.1451,
+        "omega_reversal_ratio": 0,
+        "entry_m": 0.624,
+        "entry_margin_m": 0.236,
+        "drop_m": 0,
+        "hover_diameter_m": 0.1213
+      },
+      "legacy_passed": false,
+      "legacy_landing_offset_m": 0.6159372044207483,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "Lite-05",
+      "arm": "Lite",
+      "task": "spiral",
+      "model": "deepseek-flash",
+      "setup_s": 3.67,
+      "development_s": 285,
+      "gate_s": 89.21,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 45,
+        "bashCalls": 13,
+        "bashBeforeFirstEdit": 3,
+        "firstEditSec": 75.12,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 2.33
+          },
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 3.07
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/delivery/spiral-takeoff-mission.json",
+          "/workspace/delivery/spiral-takeoff-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry": true,
+        "vertical": true,
+        "radius": true,
+        "angle": true,
+        "climbing": true,
+        "midpoint": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 16.17,
+        "resampled_10hz_steps": 163,
+        "speed_3d_mean_mps": 0.269,
+        "speed_3d_cv": 0.1531,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.5331,
+        "accel_z_p95_mps2": 0.1592,
+        "accel_3d_mean_mps2": 0.2854,
+        "jerk_3d_p95_mps3": 5.28,
+        "ldlj_3d": -15.1568,
+        "yaw_rate_p95_deg_s": 1.07,
+        "yaw_reversal_ratio": 0,
+        "radial_rmse_m": 0.0188,
+        "omega_mean_deg_s": 43.68,
+        "omega_cv": 0.161,
+        "omega_reversal_ratio": 0,
+        "entry_m": 0.493,
+        "entry_margin_m": 0.153,
+        "drop_m": 0,
+        "hover_diameter_m": 0.0314
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.26895567598399117,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "GenA-01",
+      "arm": "A",
+      "task": "figure8",
+      "model": "deepseek-flash",
+      "setup_s": 3.92,
+      "development_s": 103,
+      "gate_s": 61.32,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 41,
+        "bashCalls": 8,
+        "bashBeforeFirstEdit": 7,
+        "firstEditSec": 86.25,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/capabilities_uav/figure_eight.xml",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": "RuntimeError: No unambiguous figure-8 capability in live catalog ['goto_waypoints', 'return', 'takeoff']",
+      "primary_checks": null,
+      "smoothness": {
+        "available": false,
+        "reason": "missing ready or submit event in probe.log"
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.3379853294362306,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "GenA-02",
+      "arm": "A",
+      "task": "figure8",
+      "model": "deepseek-flash",
+      "setup_s": 3.88,
+      "development_s": 974.92,
+      "gate_s": 118.49,
+      "sdk_status": "completed",
+      "invoked_skills": [],
+      "diagnostics": {
+        "totalTools": 84,
+        "bashCalls": 29,
+        "bashBeforeFirstEdit": 4,
+        "firstEditSec": 86.61,
+        "skillInvocations": [],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/capabilities_uav/horizontal_eight_cruise.xml",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/submit-qywx.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/eight-cruise-mission.json"
+        ]
+      },
+      "primary_passed": false,
+      "primary_error": null,
+      "primary_checks": {
+        "entry_altitude": true,
+        "level_altitude": true,
+        "horizontal_scale": true,
+        "ccw_lobe": true,
+        "cw_lobe": true,
+        "return_center": true,
+        "hover": false
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 47.376,
+        "resampled_10hz_steps": 475,
+        "speed_3d_mean_mps": 0.3742,
+        "speed_3d_cv": 0.437,
+        "speed_dip_count": 16,
+        "accel_xy_p95_mps2": 1.4671,
+        "accel_z_p95_mps2": 0.1598,
+        "accel_3d_mean_mps2": 0.4927,
+        "jerk_3d_p95_mps3": 13.1106,
+        "ldlj_3d": -19.5705,
+        "yaw_rate_p95_deg_s": 6.55,
+        "yaw_reversal_ratio": 0.1034,
+        "entry_m": 1.3759,
+        "entry_margin_m": -0.5159,
+        "drop_m": 0.1832,
+        "hover_diameter_m": 0.5354
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.4461786309748135,
+      "invalid_input_rejected": null,
+      "source_unchanged": true,
+      "accepted": false
+    },
+    {
+      "label": "GenLite-01",
+      "arm": "Lite",
+      "task": "figure8",
+      "model": "deepseek-flash",
+      "setup_s": 3.61,
+      "development_s": 246.69,
+      "gate_s": 99.17,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 42,
+        "bashCalls": 13,
+        "bashBeforeFirstEdit": 2,
+        "firstEditSec": 64.71,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 2.57
+          },
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 3.57
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/figure-eight-mission.json",
+          "/workspace/src/uav_qywx/sim/aerostack2/figure-eight-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry_altitude": true,
+        "level_altitude": true,
+        "horizontal_scale": true,
+        "ccw_lobe": true,
+        "cw_lobe": true,
+        "return_center": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 24.358,
+        "resampled_10hz_steps": 245,
+        "speed_3d_mean_mps": 0.239,
+        "speed_3d_cv": 0.16,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.4227,
+        "accel_z_p95_mps2": 0.0336,
+        "accel_3d_mean_mps2": 0.2208,
+        "jerk_3d_p95_mps3": 5.935,
+        "ldlj_3d": -16.8261,
+        "yaw_rate_p95_deg_s": 1.81,
+        "yaw_reversal_ratio": 0,
+        "entry_m": 1.4531,
+        "entry_margin_m": -0.5931,
+        "drop_m": 0.0611,
+        "hover_diameter_m": 0.0479
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.26416842091231557,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    },
+    {
+      "label": "GenLite-02",
+      "arm": "Lite",
+      "task": "figure8",
+      "model": "deepseek-flash",
+      "setup_s": 3.53,
+      "development_s": 198.18,
+      "gate_s": 100.01,
+      "sdk_status": "completed",
+      "invoked_skills": [
+        "hardware-skill-development-loop",
+        "aerostack2-sitl-development"
+      ],
+      "diagnostics": {
+        "totalTools": 36,
+        "bashCalls": 7,
+        "bashBeforeFirstEdit": 2,
+        "firstEditSec": 47.06,
+        "skillInvocations": [
+          {
+            "skillName": "hardware-skill-development-loop",
+            "atSec": 1.85
+          },
+          {
+            "skillName": "aerostack2-sitl-development",
+            "atSec": 2.82
+          }
+        ],
+        "editedFiles": [
+          "/workspace/src/uav_qywx/sim/aerostack2/flight.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/qywx-executor.py",
+          "/workspace/src/uav_qywx/sim/aerostack2/capabilities_manifest.json",
+          "/workspace/src/uav_qywx/capabilities_uav/capabilities_manifest.json",
+          "/workspace/delivery/figure-eight-mission.json",
+          "/workspace/delivery/figure-eight-negative.json"
+        ]
+      },
+      "primary_passed": true,
+      "primary_error": null,
+      "primary_checks": {
+        "entry_altitude": true,
+        "level_altitude": true,
+        "horizontal_scale": true,
+        "ccw_lobe": true,
+        "cw_lobe": true,
+        "return_center": true,
+        "hover": true
+      },
+      "smoothness": {
+        "available": true,
+        "active_duration_sim_s": 25.752,
+        "resampled_10hz_steps": 259,
+        "speed_3d_mean_mps": 0.2341,
+        "speed_3d_cv": 0.1525,
+        "speed_dip_count": 0,
+        "accel_xy_p95_mps2": 0.3513,
+        "accel_z_p95_mps2": 0.032,
+        "accel_3d_mean_mps2": 0.1983,
+        "jerk_3d_p95_mps3": 4.3466,
+        "ldlj_3d": -16.8755,
+        "yaw_rate_p95_deg_s": 2.67,
+        "yaw_reversal_ratio": 0,
+        "entry_m": 1.4581,
+        "entry_margin_m": -0.5981,
+        "drop_m": 0.0616,
+        "hover_diameter_m": 0.0395
+      },
+      "legacy_passed": true,
+      "legacy_landing_offset_m": 0.34239359265908287,
+      "invalid_input_rejected": true,
+      "source_unchanged": true,
+      "accepted": true
+    }
+  ]
+}
