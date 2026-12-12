@@ -43,7 +43,7 @@ def main():
     manifest_path = directory / "capabilities_manifest.json"
     schema_path = directory / "params_schema.json"
     profile = Path(".qywx/products/go2w/profiles/gazebo/profile.yaml")
-    plugin = Path("install/test-plugins/libgo2w_crawl.so")
+    plugin = Path("install/bt_plugins/libgo2w_odom_stop.so")
     projection = Path("/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py")
     matrix_bytes = (root / fixture).read_bytes()
     matrix = json.loads(matrix_bytes)

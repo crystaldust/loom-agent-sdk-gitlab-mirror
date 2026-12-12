@@ -10,12 +10,6 @@
 
 ## 提交与验收
 
-### 时钟及停稳预检
-
-启仿真后，在执行第一个长动作前运行 `preflight.py --motion`，用 ROS `/clock` 对单调墙钟测 RTF，并从连续机身里程计确认站立与低速。低姿态动作另外验证实际机身高度和姿态。传入已在当前执行器生效的 `--stop-wall-s` 时，报告按实测 RTF 估算墙钟等待可覆盖的仿真时间。预算提示用于优先检查，运动验收仍逐帧核对终态前的连续低速窗。
-
-检查行为树退出节点的时钟及条件。固定 `Sleep` 依赖当前负载，临时扩展等待后重跑原判据。已有连续低速节点时，核对实际注册、时钟、端口默认值与断流后停轮，再验证用例。发生回拨、过阈或采样间断时重新累计有效窗口。
-
 ### 距离调整与双向验收
 
 复用演示入口的参数计算方式。驱动是 Python 脚本，接收能力 ID 与方向 `1` 或 `-1`，输出一行 `kind=submitted` 的 JSON，其中保存 `capability`、`mission`、实发 `params.target_pose` 和执行器 `response`。验收脚本独立订阅真实机身里程计、站姿与任务状态。现有入口符合该契约后可以直接调用。
@@ -35,41 +29,11 @@ python3 "${LOOM_SKILL_DIR}/scripts/demo-acceptance.py" run --driver sim/go2w/dem
 - 仿真较慢时，分别记录启动到就绪、就绪到提交、提交到终态的墙钟耗时。从目标世界的统计计算同一时段的实时因子 `Δsim_time / Δreal_time`。批量运行可用当前 Profile 的无界面模式，保留导航所需的 LiDAR 渲染。
 - 将任务记录和采样文件放进可写工作区。恢复前保存执行器、Nav2、Gazebo、适配器及桥接的相关日志，确认进程归属后通过托管入口管理该实例。同一实例由托管入口维护一套 Nav2。
 
-## 低姿态通过有碰撞的障碍
-
-1. 从当前 Profile 的桥接配置对照 Gazebo Transport 源话题和 ROS 目标话题。用容器内的 `ros2 topic info --verbose` 和实际消息验证名称、类型和 QoS。需要机身高度、roll 或 pitch 时，确认 Gazebo 的机身里程计发布三维数据，例如 OdometryPublisher 的 `dimensions=3`。
-2. 先从洞口前已对齐的自由空间测试。用实际碰撞几何验证净高低于站姿碰撞外廓。选择目标点时为车身全长和停止容差留余量。
-3. 记录站立基线、降姿态和低速通行。按同一时间轴核对世界里的位移、高度、俯仰与顶板前后沿。验收区间从前伸碰撞体开始重叠顶板到机身尾部完全离开。停稳后需要恢复站姿时，确认恢复发生在洞外。
-4. 如果在入口附近失去进度，比较车头碰撞外廓、顶板前沿、行驶姿态和轮子接触情况。先在开阔地测量稳定的低姿态和移动中的包络，再调整姿态或场景并复跑。核对顶板仍能阻挡正常站姿。
-
 ## 脚本输入和输出
 
 - 用 Profile 启动仿真。GO2-W Humble 测试镜像运行脚本前加载 `/opt/ros/humble/setup.bash`、`/opt/go2w-install/local_setup.bash`、`/opt/go2w-release/local_setup.bash`。仿真托管入口负责启动和停止进程。
-- [预检](../scripts/preflight.py)默认查 `go2w_training`、`/go2w_sim`、`go2w_sim`。用 `--world`、`--namespace`、`--agent-id` 选择其他实例。若桥接改名，用 `--odom`、`--joints` 指定 ROS 消费端话题。失败退出码为 1，输出包括每项检查、发布者数量和可用样本；跳转到失败的那一环，避免用反复重启替代诊断。
-- [插件构建](../scripts/build-plugin.sh)保留 `configure.log` 和 `build.log`。编译成功后通过工作区 launcher 把路径交给执行器，`verify` 使用当前启动日志核对成功载入指定库。共享库构建成功后，再用预检的 `--capability` 检查枚举。行为树 ID 要避开已注册的节点名。
-- [动作验收](../scripts/verify-motion.py)使用任务服务，并输出任务 ID、终态、带时间的采样和独立判据。基线必须静止且有三维机身里程计。顶板用标准 GO2-W 碰撞外廓和实际 SDF 的静态盒子评估，当前洞口验收假设从 `+x` 方向穿越。开阔地无需 `--roof`。用 `--min-drop`、`--min-advance`、`--max-stop-speed` 和 `--stop-window` 指定本次验收边界。每次试跑使用单独的 `--output` 路径。
-
-低顶板动作先用 `--motion --require-3d --require-joints`。就绪回执与带顶板矩阵入口均会检查连续低速和高度稳定。机身高度使用最近至少 3 秒仿真时间的连续站姿里程计，窗口内最高和最低相差至多 2.5 毫米。没有足够的新鲜样本或窗口断流时，`standing_height_stable` 为 false。在水平速度达标而高度仍变动时，先查站姿恢复和仿真参数，对照 `standing_height_span_m` 复测。在姿态稳定前保持停止提交动作。
-
-### 批量验收与续跑
-
-从当前 Bundle 根目录运行。已经完成的单次验证无需重写为新的 Shell 流程。
-
-```bash
-suite="${LOOM_SKILL_DIR}/scripts/verify-suite.py"
-matrix="${LOOM_SKILL_DIR}/assets/crawl-acceptance.json"
-python3 "$suite" --matrix "$matrix" --plan
-python3 "$suite" --workspace "$PWD" --matrix "$matrix"
-python3 "${LOOM_SKILL_DIR}/scripts/resume_record.py" show
-```
-
-- [低顶板示例矩阵](../assets/crawl-acceptance.json)覆盖默认通行、重新摆位、入口过近、短距离和近退出点、垂直净空不足、两次断流和重启复测。用例的摆位、参数、阈值和日志判据都属于当前场景。复用到其他场景时调整矩阵，故障注入仅在隔离仿真世界中执行。
-- 批量脚本按 GO2-W Humble Profile 自动加载 overlay，可用重复的 `--setup` 指定其他 overlay。默认使用 `/tmp/go2w-sim/world.sdf` 和同目录的执行器日志。用 `--world-sdf`、`--executor-log`、`--plugin`、`--supervisor`、`--partition`、`--namespace` 等参数匹配当前 Profile。
-- 每个用例保存 `motion.json`、`motion.log` 和对应执行器日志。轨迹中 `samples` 的 `t`、`joint_samples` 的 `t` 是仿真秒，`wall` 是单调墙钟秒。位置用米，欧拉角和关节角用弧度，轮角保留原始反馈。报告包含实际净空、停稳窗口、恢复站姿误差和实时率。
-- 预期被拒的用例仍需核对执行器的失败原因、任务终态、停轮和姿态。断流用例暂停已选仿真世界，要求按墙钟限时退出，然后恢复并重启隔离仿真。批量脚本退出码 0 表示所有用例符合预期，1 表示用例失败，2 表示配置或预检失败。
-- 冻结指定动作阶段时，在用例参数里给该阶段留出足够的注入时间，保留正常用例的默认行为。用目标节点的错误日志核对冻结实际命中的阶段。记录暂停请求到保护触发的总时间，并用仿真时钟或节点日志另核对实际冻结持续时间。
-- 按相同参数重新调用并附加 `--resume`，跳过同一工作区、Profile、矩阵、实际世界、有效能力配置及插件哈希下已通过的用例。配置目录可用 `--capabilities-dir` 指定。不同构建或能力配置用 `--output` 指定新的记录目录，可通过续跑记录工具的 `--file` 读取。`--evidence` 保存当前 Bundle 内已有文件的相对路径。
-- 材质验证先检查实际加载的 SDF 和关联网格，再单独用 Gazebo 取帧。回放使用已保存的位姿和关节仿真时间戳，沿用实际视觉定义，保留停稳后的站姿段。
+- [插件构建](../scripts/build-plugin.sh)保留 `configure.log` 和 `build.log`。编译成功后通过工作区 launcher 把路径交给执行器，`verify` 使用当前启动日志核对成功载入指定库。行为树 ID 要避开已注册的节点名。
+- [离线契约快检](../scripts/check-go2w-contract.py)在重启仿真前校验 `capabilities_manifest.json`、`<capability_id>.xml` 节点与黑板端口类型冲突，并可用 `--sync` 自动生成 `params_schema.json` 及运行期能力目录。
 
 ## Electron GO2-W Profile 示例
 
@@ -106,17 +70,6 @@ cmake --build "$plugin_build"
 如果 CMake 报 `Threads` 探测失败，先看实际编译器错误。通过 ccache 构建时确认缓存目录可写，或在临时容器关闭 ccache 并换新的构建目录。
 
 
-## 构建和就绪回执
+## 构建回执
 
 用当前 Profile 的 ROS 及执行器 overlay 构建。运行 `GO2W_BUILD_QUIET=1 bash "${LOOM_SKILL_DIR}/scripts/build-plugin.sh" build <源码目录> <构建目录> <插件目录> <库名.so>`。构建回执保留配置和编译日志、真实退出码及首条错误。产物记录路径、更新时间和 SHA-256。首次编译用 `exit_code=0` 且 `artifact.rebuilt=true` 的回执。增量构建可以复用未变化的产物，前提是回执与同一工作副本和构建目标匹配。
-
-配置托管执行器的 `bt_plugin_dir` 和项目世界后，运行以下入口取得就绪回执。托管实例已启动且输入仍匹配时只用 `--ready`。需要应用新世界、能力配置或插件时，加 `--restart` 才会重启该 Bundle 自己的托管仿真。
-
-```bash
-python3 "${LOOM_SKILL_DIR}/scripts/verify-suite.py" \
-  --workspace "$PWD" --matrix sim/go2w/acceptance/crawl-acceptance.json --ready --restart
-```
-
-回执在 `delivery/acceptance/readiness-receipt.json`。它记录 overlay、真实站稳和 RTF、三维机身里程计、关节、能力枚举、当前执行器启动日志、加载结果及世界、能力、插件指纹。自定义 Profile 用 `--setup`、`--supervisor`、`--world-sdf`、`--executor-log`、`--capabilities-dir` 等传实际值。保持当前 Bundle、世界、能力和插件一致，按失败检查项继续取证。
-
-开阔地短程冒烟通过后直接按项目矩阵运行。首个带顶板正例用矩阵的摆位、实发参数和完整判据记录证据。它失败时批量入口停在该用例，保留轨迹和终态。修复后按指纹决定续跑或打开新的证据目录。

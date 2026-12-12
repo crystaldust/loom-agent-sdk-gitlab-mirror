@@ -19,7 +19,7 @@ bash sim/go2w/acceptance/run-stand-probe.sh summary
 
 配置型新增能力可查看 `src/agent_bt_manager/capabilities/` 的行为树、`capabilities_manifest.json` 和 `params_schema.json`。参数投影源在镜像的 `/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py`。查阅现有能力与注册节点只取和需求有关的条目，原生变更再按当前 Profile 构建。
 
-对当前目标镜像，`ApproachGoals` 在 `/opt/go2w-source/src/agent_bt_manager/src/bt_register.cpp` 注册，`WaitForOdomStop` 在 `src/crawl_plugin/crawl_bt_nodes.cpp` 注册。优先用活动执行器枚举、配置镜像哈希和冒烟验证加载路径。只有入口或插件不同，或活动执行器未加载能力时，再查具体注册点或 overlay。
+对当前目标镜像，`ApproachGoals` 在 `/opt/go2w-source/src/agent_bt_manager/src/bt_register.cpp` 注册，`WaitForOdomStop` 由本 SKILL 的 `assets/odom-stop-plugin/wait_for_odom_stop.cpp` 提供。优先用活动执行器枚举、配置镜像哈希和冒烟验证加载路径。只有入口或插件不同，或活动执行器未加载能力时，再查具体注册点或 overlay。
 
 对于已对齐、保持原朝向的站立前探，`ApproachGoals` 可以用 `align_first` 处理起步对齐，位置到点使用 `align_goal_yaw=false`。任务退出前用现有的 `WaitForOdomStop` 观察连续低速并维持零速，保留矩阵给出的停稳参数。上一轮启用到点航向对齐时，虽然任务返回成功，重复偏航仍多次超过 0.05 rad。保留第一次失败及其报告。验收复测先解释现场和输入变化。
 

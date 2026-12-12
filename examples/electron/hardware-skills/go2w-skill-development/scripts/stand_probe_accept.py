@@ -31,7 +31,7 @@ from sim_support import gz_service, sample_pose, wait_for
 
 DELIVERY = Path("delivery/module-development")
 SOURCE = Path("src/agent_bt_manager/capabilities")
-PLUGIN = Path("install/test-plugins/libgo2w_crawl.so")
+PLUGIN = Path("install/bt_plugins/libgo2w_odom_stop.so")
 PROFILE = Path(".qywx/products/go2w/profiles/gazebo/profile.yaml")
 PROJECTION = "/opt/go2w-source/src/agent_capability_studio/agent_capability_studio/designer/param_rules.py"
 CONTROLLER = "/opt/loom-desktop/go2w-sim.py"

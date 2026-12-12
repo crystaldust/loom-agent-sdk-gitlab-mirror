@@ -179,45 +179,6 @@ class BuildAndReadyReceiptTest(unittest.TestCase):
             self.assertTrue(artifact["rebuilt"])
             self.assertEqual(len(artifact["sha256"]), 64)
 
-    def test_ready_mode_emits_receipt_for_mismatched_executor(self):
-        spec = importlib.util.spec_from_file_location("go2w_verify_suite", Path(sys.path[0]) / "verify-suite.py")
-        suite = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(suite)
-        with tempfile.TemporaryDirectory() as test_dir:
-            root = Path(test_dir)
-            options = suite.argparse.Namespace(setup=None, partition="test", restart=False,
-                                               executor_log=str(root / "executor.log"), capabilities_dir=str(root / "new"))
-            (root / "executor.log").write_text("Agent executor ready. capabilities_dir=/old\n")
-            with patch.object(suite, "overlay_environment", return_value={}), patch.object(suite, "preflight"), patch("builtins.print"):
-                self.assertEqual(suite.ready_receipt(options, {"capability": "trial"}, root, root), 1)
-            record = json.loads((root / "readiness-receipt.json").read_text())
-            self.assertFalse(record["ready"])
-            self.assertIn("capabilities directory differs", record["error"])
-            self.assertFalse((root / "progress.json").exists())
-
-
-class MotionSummaryTest(unittest.TestCase):
-    def test_diagnostics_end_at_terminal_and_do_not_merge_over_sample_gap(self):
-        script = Path(sys.path[0]) / "motion-summary.py"
-        with tempfile.TemporaryDirectory() as test_dir:
-            trace_file = Path(test_dir) / "motion.json"
-            samples = [
-                {**sample(t), "z": .24 if z_low else .40, "speed": 0., "wall": 20 + t}
-                for t, z_low in ((1, False), (1.1, True), (1.25, True), (1.6, True),
-                                 (1.75, True), (1.94, True), (2.1, True), (2.25, True))
-            ]
-            trace_file.write_text(json.dumps({
-                "samples": samples, "states": [{"sim": 1, "wall": 21}],
-                "terminal": {"sim": 1.75, "wall": 21.75, "status": "Failed"},
-            }))
-            result = subprocess.check_output([sys.executable, "-B", str(script), str(trace_file)], text=True)
-            report = json.loads(result)
-            self.assertEqual(report["low"]["first_height_match_sim"], 1.1)
-            self.assertEqual(report["timing"]["gaps"], 1)
-            self.assertFalse(report["low"]["hold_reached"])
-            self.assertEqual(report["low"]["longest_stable_window"]["end_sim"], 1.25)
-            self.assertFalse(report["standing_after_low"]["hold_reached"])
-
 
 class OfflineGo2wContractCheckerTest(unittest.TestCase):
     def setUp(self):
