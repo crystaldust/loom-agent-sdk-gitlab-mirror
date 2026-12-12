@@ -3,6 +3,11 @@
 # without killing container PID 1 (/bin/sleep).
 set -euo pipefail
 
+# Container Bash tool sandboxes use a read-only HOME; ensure writable HOME=/tmp for gz sim FileLogger
+if [[ -z "${HOME:-}" || ! -w "${HOME:-}" ]]; then
+  export HOME="/tmp"
+fi
+
 mode="${1:-status}"
 bundle="${QYWX_WORKSPACE:-/bundle}"
 entry="$bundle/sim/go2w/in_container.sh"
