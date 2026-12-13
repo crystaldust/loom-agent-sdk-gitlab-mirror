@@ -21,7 +21,7 @@ stop_sim() {
     [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
     local cmd
     cmd="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)"
-    if [[ "$cmd" == *"sim/go2w/in_container.sh"* || "$cmd" == *"gz sim"* || "$cmd" == *"parameter_bridge"* || "$cmd" == *"sim/go2w/transport.py"* || "$cmd" == *"agent_executor"* || "$cmd" == *"nav2.launch.py"* || "$cmd" == *"bt_navigator"* || "$cmd" == *"controller_server"* || "$cmd" == *"planner_server"* ]]; then
+    if [[ "$cmd" == *"sim/go2w/in_container.sh"* || "$cmd" == *"gz sim"* || "$cmd" == *"parameter_bridge"* || "$cmd" == *"sim/go2w/transport.py"* || "$cmd" == *"agent_executor"* || "$cmd" == *"nav2.launch.py"* || "$cmd" == *"bt_navigator"* || "$cmd" == *"controller_server"* || "$cmd" == *"planner_server"* || "$cmd" == *"behavior_server"* || "$cmd" == *"smoother_server"* || "$cmd" == *"waypoint_follower"* || "$cmd" == *"velocity_smoother"* || "$cmd" == *"lifecycle_manager"* ]]; then
       pids+=("$pid")
     fi
   done
@@ -43,12 +43,14 @@ start_sim() {
   rm -f "$log" /tmp/go2w-sim/*.log
   setsid bash "$entry" >"$log" 2>&1 < /dev/null &
   local owner=$!
-  for _ in $(seq 1 45); do
+  for _ in $(seq 1 65); do
     if ! kill -0 "$owner" 2>/dev/null; then
       tail -n 30 "$log" >&2 || true
       exit 1
     fi
-    if grep -q "GO2-W Gazebo started" "$log" 2>/dev/null && grep -q "Agent executor ready" /tmp/go2w-sim/executor.log 2>/dev/null; then
+    if grep -q "GO2-W Gazebo started" "$log" 2>/dev/null \
+       && grep -q "Agent executor ready" /tmp/go2w-sim/executor.log 2>/dev/null \
+       && grep -q "Managed nodes are active" /tmp/go2w-sim/nav2.log 2>/dev/null; then
       echo "GO2-W simulation ready (owner_pid=$owner)"
       return 0
     fi
