@@ -158,6 +158,18 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
             throw new Error('Workflow contains overlapping nodes');
           }
         }));
+        const startRect = rectangles.get('start');
+        const endRect = rectangles.get('end');
+        const isVertical = findButton(modal, '纵向布局')?.getAttribute('aria-pressed') === 'true';
+        if (!startRect || !endRect) throw new Error('Workflow is missing start or end node');
+        for (const [id, rect] of rectangles) {
+          if (id === 'start' || id === 'end') continue;
+          const startFirst = isVertical ? startRect.bottom < rect.top : startRect.right < rect.left;
+          const endLast = isVertical ? endRect.top > rect.bottom : endRect.left > rect.right;
+          if (!startFirst || !endLast) {
+            throw new Error('Workflow start/end extremal position violated for ' + id + ' (vertical=' + isVertical + ')');
+          }
+        }
         for (const path of graphEdges()) {
           const edge = workflow.edges.find(candidate => candidate.id === path.id);
           if (!edge) throw new Error('Missing routed edge identity');
@@ -312,6 +324,75 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
         && node.querySelector('[data-kind="task"]') && node.textContent.includes('完成处置-' + id)))) {
         throw new Error('Shared end lost a branch closing step');
       }
+
+      // 含空地并行分发、汇合及下一区域回跳循环且输入节点顺序倒置的流程图：
+      // 1) 纵向须开始在最上、结束在最下，横向须开始在最左、结束在最右；
+      // 2) 并行分支 uav-patrol 与 ugv-patrol 保持在汇合节点 merge 之前；
+      // 3) merge 入端口箭头间距充足不重叠，且 merge -> result 单主干连线保持笔直无微小 Z 字折角。
+      const cyclicDesign = {
+        ...firstDesign,
+        workflow: {
+          viewport: { x: 0, y: 0, zoom: 1 },
+          nodes: [
+            { id: 'end', position: { x: 0, y: 0 }, data: { kind: 'end', label: '流程结束' } },
+            { id: 'dispatch-next', position: { x: 0, y: 0 }, data: { kind: 'task', label: '安排空地两路前往下一区域' } },
+            { id: 'next-check', position: { x: 0, y: 0 }, data: { kind: 'decision', label: '是否还有待巡检区域' } },
+            { id: 'record', position: { x: 0, y: 0 }, data: { kind: 'task', label: '归档巡检记录' } },
+            { id: 'review', position: { x: 0, y: 0 }, data: { kind: 'task', label: '值班员人工复核' } },
+            { id: 'result', position: { x: 0, y: 0 }, data: { kind: 'decision', label: '两路是否均完成巡查' } },
+            { id: 'merge', position: { x: 0, y: 0 }, data: { kind: 'task', label: '等待两路巡查结果并合并' } },
+            { id: 'ugv-patrol', position: { x: 0, y: 0 }, data: { kind: 'task', label: '无人狗沿路线巡查' } },
+            { id: 'uav-patrol', position: { x: 0, y: 0 }, data: { kind: 'task', label: '无人机按航线巡查' } },
+            { id: 'dispatch', position: { x: 0, y: 0 }, data: { kind: 'task', label: '启动空地联合巡查' } },
+            { id: 'start', position: { x: 0, y: 0 }, data: { kind: 'start', label: '开始巡检' } },
+          ],
+          edges: [
+            { id: 'e1', source: 'start', target: 'dispatch' },
+            { id: 'e2a', source: 'dispatch', target: 'uav-patrol', label: '派出无人机' },
+            { id: 'e2b', source: 'dispatch', target: 'ugv-patrol', label: '派出无人狗' },
+            { id: 'e3a', source: 'uav-patrol', target: 'merge', label: '无人机结果' },
+            { id: 'e3b', source: 'ugv-patrol', target: 'merge', label: '无人狗结果' },
+            { id: 'e4', source: 'merge', target: 'result', label: '两路结果已汇总' },
+            { id: 'e5', source: 'result', target: 'record', label: '正常' },
+            { id: 'e6', source: 'result', target: 'review', label: '疑似异常' },
+            { id: 'e7', source: 'review', target: 'record' },
+            { id: 'e8', source: 'record', target: 'next-check' },
+            { id: 'e9', source: 'next-check', target: 'dispatch-next', label: '还有下一区域' },
+            { id: 'e10', source: 'next-check', target: 'end', label: '全部完成' },
+            { id: 'e11a', source: 'dispatch-next', target: 'uav-patrol' },
+            { id: 'e11b', source: 'dispatch-next', target: 'ugv-patrol' },
+          ],
+        },
+      };
+      findButton(window.appDiagram.resultCard(cyclicDesign), '查看流程图').click();
+      await waitFor(() => graphNodes().length === 11 && graphEdges().length === 14, 'cyclic workflow vertical layout');
+      for (const mode of ['纵向布局', '横向布局']) {
+        findButton(modal, mode).click();
+        await waitFor(() => findButton(modal, mode)?.getAttribute('aria-pressed') === 'true'
+          && graphNodes().length === 11 && graphEdges().length === 14, 'cyclic workflow ' + mode);
+        const rects = new Map(graphNodes().map(el => [el.dataset.id, el.getBoundingClientRect()]));
+        const s = rects.get('start');
+        const e = rects.get('end');
+        const mergeRect = rects.get('merge');
+        const uavRect = rects.get('uav-patrol');
+        const ugvRect = rects.get('ugv-patrol');
+        const vert = mode === '纵向布局';
+        for (const [id, r] of rects) {
+          if (id === 'start' || id === 'end') continue;
+          if ((vert ? !(s.bottom < r.top && e.top > r.bottom) : !(s.right < r.left && e.left > r.right))) {
+            throw new Error('Cyclic workflow start/end extremal constraint failed in ' + mode + ' for ' + id);
+          }
+        }
+        if (vert ? !(uavRect.bottom < mergeRect.top && ugvRect.bottom < mergeRect.top)
+          : !(uavRect.right < mergeRect.left && ugvRect.right < mergeRect.left)) {
+          throw new Error('Parallel patrol branches were torn past merge node in ' + mode);
+        }
+        const mergeTrunkD = graphEdges().find(p => p.id === 'e4')?.getAttribute('d') ?? '';
+        if (/ Q/.test(mergeTrunkD) || (mergeTrunkD.match(/ L/g) ?? []).length !== 1) {
+          throw new Error('Expected straight micro-jog-free trunk edge e4 in ' + mode + ', got: ' + mergeTrunkD);
+        }
+      }
+
       node('closeDiagramBtn').click();
       if (modal.open) throw new Error('Design dialog did not close');
 

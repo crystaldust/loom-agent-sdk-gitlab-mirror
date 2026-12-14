@@ -25,7 +25,7 @@ type SemanticGraph = {
   nodes: (SemanticNodeData & { id: string })[]
   edges: AppDesign['workflow']['edges']
 }
-type DiagramNode = Node<SemanticNodeData & { direction: Direction }, 'diagram'>
+type DiagramNode = Node<SemanticNodeData & { direction: Direction; showModule?: boolean }, 'diagram'>
 type ModuleFrame = Node<{ label: string }, 'module'>
 type DiagramData = { spec: AppDesign; skillRestrictions: DiagramSkillRestrictions }
 type RoutedEdge = Edge<{ path: string; labelX?: number; labelY?: number }, 'routed'>
@@ -38,14 +38,25 @@ const kindLabels: Record<DiagramKind, string> = {
   business: '业务能力', composite: '组合能力', basic: '基础能力',
 }
 const elk = new ELK()
-const moduleFrameStyle: CSSProperties = {
-  boxSizing: 'border-box', border: '1px solid #a9bdd2', borderRadius: 12, background: '#edf4fb',
-  color: '#243d57', font: '650 14px/20px system-ui, sans-serif', padding: '9px 14px',
+const namedModuleFrameStyle: CSSProperties = {
+  boxSizing: 'border-box', border: '1.5px solid #93c5fd', borderRadius: 14,
+  background: '#edf4fb',
+  boxShadow: '0 2px 10px rgba(15, 23, 42, 0.04)',
+  color: '#1e3a8a', font: '650 13.5px/20px system-ui, -apple-system, sans-serif', padding: '10px 16px',
   textAlign: 'left', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', pointerEvents: 'none',
 }
+const unnamedModuleFrameStyle: CSSProperties = {
+  ...namedModuleFrameStyle,
+  border: '1px dashed #cbd5e1',
+  background: 'rgba(248, 250, 252, 0.65)',
+  boxShadow: 'none',
+}
 
-function kindCaption(data: SemanticNodeData): string {
-  return data.capabilityGap ? `${kindLabels[data.kind]} · 能力缺失` : kindLabels[data.kind]
+function kindCaption(data: SemanticNodeData, showModule = false): string {
+  const parts = [kindLabels[data.kind]]
+  if (showModule && data.module) parts.push(data.module)
+  if (data.capabilityGap) parts.push('能力缺失')
+  return parts.join(' · ')
 }
 
 function DiagramNodeView({ data }: NodeProps<DiagramNode>) {
@@ -54,19 +65,22 @@ function DiagramNodeView({ data }: NodeProps<DiagramNode>) {
     <div className="diagram-node" data-kind={data.kind} data-status={data.restriction}
       title={data.capabilityGap}>
       <Handle id="in" type="target" position={vertical ? Position.Top : Position.Left} />
-      <div className="diagram-node-kind">{kindCaption(data)}</div>
-      <div>{data.label}</div>
+      <div className="diagram-node-kind">{kindCaption(data, data.showModule)}</div>
+      <div className="diagram-node-label">{data.label}</div>
       <Handle id="out" type="source" position={vertical ? Position.Bottom : Position.Right} />
     </div>
   )
 }
 
-function RoutedEdgeView({ id, data, label, markerEnd, style, labelStyle, labelBgStyle, labelBgPadding }: EdgeProps<RoutedEdge>) {
+function RoutedEdgeView({
+  id, data, label, markerEnd, style, labelStyle, labelBgStyle, labelBgPadding, labelBgBorderRadius,
+}: EdgeProps<RoutedEdge>) {
   if (!data) return null
   return (
     <BaseEdge id={id} path={data.path} label={label} markerEnd={markerEnd}
       labelX={data.labelX} labelY={data.labelY} labelShowBg style={style}
-      labelStyle={labelStyle} labelBgStyle={labelBgStyle} labelBgPadding={labelBgPadding}
+      labelStyle={labelStyle} labelBgStyle={labelBgStyle}
+      labelBgPadding={labelBgPadding} labelBgBorderRadius={labelBgBorderRadius}
     />
   )
 }
@@ -82,9 +96,9 @@ function workflowGraph(
   workflow: AppDesign['workflow'], gaps: ReadonlyMap<string, string>,
 ): SemanticGraph {
   return {
-    nodes: workflow.nodes.map(({ id, data: { label, kind, skillIds } }) => {
+    nodes: workflow.nodes.map(({ id, data: { label, kind, skillIds, module } }) => {
       const capabilityGap = firstCapabilityGap(gaps, skillIds)
-      return { id, label: capabilityLabel(label), kind, restriction: capabilityGap ? 'missing' : undefined, capabilityGap }
+      return { id, label: capabilityLabel(label), kind, restriction: capabilityGap ? 'missing' : undefined, capabilityGap, module }
     }),
     edges: workflow.edges,
   }
@@ -114,8 +128,61 @@ function groupByModule(nodes: SemanticGraph['nodes']): Map<string, SemanticGraph
   return groups
 }
 
+/**
+ * 基于从 start 出发的最短 BFS 距离配合 Kahn 拓扑剥离排列流程节点（end 置底）：
+ * - 并行分支（如同时派出的无人机与地面车）具有相同 BFS 距离，保持同层并排，不被深度优先遍历拆散；
+ * - 无环菱形汇合按真实拓扑先后排列，不误反转正向边；
+ * - 遇到循环时仅在距 start 最近的环入口节点处破环，配合 MODEL_ORDER 只把真实回边向上/向左回指。
+ */
+function orderWorkflowNodeIds(graph: SemanticGraph): string[] {
+  const start = graph.nodes.find(node => node.kind === 'start')
+  const end = graph.nodes.find(node => node.kind === 'end')
+  if (!start) return graph.nodes.map(node => node.id)
+  const outgoing = new Map<string, string[]>(graph.nodes.map(node => [node.id, []]))
+  for (const edge of graph.edges) {
+    outgoing.get(edge.source)?.push(edge.target)
+  }
+
+  const bfsDist = new Map<string, number>([[start.id, 0]])
+  const queue = [start.id]
+  for (const id of queue) {
+    const dist = bfsDist.get(id)!
+    for (const target of outgoing.get(id) ?? []) {
+      if (!bfsDist.has(target)) {
+        bfsDist.set(target, dist + 1)
+        queue.push(target)
+      }
+    }
+  }
+
+  const active = new Set(graph.nodes.map(node => node.id).filter(id => id !== end?.id))
+  const ordered: string[] = []
+  while (active.size > 0) {
+    const indegree = new Map<string, number>([...active].map(id => [id, 0]))
+    for (const id of active) {
+      for (const target of outgoing.get(id) ?? []) {
+        if (target !== id && active.has(target)) {
+          indegree.set(target, (indegree.get(target) ?? 0) + 1)
+        }
+      }
+    }
+    let ready = [...active].filter(id => indegree.get(id) === 0)
+    if (ready.length === 0) {
+      const minDist = Math.min(...[...active].map(id => bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER))
+      ready = [...active].filter(id => (bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER) === minDist)
+    }
+    ready.sort((a, b) => (bfsDist.get(a) ?? Number.MAX_SAFE_INTEGER) - (bfsDist.get(b) ?? Number.MAX_SAFE_INTEGER))
+    for (const id of ready) {
+      active.delete(id)
+      ordered.push(id)
+    }
+  }
+  if (end) ordered.push(end.id)
+  return ordered
+}
+
 // Measure with the same DOM classes used in the graph, including label wrapping.
-function measureGraph(graph: SemanticGraph) {
+function measureGraph(graph: SemanticGraph, showModule: boolean) {
   const measure = document.createElement('div')
   measure.className = 'diagram-measure'
   const nodeElements = graph.nodes.map(node => {
@@ -125,8 +192,9 @@ function measureGraph(graph: SemanticGraph) {
     if (node.restriction) element.dataset.status = node.restriction
     const kind = document.createElement('div')
     kind.className = 'diagram-node-kind'
-    kind.textContent = kindCaption(node)
+    kind.textContent = kindCaption(node, showModule)
     const label = document.createElement('div')
+    label.className = 'diagram-node-label'
     label.textContent = node.label
     element.append(kind, label)
     measure.append(element)
@@ -149,7 +217,8 @@ function measureGraph(graph: SemanticGraph) {
         return { backgroundColor, border, borderRadius, color, fontFamily, fontSize, fontWeight, lineHeight, padding }
       }),
       labels: edgeElements.map(element => element && {
-        text: element.textContent ?? '', width: element.offsetWidth + 12, height: element.offsetHeight + 6,
+        text: element.textContent ?? '', width: element.offsetWidth + 16, height: element.offsetHeight + 8,
+        layoutOptions: { 'elk.edgeLabels.inline': 'true' },
       }),
     }
   } finally {
@@ -157,36 +226,260 @@ function measureGraph(graph: SemanticGraph) {
   }
 }
 
+function formatCoord(value: number): number {
+  return Math.round(value * 10) / 10
+}
+
 function routePath(sections: NonNullable<ElkExtendedEdge['sections']>): string {
-  return sections.map(({ startPoint, bendPoints, endPoint }) =>
-    [startPoint, ...(bendPoints ?? []), endPoint].map(({ x, y }, index) =>
-      `${index === 0 ? 'M' : 'L'}${x},${y}`).join(' ')).join(' ')
+  return sections.map(({ startPoint, bendPoints, endPoint }) => {
+    const raw = [startPoint, ...(bendPoints ?? []), endPoint]
+    const points = raw.filter((pt, idx) => idx === 0 || Math.hypot(pt.x - raw[idx - 1].x, pt.y - raw[idx - 1].y) >= 0.5)
+    if (points.length === 1) return `M${formatCoord(points[0].x)},${formatCoord(points[0].y)} L${formatCoord(points[0].x)},${formatCoord(points[0].y)}`
+    if (points.length === 2) {
+      return `M${formatCoord(points[0].x)},${formatCoord(points[0].y)} L${formatCoord(points[1].x)},${formatCoord(points[1].y)}`
+    }
+    const commands = [`M${formatCoord(points[0].x)},${formatCoord(points[0].y)}`]
+    for (let i = 1; i < points.length - 1; i++) {
+      const prev = points[i - 1]
+      const curr = points[i]
+      const next = points[i + 1]
+      const dx1 = curr.x - prev.x
+      const dy1 = curr.y - prev.y
+      const len1 = Math.hypot(dx1, dy1)
+      const dx2 = next.x - curr.x
+      const dy2 = next.y - curr.y
+      const len2 = Math.hypot(dx2, dy2)
+      const radius = Math.min(8, len1 * 0.4, len2 * 0.4)
+      const cross = Math.abs(dx1 * dy2 - dy1 * dx2)
+      if (radius < 1.5 || cross < 1e-2) {
+        commands.push(`L${formatCoord(curr.x)},${formatCoord(curr.y)}`)
+      } else {
+        const enterX = formatCoord(curr.x - (dx1 / len1) * radius)
+        const enterY = formatCoord(curr.y - (dy1 / len1) * radius)
+        const exitX = formatCoord(curr.x + (dx2 / len2) * radius)
+        const exitY = formatCoord(curr.y + (dy2 / len2) * radius)
+        commands.push(`L${enterX},${enterY} Q${formatCoord(curr.x)},${formatCoord(curr.y)} ${exitX},${exitY}`)
+      }
+    }
+    const last = points[points.length - 1]
+    commands.push(`L${formatCoord(last.x)},${formatCoord(last.y)}`)
+    return commands.join(' ')
+  }).join(' ')
+}
+
+/**
+ * 消除正交布局中上下/左右本已对齐的相邻节点之间因多端口偏移产生的微小 Z 字小折角（如 5~30px 横跳），
+ * 在不越出两端节点圆角安全区、不与同侧兄弟箭头碰撞且走廊无遮挡时拉直为单一直线并居中标签。
+ */
+function straightenWorkflowMicroJogs(
+  graph: SemanticGraph,
+  positioned: ReadonlyMap<string, { placed: ElkNode; parentId?: string }>,
+  routed: ReadonlyMap<string, ElkExtendedEdge>,
+  vertical: boolean,
+): void {
+  type Box = { x: number; y: number; width: number; height: number; kind: DiagramKind; inDeg: number; outDeg: number }
+  const inCount = new Map<string, number>()
+  const outCount = new Map<string, number>()
+  for (const edge of graph.edges) {
+    outCount.set(edge.source, (outCount.get(edge.source) ?? 0) + 1)
+    inCount.set(edge.target, (inCount.get(edge.target) ?? 0) + 1)
+  }
+  const boxes = new Map<string, Box>()
+  for (const node of graph.nodes) {
+    const placed = positioned.get(`node:${node.id}`)?.placed
+    if (placed?.x === undefined || placed.y === undefined || !placed.width || !placed.height) return
+    boxes.set(node.id, {
+      x: placed.x, y: placed.y, width: placed.width, height: placed.height, kind: node.kind,
+      inDeg: inCount.get(node.id) ?? 0, outDeg: outCount.get(node.id) ?? 0,
+    })
+  }
+
+  const outPortPos = new Map<string, Map<string, number>>()
+  const inPortPos = new Map<string, Map<string, number>>()
+  for (const edge of graph.edges) {
+    const sec = routed.get(`edge:${edge.id}`)?.sections?.[0]
+    if (!sec) continue
+    if (!outPortPos.has(edge.source)) outPortPos.set(edge.source, new Map())
+    if (!inPortPos.has(edge.target)) inPortPos.set(edge.target, new Map())
+    outPortPos.get(edge.source)!.set(edge.id, vertical ? sec.startPoint.x : sec.startPoint.y)
+    inPortPos.get(edge.target)!.set(edge.id, vertical ? sec.endPoint.x : sec.endPoint.y)
+  }
+
+  const maxJog = vertical ? 34 : 20
+  const minSiblingGap = vertical ? 20 : 14
+
+  for (const edge of graph.edges) {
+    const placedEdge = routed.get(`edge:${edge.id}`)
+    const sec = placedEdge?.sections?.length === 1 ? placedEdge.sections[0] : undefined
+    if (!sec || (sec.bendPoints?.length ?? 0) !== 2) continue
+
+    const sCoord = vertical ? sec.startPoint.x : sec.startPoint.y
+    const tCoord = vertical ? sec.endPoint.x : sec.endPoint.y
+    const sMain = vertical ? sec.startPoint.y : sec.startPoint.x
+    const tMain = vertical ? sec.endPoint.y : sec.endPoint.x
+    const delta = Math.abs(sCoord - tCoord)
+    if (tMain <= sMain + 4 || delta < 0.5 || delta > maxJog) continue
+
+    const src = boxes.get(edge.source)!
+    const tgt = boxes.get(edge.target)!
+    const srcMargin = vertical ? (src.kind === 'start' || src.kind === 'end' ? 24 : 18) : 13
+    const tgtMargin = vertical ? (tgt.kind === 'start' || tgt.kind === 'end' ? 24 : 18) : 13
+    const srcStart = vertical ? src.x : src.y
+    const srcSpan = vertical ? src.width : src.height
+    const tgtStart = vertical ? tgt.x : tgt.y
+    const tgtSpan = vertical ? tgt.width : tgt.height
+    const low = Math.max(srcStart + srcMargin, tgtStart + tgtMargin)
+    const high = Math.min(srcStart + srcSpan - srcMargin, tgtStart + tgtSpan - tgtMargin)
+    if (low > high) continue
+
+    let snap: number
+    if (src.outDeg === 1 && sCoord >= low && sCoord <= high) snap = sCoord
+    else if (tgt.inDeg === 1 && tCoord >= low && tCoord <= high) snap = tCoord
+    else snap = Math.max(low, Math.min(high, (sCoord + tCoord) / 2))
+
+    const siblingOutConflict = [...(outPortPos.get(edge.source)?.entries() ?? [])]
+      .some(([otherId, pos]) => otherId !== edge.id && Math.abs(pos - snap) < minSiblingGap)
+    const siblingInConflict = [...(inPortPos.get(edge.target)?.entries() ?? [])]
+      .some(([otherId, pos]) => otherId !== edge.id && Math.abs(pos - snap) < minSiblingGap)
+    if (siblingOutConflict || siblingInConflict) continue
+
+    const nodeBlocked = [...boxes.entries()].some(([id, box]) => {
+      if (id === edge.source || id === edge.target) return false
+      const boxCrossMin = (vertical ? box.x : box.y) - 10
+      const boxCrossMax = (vertical ? box.x + box.width : box.y + box.height) + 10
+      const boxMainMin = vertical ? box.y : box.x
+      const boxMainMax = vertical ? box.y + box.height : box.x + box.width
+      return snap >= boxCrossMin && snap <= boxCrossMax && boxMainMax > sMain + 1 && boxMainMin < tMain - 1
+    })
+    if (nodeBlocked) continue
+
+    const edgeBlocked = graph.edges.some(other => {
+      if (other.id === edge.id) return false
+      const otherSec = routed.get(`edge:${other.id}`)?.sections?.[0]
+      if (!otherSec) return false
+      const pts = [otherSec.startPoint, ...(otherSec.bendPoints ?? []), otherSec.endPoint]
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i]
+        const b = pts[i + 1]
+        const segCrossA = vertical ? a.x : a.y
+        const segCrossB = vertical ? b.x : b.y
+        if (Math.abs(segCrossA - segCrossB) > 1) continue
+        const segMainMin = Math.min(vertical ? a.y : a.x, vertical ? b.y : b.x)
+        const segMainMax = Math.max(vertical ? a.y : a.x, vertical ? b.y : b.x)
+        if (segMainMax > sMain + 2 && segMainMin < tMain - 2 && Math.abs(segCrossA - snap) < 14) return true
+      }
+      return false
+    })
+    if (edgeBlocked) continue
+
+    if (vertical) {
+      sec.startPoint = { x: snap, y: sec.startPoint.y }
+      sec.endPoint = { x: snap, y: sec.endPoint.y }
+    } else {
+      sec.startPoint = { x: sec.startPoint.x, y: snap }
+      sec.endPoint = { x: sec.endPoint.x, y: snap }
+    }
+    sec.bendPoints = []
+    outPortPos.get(edge.source)!.set(edge.id, snap)
+    inPortPos.get(edge.target)!.set(edge.id, snap)
+
+    const label = placedEdge?.labels?.[0]
+    if (label) {
+      if (vertical) {
+        label.x = snap - (label.width ?? 0) / 2
+        label.y = (sMain + tMain - (label.height ?? 0)) / 2
+      } else {
+        label.x = (sMain + tMain - (label.width ?? 0)) / 2
+        label.y = snap - (label.height ?? 0) / 2
+      }
+    }
+  }
 }
 
 async function layoutGraph(graph: SemanticGraph, direction: Direction, view: DiagramView): Promise<LaidOutGraph> {
-  const { nodes: sizes, nodeStyles, labels } = measureGraph(graph)
-  const vertical = direction === 'DOWN'
   const hierarchy = view === 'systemDesign'
+  const showModule = !hierarchy
+  const { nodes: sizes, nodeStyles, labels } = measureGraph(graph, showModule)
+  const vertical = direction === 'DOWN'
+  const defaultPortSpacing = vertical ? '28' : '18'
   const layoutOptions = {
-    'elk.algorithm': 'layered', 'elk.direction': direction, 'elk.edgeRouting': 'ORTHOGONAL',
-    'elk.spacing.nodeNode': '44', 'elk.layered.spacing.nodeNodeBetweenLayers': '72',
+    'elk.algorithm': 'layered',
+    'elk.direction': direction,
+    'elk.edgeRouting': 'ORTHOGONAL',
+    'elk.layered.nodePlacement.strategy': hierarchy ? 'NETWORK_SIMPLEX' : 'BRANDES_KOEPF',
+    'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
+    'elk.layered.nodePlacement.favorStraightEdges': 'true',
+    'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
+    'elk.layered.thoroughness': '16',
+    'elk.spacing.nodeNode': vertical ? '42' : '36',
+    'elk.spacing.portPort': defaultPortSpacing,
+    'elk.layered.spacing.nodeNodeBetweenLayers': vertical ? '52' : '72',
+    'elk.layered.spacing.edgeNodeBetweenLayers': '20',
+    'elk.layered.spacing.edgeEdgeBetweenLayers': '16',
+    'elk.spacing.edgeNode': '22',
+    'elk.spacing.edgeEdge': '16',
+    'elk.spacing.edgeLabel': '6',
+    'elk.spacing.componentComponent': '44',
+    'elk.edgeLabels.inline': 'true',
     // ELK's model-order sorter can crash on disconnected nodes in a compound layout.
-    ...(!hierarchy && { 'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES' }),
+    ...(!hierarchy && {
+      'elk.layered.cycleBreaking.strategy': 'MODEL_ORDER',
+      'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+    }),
   }
-  const nodeInputs = new Map(graph.nodes.map((node, index): [string, ElkNode] => [node.id, {
-    id: `node:${node.id}`,
-    ...sizes[index],
-    layoutOptions: {
-      'elk.portConstraints': 'FIXED_SIDE',
-      ...(hierarchy ? { 'elk.partitioning.partition': String(skillLevels.indexOf(node.kind as SkillLevel)) } : {}),
-    },
-    ports: [
-      { id: `port:${node.id}:in`, width: 0, height: 0, layoutOptions: { 'elk.port.side': vertical ? 'NORTH' : 'WEST' } },
-      { id: `port:${node.id}:out`, width: 0, height: 0, layoutOptions: { 'elk.port.side': vertical ? 'SOUTH' : 'EAST' } },
-    ],
-  }]))
+
+  const incomingByNode = new Map<string, string[]>()
+  const outgoingByNode = new Map<string, string[]>()
+  for (const edge of graph.edges) {
+    incomingByNode.set(edge.target, [...(incomingByNode.get(edge.target) ?? []), edge.id])
+    outgoingByNode.set(edge.source, [...(outgoingByNode.get(edge.source) ?? []), edge.id])
+  }
+
+  const nodeInputs = new Map(graph.nodes.map((node, index): [string, ElkNode] => {
+    const size = sizes[index]
+    const inEdges = incomingByNode.get(node.id) ?? []
+    const outEdges = outgoingByNode.get(node.id) ?? []
+    const maxSidePorts = Math.max(inEdges.length, outEdges.length, 1)
+    const sideLength = vertical ? size.width : size.height
+    const cornerClearance = node.kind === 'start' || node.kind === 'end' ? 36 : 26
+    const targetPortGap = vertical ? 28 : 18
+    const portSpacing = maxSidePorts <= 1
+      ? targetPortGap
+      : Math.max(8, Math.min(targetPortGap, Math.floor(Math.max(12, sideLength - cornerClearance) / (maxSidePorts - 1))))
+
+    const inPorts = (inEdges.length ? inEdges : ['default']).map(edgeKey => ({
+      id: `port:${node.id}:in:${edgeKey}`,
+      width: 0,
+      height: 0,
+      layoutOptions: { 'elk.port.side': vertical ? 'NORTH' : 'WEST' },
+    }))
+    const outPorts = (outEdges.length ? outEdges : ['default']).map(edgeKey => ({
+      id: `port:${node.id}:out:${edgeKey}`,
+      width: 0,
+      height: 0,
+      layoutOptions: { 'elk.port.side': vertical ? 'SOUTH' : 'EAST' },
+    }))
+
+    return [node.id, {
+      id: `node:${node.id}`,
+      ...size,
+      layoutOptions: {
+        'elk.portConstraints': 'FIXED_SIDE',
+        'elk.portAlignment.default': 'CENTER',
+        'elk.spacing.individual': `elk.spacing.portPort:${portSpacing}`,
+        ...(hierarchy
+          ? { 'elk.partitioning.partition': String(skillLevels.indexOf(node.kind as SkillLevel)) }
+          : node.kind === 'start'
+            ? { 'elk.layered.layering.layerConstraint': 'FIRST_SEPARATE' }
+            : node.kind === 'end'
+              ? { 'elk.layered.layering.layerConstraint': 'LAST_SEPARATE' }
+              : {}),
+      },
+      ports: [...inPorts, ...outPorts],
+    }]
+  }))
   const frameNames = new Map<string, string>()
-  const children: ElkNode[] = hierarchy ? [] : [...nodeInputs.values()]
+  const children: ElkNode[] = hierarchy ? [] : orderWorkflowNodeIds(graph).map(id => nodeInputs.get(id)!)
   if (hierarchy) {
     for (const [name, members] of groupByModule(graph.nodes)) {
       const id = `module:${frameNames.size + 1}`
@@ -195,7 +488,7 @@ async function layoutGraph(graph: SemanticGraph, direction: Direction, view: Dia
         id, children: members.map(node => nodeInputs.get(node.id)!),
         layoutOptions: {
           ...layoutOptions, 'elk.partitioning.activate': 'true',
-          'elk.padding': `[top=${name ? 40 : 20},left=20,bottom=20,right=20]`,
+          'elk.padding': `[top=${name ? 46 : 22},left=22,bottom=22,right=22]`,
         },
       })
     }
@@ -213,8 +506,8 @@ async function layoutGraph(graph: SemanticGraph, direction: Direction, view: Dia
       const label = labels[index]
       return {
         id: `edge:${edge.id}`,
-        sources: [`port:${edge.source}:out`],
-        targets: [`port:${edge.target}:in`],
+        sources: [`port:${edge.source}:out:${edge.id}`],
+        targets: [`port:${edge.target}:in:${edge.id}`],
         ...(label ? { labels: [label] } : {}),
       }
     }),
@@ -232,14 +525,16 @@ async function layoutGraph(graph: SemanticGraph, direction: Direction, view: Dia
     if (placed.x === undefined || placed.y === undefined || !placed.width || !placed.height) {
       throw new Error(name ? `无法定位模组 ${name}` : '无法定位无标题分组')
     }
+    const frameStyle = name ? namedModuleFrameStyle : unnamedModuleFrameStyle
     frames.push({
       id: placed.id, type: 'module', position: { x: placed.x, y: placed.y },
-      data: { label: name }, style: { ...moduleFrameStyle, width: placed.width, height: placed.height },
+      data: { label: name }, style: { ...frameStyle, width: placed.width, height: placed.height },
       selectable: false, focusable: false, draggable: false, connectable: false, zIndex: 0,
     })
     for (const child of placed.children ?? []) positioned.set(child.id, { placed: child, parentId: placed.id })
   }
   const routed = new Map(layout.edges?.map(edge => [edge.id, edge]))
+  if (!hierarchy) straightenWorkflowMicroJogs(graph, positioned, routed, vertical)
   return {
     width: layout.width,
     height: layout.height,
@@ -253,7 +548,8 @@ async function layoutGraph(graph: SemanticGraph, direction: Direction, view: Dia
         ...(parentId && { parentId }),
         ...(hierarchy && { zIndex: 2 }),
         style: sizes[index], data: {
-          label: node.label, kind: node.kind, direction, restriction: node.restriction, capabilityGap: node.capabilityGap,
+          label: node.label, kind: node.kind, direction, restriction: node.restriction,
+          capabilityGap: node.capabilityGap, module: node.module, showModule,
         },
       }
     }),
@@ -265,10 +561,12 @@ async function layoutGraph(graph: SemanticGraph, direction: Direction, view: Dia
         id: edge.id, type: 'routed', source: edge.source, target: edge.target,
         ...(hierarchy && { zIndex: 1 }),
         sourceHandle: 'out', targetHandle: 'in', label: edge.label,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#607a99' },
-        style: { stroke: '#607a99', strokeWidth: 1.5 },
-        labelStyle: { fontSize: 13, fill: '#26384a' },
-        labelBgStyle: { fill: '#fff' }, labelBgPadding: [6, 3],
+        markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#607a99' },
+        style: { stroke: '#607a99', strokeWidth: 1.65 },
+        labelStyle: { fontSize: 12, fontWeight: 500, fill: '#334155' },
+        labelBgStyle: { fill: '#ffffff', stroke: '#cbd5e1', strokeWidth: 1 },
+        labelBgPadding: [7, 4],
+        labelBgBorderRadius: 6,
         data: {
           path: routePath(placed.sections),
           labelX: label?.x === undefined ? undefined : label.x + (label.width ?? 0) / 2,
@@ -376,8 +674,8 @@ function DiagramViewport({ graph, view }: { graph: LaidOutGraph; view: DiagramVi
   const flowRef = useRef<HTMLDivElement>(null)
   return (
     <ReactFlow ref={flowRef} nodes={[...graph.frames, ...graph.nodes]} edges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-      fitView minZoom={0.15} maxZoom={2} nodesDraggable={false} nodesConnectable={false}>
-      <Background gap={20} color="#d6e0e9" />
+      fitView fitViewOptions={{ padding: 0.14 }} minZoom={0.15} maxZoom={2} nodesDraggable={false} nodesConnectable={false}>
+      <Background gap={22} size={1.1} color="#dbe3ec" />
       <DiagramControls graph={graph} view={view} flowRef={flowRef} />
     </ReactFlow>
   )
