@@ -13,7 +13,11 @@ import { writePrivateJsonFile } from './settings'
 const text = z.string().trim().min(1)
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
 const goalSchema = z.strictObject({ id, source: text, condition: text, acceptance: text })
-const mustVisitSchema = z.strictObject({ nodeId: id, afterEdgeIds: z.array(text).min(1).optional() })
+const afterEdgeIdsSchema = z.array(text).transform(items => (items.length ? items : undefined)).optional()
+const mustVisitSchema = z.strictObject({ nodeId: id, afterEdgeIds: afterEdgeIdsSchema })
+  .transform(({ nodeId, afterEdgeIds }): { nodeId: string; afterEdgeIds?: string[] } =>
+    afterEdgeIds ? { nodeId, afterEdgeIds } : { nodeId },
+  )
 const legacyGoalSchema = goalSchema.extend({ mustVisit: mustVisitSchema.optional() })
 const reviewSchema = z.strictObject({
   goalId: id, status: z.enum(['met', 'unmet', 'pending']), note: text,

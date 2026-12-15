@@ -443,9 +443,12 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (empty) empty.remove()
   }
 
+  const pendingQuestionRecords = new Map()
+
   function clearMessages() {
     messagesEl.replaceChildren()
     messageNodes.clear()
+    pendingQuestionRecords.clear()
     for (const group of thinkingRuns.values()) clearInterval(group.durationTimer)
     thinkingRuns.clear()
     runningBashCards.clear()
@@ -1117,12 +1120,123 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     return details
   }
 
+  function distinctOptionDescription(opt) {
+    const desc = typeof opt?.description === 'string' ? opt.description.trim() : ''
+    const lbl = typeof opt?.label === 'string' ? opt.label.trim() : ''
+    return desc && desc !== lbl ? desc : ''
+  }
+
+  function resolveQuestionCard(card, interaction, submittedAnswers) {
+    if (!card || card.dataset.resolvedInteractionId) return
+    const idKey = String(interaction.interactionId)
+    pendingQuestionRecords.delete(idKey)
+    delete card.dataset.interactionId
+    card.dataset.resolvedInteractionId = idKey
+    card.classList.add('card-resolved')
+
+    const questions = Array.isArray(interaction.questions) ? interaction.questions : []
+    const fragment = document.createDocumentFragment()
+    if (questions.length === 0) {
+      const header = document.createElement('div')
+      header.className = 'card-resolved-header'
+      const title = document.createElement('strong')
+      title.textContent = '已提交回答'
+      const badge = document.createElement('span')
+      badge.className = 'badge accent'
+      badge.textContent = '已回答'
+      header.append(title, badge)
+      const ans = document.createElement('div')
+      ans.className = 'question-option-desc'
+      ans.textContent = submittedAnswers?.q_0 || '（空回答）'
+      fragment.append(header, ans)
+    } else {
+      questions.forEach((q, idx) => {
+        const qKey = q.id || `q_${idx}`
+        const answerValue = String(submittedAnswers?.[qKey] ?? '').trim()
+        const selectedLabels = new Set(
+          q.multiSelect
+            ? answerValue.split(',').map((s) => s.trim()).filter(Boolean)
+            : answerValue ? [answerValue] : [],
+        )
+        const qBlock = document.createElement('div')
+        qBlock.style.display = 'flex'
+        qBlock.style.flexDirection = 'column'
+        qBlock.style.gap = '6px'
+
+        const header = document.createElement('div')
+        header.className = 'card-resolved-header'
+        const title = document.createElement('strong')
+        title.textContent = q.header ? `${q.header}: ${q.question}` : q.question
+        header.appendChild(title)
+        if (idx === 0) {
+          const badge = document.createElement('span')
+          badge.className = 'badge accent'
+          badge.textContent = '已选择'
+          header.appendChild(badge)
+        }
+        qBlock.appendChild(header)
+
+        if (idx === 0 && interaction.goalChangeDetails?.length) {
+          qBlock.append(renderGoalChangeDetails(interaction.goalChangeDetails))
+        }
+
+        const options = Array.isArray(q.options) ? q.options : []
+        let matchedAnyOption = false
+        if (options.length > 0) {
+          const list = document.createElement('ul')
+          list.className = 'resolved-options'
+          for (const opt of options) {
+            const isSelected = selectedLabels.has(opt.label)
+            if (isSelected) matchedAnyOption = true
+            const item = document.createElement('li')
+            item.className = isSelected ? 'resolved-option-item is-selected' : 'resolved-option-item'
+            const lbl = document.createElement('div')
+            lbl.className = 'resolved-option-label'
+            lbl.textContent = isSelected ? `✓ ${opt.label}` : opt.label
+            item.appendChild(lbl)
+            const desc = distinctOptionDescription(opt)
+            if (desc) {
+              const descEl = document.createElement('div')
+              descEl.className = 'question-option-desc'
+              descEl.textContent = desc
+              item.appendChild(descEl)
+            }
+            list.appendChild(item)
+          }
+          if (answerValue && !matchedAnyOption) {
+            const customItem = document.createElement('li')
+            customItem.className = 'resolved-option-item is-selected'
+            const lbl = document.createElement('div')
+            lbl.className = 'resolved-option-label'
+            lbl.textContent = `✓ 自定义回答：${answerValue}`
+            customItem.appendChild(lbl)
+            list.appendChild(customItem)
+          }
+          qBlock.appendChild(list)
+        } else {
+          const customEl = document.createElement('div')
+          customEl.className = 'resolved-option-item is-selected'
+          customEl.textContent = answerValue ? `✓ ${answerValue}` : '（未填写）'
+          qBlock.appendChild(customEl)
+        }
+        fragment.appendChild(qBlock)
+      })
+    }
+    card.replaceChildren(fragment)
+  }
+
   function appendInteractionCard(interaction) {
     removeEmptyState()
+    const escapedId = CSS.escape(String(interaction.interactionId))
     const existingCard = messagesEl.querySelector(
-      `[data-interaction-id="${CSS.escape(String(interaction.interactionId))}"]`,
+      `[data-interaction-id="${escapedId}"], [data-resolved-interaction-id="${escapedId}"]`,
     )
     if (existingCard) return
+
+    const idKey = String(interaction.interactionId)
+    if (interaction.kind !== 'approval') {
+      pendingQuestionRecords.set(idKey, { interaction, submittedAnswers: null })
+    }
 
     const card = document.createElement('div')
     card.className = 'card'
@@ -1130,13 +1244,23 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
     const finishRespond = async (payload, setDisabled) => {
       setDisabled(true)
+      const record = pendingQuestionRecords.get(idKey)
+      if (record && payload.kind === 'question') {
+        record.submittedAnswers = payload.answers
+      }
       try {
         const receipt = await window.agentChat.respond(payload)
-        card.remove()
+        if (payload.kind === 'question' && (!receipt || receipt.status === 'applied' || receipt.status === 'duplicate')) {
+          resolveQuestionCard(card, interaction, payload.answers)
+        } else {
+          pendingQuestionRecords.delete(idKey)
+          card.remove()
+        }
         if (receipt && receipt.status !== 'applied' && receipt.status !== 'duplicate') {
           appendMessage(`int-${interaction.interactionId}`, 'system', `交互已结束 (${receipt.status})`)
         }
       } catch (err) {
+        if (record) record.submittedAnswers = null
         setDisabled(false)
         appendMessage(`int-err-${Date.now()}`, 'system', `交互提交失败: ${err.message || err}`)
       }
@@ -1222,12 +1346,14 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           inputs.push(customInput)
 
           if (Array.isArray(q.options) && q.options.length > 0) {
+            const hasDescriptions = q.options.some((opt) => Boolean(distinctOptionDescription(opt)))
             const actions = document.createElement('div')
-            actions.className = 'actions'
+            actions.className = hasDescriptions ? 'actions question-options-list' : 'actions'
             for (const opt of q.options) {
               const btn = document.createElement('button')
               btn.className = 'btn-secondary btn-sm'
               btn.textContent = opt.label
+              const desc = distinctOptionDescription(opt)
               if (opt.description) btn.title = opt.description
               optionBtns.push(btn)
               allButtons.push(btn)
@@ -1254,7 +1380,20 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
                   answers[qKey] = opt.label
                 }
               }
-              actions.appendChild(btn)
+              if (hasDescriptions) {
+                const row = document.createElement('div')
+                row.className = 'question-option-row'
+                row.appendChild(btn)
+                if (desc) {
+                  const descEl = document.createElement('span')
+                  descEl.className = 'question-option-desc'
+                  descEl.textContent = desc
+                  row.appendChild(descEl)
+                }
+                actions.appendChild(row)
+              } else {
+                actions.appendChild(btn)
+              }
             }
             qBlock.appendChild(actions)
           }
@@ -1550,10 +1689,17 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         break
       case 'interaction.resolved': {
         if (previewState) break
+        const idKey = String(ev.interactionId)
         const card = messagesEl.querySelector(
-          `[data-interaction-id="${CSS.escape(String(ev.interactionId))}"]`,
+          `[data-interaction-id="${CSS.escape(idKey)}"]`,
         )
-        if (card) card.remove()
+        const record = pendingQuestionRecords.get(idKey)
+        if (card && record?.submittedAnswers && (!ev.resolution || ev.resolution === 'responded')) {
+          resolveQuestionCard(card, record.interaction, record.submittedAnswers)
+        } else {
+          pendingQuestionRecords.delete(idKey)
+          if (card) card.remove()
+        }
         break
       }
       case 'usage.updated':

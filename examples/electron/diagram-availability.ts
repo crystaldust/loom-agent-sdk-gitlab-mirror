@@ -94,9 +94,15 @@ function moduleRestrictions(modules: NonNullable<DiagramCatalog['modules']>): Di
   return Object.fromEntries(restrictions)
 }
 
+const manualSkillIdPattern = /(?:^|[._-])(human|manual|operator|staff|person|clerk)(?:$|[._-])/i
+const manualSkillLabelPattern = /(人工|值班员|值守员|操作员|巡检员|手工作业|人工处置)/
+
 export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalog): void {
   const { workflow, systemDesign } = design
-  const modulePrefixes = catalog?.modules ? Array.from(catalog.moduleIds, id => id + '.') : []
+  const moduleIdList = catalog?.modules ? [...catalog.moduleIds] : []
+  const hasModulePrefix = (nodeId: string) => moduleIdList.some(
+    mod => nodeId === mod || nodeId.startsWith(`${mod}.`) || nodeId.startsWith(`${mod}-`) || nodeId.startsWith(`${mod}_`),
+  )
   const rawSkillIds = new Set<string>()
   for (const skills of catalog?.modules?.values() ?? []) {
     for (const id of skills.keys()) rawSkillIds.add(id)
@@ -106,8 +112,13 @@ export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalo
     if (!catalog) throw new Error('无法读取模组技能清单，无法绘制包含指定模组的双图')
     if (!catalog.moduleIds.has(module)) throw new Error(`清单没有模组 ${module}，无法绘制包含该模组的双图`)
   }
-  for (const { id, data: { module, level, capabilityGap } } of systemDesign.nodes) {
+  for (const { id, data: { module, label, level, capabilityGap } } of systemDesign.nodes) {
     if (id.startsWith('pending.')) throw new Error(`技能 ${id} 仍使用待定 ID，请按清单核对并标注能力缺失`)
+    if (!module && (manualSkillIdPattern.test(id) || manualSkillLabelPattern.test(label))) {
+      throw new Error(
+        `概要图仅记录设备或系统自动技能，人工步骤 ${id}（${label}）不得作为概要技能节点或关联 skillIds；流程图中人工步骤请省略 skillIds，若移除设备后全部步骤均由人工完成且无任何模组技能，请勿调用 submit_result 保存双图，直接用正文说明并给出纯人工流程草案`,
+      )
+    }
     if (id.startsWith('gap.')) {
       if (!module || level !== 'basic' || !capabilityGap) {
         throw new Error(`缺失技能 ${id} 须填写模组及缺失原因，并使用基础节点（level 须为 "basic" 且不能有依赖出边；若流程任务同时使用已有技能，在流程节点 skillIds 中并列引用即可）`)
@@ -117,7 +128,7 @@ export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalo
         throw new Error(`模组 ${module} 的清单已列出技能 ${id.slice('gap.'.length)}，请使用真实技能 ID`)
       }
     }
-    if (!module && (rawSkillIds.has(id) || modulePrefixes.some(prefix => id.startsWith(prefix)))) {
+    if (!module && (rawSkillIds.has(id) || hasModulePrefix(id))) {
       throw new Error(`技能 ${id} 须填写模组，使用清单中的模组 ID`)
     }
   }

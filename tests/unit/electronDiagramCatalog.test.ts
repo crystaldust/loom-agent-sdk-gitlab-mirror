@@ -221,3 +221,31 @@ it('deduplicates trailing capability-gap suffixes and surfaces available module 
   expect(() => validateCatalogDesign(parseAppDesign(invalidGap), catalog))
     .toThrow(/缺失技能 gap\.uav\.dispersal.*使用基础节点.*不能有依赖出边/)
 })
+
+it('rejects fabricated human or manual pseudo-skills in systemDesign and unbound hyphenated module IDs', () => {
+  const catalog = readCatalog({ modules: [{ id: 'uav', name: 'UAV', skills: [patrol, takeoff] }] })!
+  const humanById = structuredClone(design)
+  humanById.workflow.nodes[1].data.skillIds = ['human-record']
+  humanById.systemDesign.nodes = [
+    { id: 'human-record', position: { x: 0, y: 0 }, data: { label: '结果记录与归档', level: 'basic' } },
+  ]
+  humanById.systemDesign.edges = []
+  expect(() => parseAppDesign(humanById)).not.toThrow()
+  expect(() => validateCatalogDesign(parseAppDesign(humanById), catalog)).toThrow(/人工步骤.*human-record.*不得作为概要技能节点/)
+
+  const humanByLabel = structuredClone(design)
+  humanByLabel.workflow.nodes[1].data.skillIds = ['review-step']
+  humanByLabel.systemDesign.nodes = [
+    { id: 'review-step', position: { x: 0, y: 0 }, data: { label: '值班员人工复核', level: 'basic' } },
+  ]
+  humanByLabel.systemDesign.edges = []
+  expect(() => validateCatalogDesign(parseAppDesign(humanByLabel), catalog)).toThrow(/人工步骤.*review-step.*不得作为概要技能节点/)
+
+  const hyphenModule = structuredClone(design)
+  hyphenModule.workflow.nodes[1].data.skillIds = ['uav-patrol']
+  hyphenModule.systemDesign.nodes = [
+    { id: 'uav-patrol', position: { x: 0, y: 0 }, data: { label: '无人机巡逻', level: 'basic' } },
+  ]
+  hyphenModule.systemDesign.edges = []
+  expect(() => validateCatalogDesign(parseAppDesign(hyphenModule), catalog)).toThrow('技能 uav-patrol 须填写模组')
+})

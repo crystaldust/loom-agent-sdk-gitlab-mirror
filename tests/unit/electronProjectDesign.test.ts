@@ -594,4 +594,34 @@ describe('Electron 项目设计保存', () => {
       run.dispose()
     }
   }))
+
+  it('将 mustVisit.afterEdgeIds 空数组归一化为全路径必经校验，同时拒绝空白边 ID', () => withStore(store => {
+    const base = store.read()
+    const submission = mockDrawingResult(base, false)
+    submission.goals = [{
+      id: 'record-all',
+      source: '所有路径均须派单',
+      condition: '收到报修请求',
+      acceptance: '结束前经过派单任务',
+    }]
+    submission.review = [{
+      goalId: 'record-all',
+      status: 'met',
+      note: '所有路径均经过 dispatch 后结束',
+      workflowNodeIds: ['dispatch'],
+      mustVisit: { nodeId: 'dispatch', afterEdgeIds: [] },
+    }]
+    const saved = store.commit(base, submission, [])
+    expect(saved.review[0].mustVisit).toEqual({ nodeId: 'dispatch' })
+
+    const bypass = structuredClone(submission)
+    bypass.baseRevision = saved.revision
+    bypass.design.workflow.edges.push({ id: 'skip-dispatch', source: 'collect', target: 'end' })
+    expect(() => store.verify(saved, bypass, [])).toThrow(/绕过必经任务 dispatch/)
+
+    const blankEdge = structuredClone(submission)
+    blankEdge.baseRevision = saved.revision
+    blankEdge.review[0].mustVisit = { nodeId: 'dispatch', afterEdgeIds: ['   '] }
+    expect(() => store.verify(saved, blankEdge, [])).toThrow(/afterEdgeIds/)
+  }))
 })

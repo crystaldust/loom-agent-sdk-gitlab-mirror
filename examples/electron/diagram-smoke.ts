@@ -978,6 +978,11 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
         const card = node('messages').querySelector('[data-interaction-id]');
         return card && button(card, ${JSON.stringify(mockDrawingClarificationAnswer)});
       }, 'AskUserQuestion card');
+      const pendingCard = answer.closest('[data-interaction-id]');
+      const pendingInteractionId = pendingCard?.dataset.interactionId;
+      if (!pendingCard?.querySelector('.question-option-desc')?.textContent?.includes('信息完整后直接派单')) {
+        throw new Error('The AskUserQuestion card did not render option descriptions inline');
+      }
       const { activeRun, lastResult, domainKnowledge } = await window.agentChat.getState();
       if (domainKnowledge?.status !== 'loaded' || domainKnowledge.directory.split(/[\\\\/]/).at(-1) !== 'domainKnowledge') {
         throw new Error('The drawing turn did not load the bundled reference directory');
@@ -987,6 +992,12 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       }
       answer.click();
       const card = await waitFor(() => node('design-' + activeRun.runId), 'design card in the original run');
+      const resolvedCard = node('messages').querySelector('[data-resolved-interaction-id="' + CSS.escape(String(pendingInteractionId)) + '"]');
+      if (!resolvedCard || !resolvedCard.classList.contains('card-resolved')
+        || !resolvedCard.textContent?.includes('✓ ' + ${JSON.stringify(mockDrawingClarificationAnswer)})
+        || !resolvedCard.textContent?.includes('信息完整后直接派单')) {
+        throw new Error('The answered AskUserQuestion card was not preserved as a resolved record in the message stream');
+      }
       const result = await waitFor(async () => (await window.agentChat.getState()).lastResult, 'completed drawing run');
       if (result.runId !== activeRun.runId || result.status !== 'completed'
         || result.data?.kind !== 'app-design-result' || result.files?.length !== 0 || node('ui-action-' + result.runId)
