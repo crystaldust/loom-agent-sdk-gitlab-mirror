@@ -14,10 +14,21 @@ const text = z.string().trim().min(1)
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
 const goalSchema = z.strictObject({ id, source: text, condition: text, acceptance: text })
 const afterEdgeIdsSchema = z.array(text).transform(items => (items.length ? items : undefined)).optional()
-const mustVisitSchema = z.strictObject({ nodeId: id, afterEdgeIds: afterEdgeIdsSchema })
-  .transform(({ nodeId, afterEdgeIds }): { nodeId: string; afterEdgeIds?: string[] } =>
-    afterEdgeIds ? { nodeId, afterEdgeIds } : { nodeId },
-  )
+type MustVisitRule = { nodeId: string; nodeIds?: string[]; afterEdgeIds?: string[] }
+const mustVisitSchema = z.strictObject({
+  nodeId: id.optional(),
+  nodeIds: z.array(id).min(1).optional(),
+  afterEdgeIds: afterEdgeIdsSchema,
+}).refine(value => Boolean(value.nodeId || value.nodeIds?.length), {
+  message: 'mustVisit 须提供 nodeId 或非空 nodeIds',
+}).transform(({ nodeId, nodeIds, afterEdgeIds }): MustVisitRule => {
+  const uniqueIds = [...new Set([...(nodeId ? [nodeId] : []), ...(nodeIds ?? [])])]
+  return {
+    nodeId: uniqueIds[0],
+    ...(uniqueIds.length > 1 ? { nodeIds: uniqueIds } : {}),
+    ...(afterEdgeIds ? { afterEdgeIds } : {}),
+  }
+})
 const legacyGoalSchema = goalSchema.extend({ mustVisit: mustVisitSchema.optional() })
 const reviewSchema = z.strictObject({
   goalId: id, status: z.enum(['met', 'unmet', 'pending']), note: text,
@@ -202,7 +213,55 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
   }
   const priorGoals = new Map(base.goals.map(goal => [goal.id, goal]))
   const priorReview = new Map(base.review.map(item => [item.goalId, item]))
+  const priorNodes = new Map(base.design?.workflow.nodes.map(node => [node.id, node]))
   const priorEdges = new Map(base.design?.workflow.edges.map(edge => [edge.id, edge]))
+  const priorIncoming = new Map<string, AppDesign['workflow']['edges']>()
+  for (const edge of base.design?.workflow.edges ?? []) {
+    if (!priorIncoming.has(edge.target)) priorIncoming.set(edge.target, [])
+    priorIncoming.get(edge.target)!.push(edge)
+  }
+  const canReachEndBypassing = (entries: readonly string[], blocked: ReadonlySet<string>): boolean => {
+    const seen = new Set<string>(blocked)
+    const queue = [...entries]
+    for (const node of queue) {
+      if (seen.has(node)) continue
+      if (node === end) return true
+      seen.add(node)
+      for (const target of outgoing.get(node) ?? []) queue.push(target)
+    }
+    return false
+  }
+  const resolveDirectRetainedEdge = (edgeId: string) => {
+    const sameId = byEdge.get(edgeId)
+    if (sameId) return sameId
+    const old = priorEdges.get(edgeId)
+    if (!old || !byNode.has(old.source)) return undefined
+    const sameLabel = edges.filter(edge => edge.source === old.source && edge.label === old.label)
+    if (sameLabel.length === 1) return sameLabel[0]
+    if (byNode.get(old.source)?.data.kind !== 'decision') {
+      const singleOut = edges.filter(edge => edge.source === old.source)
+      if (singleOut.length === 1) return singleOut[0]
+    }
+    return undefined
+  }
+  const resolveRetainedOrUpstreamEdge = (edgeId: string): { edge: AppDesign['workflow']['edges'][number]; viaUpstream: boolean } | undefined => {
+    const direct = resolveDirectRetainedEdge(edgeId)
+    if (direct) return { edge: direct, viaUpstream: false }
+    const old = priorEdges.get(edgeId)
+    if (!old) return undefined
+    const visitedTasks = new Set<string>()
+    let cursor = old.source
+    while (!byNode.has(cursor) && priorNodes.get(cursor)?.data.kind === 'task' && !visitedTasks.has(cursor)) {
+      visitedTasks.add(cursor)
+      const inc = priorIncoming.get(cursor) ?? []
+      if (inc.length !== 1) break
+      const prevEdge = inc[0]
+      const up = resolveDirectRetainedEdge(prevEdge.id)
+      if (up) return { edge: up, viaUpstream: true }
+      cursor = prevEdge.source
+    }
+    return undefined
+  }
   const reviews = new Map(version.review.map(item => [item.goalId, item]))
   const gaps = catalog && resolveCapabilityGaps(version.design.systemDesign, diagramSkillRestrictions(version.design.systemDesign, catalog))
   for (const goal of version.goals) {
@@ -224,43 +283,51 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
       throw new Error(`${label} 须保留原范围的必经校验，请更新 review.mustVisit`)
     }
     if (rule) {
-      if (byNode.get(rule.nodeId)?.data.kind !== 'task') throw new Error(`${label} 的必经节点 ${rule.nodeId} 必须是任务节点`)
+      const visitIds = rule.nodeIds ?? [rule.nodeId]
+      for (const targetId of visitIds) {
+        if (byNode.get(targetId)?.data.kind !== 'task') {
+          throw new Error(
+            `${label} 的必经节点 ${targetId} 必须是任务节点（kind 为 "task"）；若该目标复核的是判断分流或循环条件（decision），请删除该目标 review 中的 mustVisit 字段，改用 workflowNodeIds 与 workflowEdgeIds 记录证据`,
+          )
+        }
+      }
+      const targetSet = new Set(visitIds)
       const from = rule.afterEdgeIds?.map(id => {
         const edge = byEdge.get(id)
         if (!edge) throw new Error(`${label} 的必经分支 ${id} 已失效，请更新 review.mustVisit.afterEdgeIds`)
         if (item.outsideScopeEdgeIds?.includes(id)) throw new Error(`${label} 的必经分支 ${id} 不能同时被排除`)
-        return edge.target
+        return targetSet.has(edge.source) ? edge.source : edge.target
       }) ?? [start]
-      if (rule.afterEdgeIds && previous?.mustVisit?.afterEdgeIds) {
+      const globallyMandatory = !canReachEndBypassing([start], targetSet)
+      if (rule.afterEdgeIds && previous?.mustVisit?.afterEdgeIds && !globallyMandatory) {
         const included = new Set(rule.afterEdgeIds)
         const matched = new Set<string>()
         for (const id of new Set(previous.mustVisit.afterEdgeIds)) {
-          const old = priorEdges.get(id)
-          let retained = byEdge.get(id)
-          if (!retained && old) {
-            const equivalents = edges.filter(edge => edge.source === old.source && edge.label === old.label)
-            if (equivalents.length === 1) retained = equivalents[0]
+          const resolved = resolveRetainedOrUpstreamEdge(id)
+          if (!resolved || (!resolved.viaUpstream && matched.has(resolved.edge.id))) {
+            throw new Error(
+              `${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口（若全路径均必经该任务，可直接省略 mustVisit.afterEdgeIds）`,
+            )
           }
-          if (!retained || matched.has(retained.id)) {
-            throw new Error(`${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口`)
+          if (!included.has(resolved.edge.id)) {
+            throw new Error(`${label} 的必经校验须覆盖出口 ${resolved.edge.id}（请将该边加入 mustVisit.afterEdgeIds，或若全路径均必经该任务则省略 afterEdgeIds）`)
           }
-          if (!included.has(retained.id)) throw new Error(`${label} 的必经校验须覆盖出口 ${retained.id}`)
-          matched.add(retained.id)
+          matched.add(resolved.edge.id)
         }
       }
       // 跳过必经任务后仍能到达终点，说明存在漏做路径。
-      const seen = new Set([rule.nodeId])
-      for (const node of from) {
-        if (seen.has(node)) continue
-        if (node === end) throw new Error(`${label} 有路径可绕过必经任务 ${rule.nodeId}。请复核：${goal.acceptance}`)
-        seen.add(node)
-        for (const target of outgoing.get(node) ?? []) from.push(target)
+      if (canReachEndBypassing(from, targetSet)) {
+        throw new Error(
+          `${label} 有路径可绕过必经任务 ${visitIds.join(' / ')}（若不同分支由不同任务节点分别完成该必做动作，可在 mustVisit 中传 nodeIds: ["节点A", "节点B"]）。请复核：${goal.acceptance}`,
+        )
       }
     }
     if (gaps) {
       if (item.status === 'pending') throw new Error(`${label} 请根据技能清单复核为 met 或 unmet`)
       const evidenceNodes = new Set(nodeIds)
-      if (rule) evidenceNodes.add(rule.nodeId)
+      if (rule) {
+        for (const targetId of rule.nodeIds ?? [rule.nodeId]) evidenceNodes.add(targetId)
+      }
       for (const id of edgeIds) {
         const { source, target } = byEdge.get(id)!
         evidenceNodes.add(source)

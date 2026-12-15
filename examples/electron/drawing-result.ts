@@ -20,6 +20,14 @@ function resultKind(data: unknown): unknown {
   return data && typeof data === 'object' && 'kind' in data ? data.kind : undefined
 }
 
+function looksLikeIncompleteDrawingPayload(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false
+  const record = data as Record<string, unknown>
+  if (Object.keys(record).length === 0) return true
+  return 'design' in record || 'baseRevision' in record || 'workflow' in record || 'systemDesign' in record
+    || ('goals' in record && 'review' in record)
+}
+
 function diagramFromCatalog(data: AppDesign, catalog?: DiagramCatalog): StoredDiagram {
   return { data, skillRestrictions: diagramSkillRestrictions(data.systemDesign, catalog) }
 }
@@ -35,14 +43,18 @@ export function validateDrawingSubmission(project: ProjectDesignStore, context: 
   if (context?.projectDesign !== project) return { ok: false, error: '当前会话没有可用的项目版本' }
   if (!filesCount && readHostActionResult(data, context.allowedHostActions)) return { ok: true }
   const kind = resultKind(data)
-  if (context.scene === 'assistant' && !context.drawingRequested && kind !== PROJECT_DESIGN_RESULT_KIND && kind !== 'app-design') {
+  if (context.scene === 'assistant' && !context.drawingRequested
+    && kind !== PROJECT_DESIGN_RESULT_KIND && kind !== 'app-design' && !looksLikeIncompleteDrawingPayload(data)) {
     return { ok: true }
   }
   if (drawing?.store !== project || drawing.runId !== runId) {
     return { ok: false, error: '当前绘图轮次没有可用的项目版本' }
   }
   if (filesCount || kind !== PROJECT_DESIGN_RESULT_KIND) {
-    return { ok: false, error: '项目绘图需要把完整双图和复核放在 submit_result.data，省略 files' }
+    return {
+      ok: false,
+      error: '项目绘图需要把完整双图和复核放在 submit_result.data，省略 files（调用形式：submit_result({"data": {"kind": "app-design-result", "baseRevision": ..., "design": ..., "goals": [...], "review": [...]}})，切勿传入空对象 {}）',
+    }
   }
   try {
     drawing.verify(data)

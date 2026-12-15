@@ -7,7 +7,7 @@ description: 为用户描述的业务项目编排应用、绘制业务流程图�
 
 新建或修改设计时，交付完整双图。业务流程图描述作业步骤、判断条件和结果。系统概要图记录各步骤引用的模组技能、技能之间的直接组成关系和已知缺口。
 
-应用绘图和常驻助手都从宿主的 `<host_drawing_context>` 获取 `contextPath`，**每轮第一步都必须重新读取该文件**以得到本轮最新的 `currentDesignPath`、`proposalPath`、`baseRevision` 和 `catalogPath`，严禁复用上一轮的临时路径或版本号。模型自行激活 Skill 时，参数可描述绘图需求。只读取宿主 `<host_drawing_context>` 提供的绝对路径与本 Skill 目录下的 `references/*` 附件，**严禁对本 Skill 上级的宿主目录调用 `Grep`、`Glob`、`Read` 或 `Bash`**。
+应用绘图和常驻助手都从宿主的 `<host_drawing_context>` 获取 `contextPath`，**每轮第一步都必须重新读取该文件**以得到本轮最新的 `currentDesignPath`、`proposalPath`、`baseRevision` 和 `catalogPath`，严禁复用上一轮的临时路径或版本号。模型自行激活 Skill 时，参数可描述绘图需求。全程仅使用 `Read`、`Write`、`Skill`、`AskUserQuestion` 与 `submit_result`，只读取宿主 `<host_drawing_context>` 提供的绝对路径与本 Skill 目录下的 `references/authoring.md`、`references/inspection-draft.json`，**严禁调用 `Bash`（包括 `ls` 列目录）、`Grep` 或 `Glob`，也严禁读取本 Skill 上级的宿主目录**。
 
 - 收到 `currentDesignPath` 时，读取该文件作为当前设计，确需提议变更目标时写 `proposalPath`。首稿和普通修改都用 `submit_result.data` 交付 `{kind: "app-design-result", baseRevision, design, goals, review}`。双图自身的 `kind: "app-design"` 放在 `design` 内。
 - 缺少宿主绘图上下文时，请用户从「应用绘图」场景启动会话。独立评测若通过显式参数提供 `designPath`，按[独立演示交付规则](references/authoring.md#独立演示交付规则)处理。
@@ -30,7 +30,7 @@ $ARGUMENTS
 
 **先核对模组与物理作业域，再画任务。** 绘图以该 JSON 为准。`skillsDirs` 加载的是 Agent 的 `SKILL.md`，两者用途不同。JSON 已列出的设备技能可用于绘图，直接按清单编排。用户指定的模组不在清单里时，直接告诉用户「清单没有该模组，无法绘制这套双图」，指出具体模组，本轮只回复。若用户要求某模组执行明显违背其物理载具形态或清单 `description` 作业域的动作（例如让地面载具/无人狗/`ugv`/`tb3` 在天上飞行巡检、让无人机水下潜航），绝不可当作普通能力缺口建 `gap.*` 污染图稿：本轮不发提问卡、不写 `proposalPath`、不调用 `submit_result`，直接用正文指出该载具的物理作业边界并建议改用清单内合适的模组（如空中巡检改用 `uav`）。用户未指定模组时，从清单选符合要求的模组；没有合适模组时说明无法绘图。仅当模组存在、所要求的动作符合该载具物理形态，只是当前清单缺少所需软件或外设技能时，才按原职责和顺序保留任务，在双图标为「能力缺失」。
 
-**验收动作分别留证。** 用户同时要求「每条异常都有人工结论」和「每条路径都记录」时，建立两个目标。异常路径汇合到「值守员给出明确人工结论」任务，再进入共用记录任务。正常和其他需要记录的路径也进入该记录任务。人工结论的 `mustVisit` 指向给出结论的任务，范围是异常出口。全路径记录的 `mustVisit` 指向记录任务，省略 `afterEdgeIds`。报警、派遣和结束节点都不能作为这两个动作的证据。收到必经校验错误时，修正路线或证据范围，继续指向实际完成该动作的任务。
+**验收动作分别留证。** 用户同时要求「每条异常都有人工结论」和「每条路径都记录」时，建立两个目标。异常路径汇合到「值守员给出明确人工结论」任务，再进入共用记录任务。正常和其他需要记录的路径也进入该记录任务。人工结论的 `mustVisit` 指向给出结论的任务，范围是异常出口。全路径记录的 `mustVisit` 指向记录任务，省略 `afterEdgeIds`。若不同分支由两个等效任务分别完成同一必做动作（如正常走「归档记录」、异常走合并后的「复核并归档记录」），可在 `mustVisit` 中传 `nodeIds: ["archive", "review-and-archive"]`。`mustVisit` 仅用于普通业务任务（`kind: "task"`）；报警、派遣、开始、结束以及判断节点（`kind: "decision"`，如「是否还有下一区域」）均不可填进 `mustVisit`（判断或循环目标省略 `mustVisit`，直接填 `workflowNodeIds` 与 `workflowEdgeIds`）。收到必经校验错误时，修正路线或证据范围，继续指向实际完成该动作的任务。
 
 **普通澄清只确定实现。** 用户选了节点、顺序、连线、技能或交接方式，就把选择用于本轮 `design` 和 `review`。若另一种实现也能满足原业务条件和结果，这个选择无需改变验收。原样沿用当前设计中的全部 `goals`；普通澄清的问句、选项、答案，以及 Agent 自己的建议，均不能作为新增目标或改写 `source`、`condition`、`acceptance` 的依据。
 
@@ -86,7 +86,7 @@ $ARGUMENTS
 
 ## 交付项目成果
 
-改图结束后，逐项目标复核。提交前检查 `data.kind` 是 `app-design-result`，`baseRevision` 等于读到的 `revision`，`design.kind` 是 `app-design`。用 `submit_result` 交付完整[项目成果](references/authoring.md#项目成果)，省略 `files`。普通改图原样沿用全部目标。确认调整已有目标后，按选中选项的 `after` 更新对应目标。
+改图结束后，逐项目标复核。提交前检查 `data.kind` 是 `app-design-result`，`baseRevision` 等于读到的 `revision`，`design.kind` 是 `app-design`。一次性调用 `submit_result({"data": ...})` 交付完整非空[项目成果](references/authoring.md#项目成果)，切勿传入空对象 `{}`，省略 `files`。普通改图原样沿用全部目标。确认调整已有目标后，按选中选项的 `after` 更新对应目标。
 
 `submit_result` 会核对图结构、节点与技能引用、必经路径，以及宿主已加载的模组清单。Agent 查清单并把缺失依据写入复核。收到校验错误时，用 `Read` 或直接查看本轮设计，按反馈修正 JSON 并重新复核后再提交。若修正会违背用户要求或改变业务目标，先解释具体冲突，再请用户选择。工具返回 `ok: true` 后直接用正文收尾。同一轮只交付一份正式成果。
 

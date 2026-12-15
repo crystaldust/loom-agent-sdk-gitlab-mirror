@@ -624,4 +624,190 @@ describe('Electron 项目设计保存', () => {
     blankEdge.review[0].mustVisit = { nodeId: 'dispatch', afterEdgeIds: ['   '] }
     expect(() => store.verify(saved, blankEdge, [])).toThrow(/afterEdgeIds/)
   }))
+
+  it('支持 mustVisit.nodeIds 分路等效必经、任务合并/串行插入边回溯与全路径支配免锁旧边', () => withStore(store => {
+    const viewport = { x: 0, y: 0, zoom: 1 }
+    const baseSubmission = {
+      kind: 'app-design-result',
+      baseRevision: null,
+      design: {
+        kind: 'app-design',
+        schemaVersion: 2,
+        title: '无人机巡逻归档基线',
+        workflow: {
+          viewport,
+          nodes: [
+            { id: 'start', position: { x: 0, y: 0 }, data: { kind: 'start', label: '开始' } },
+            { id: 'check-data', position: { x: 0, y: 100 }, data: { kind: 'decision', label: '数据是否有效？' } },
+            { id: 'detect', position: { x: 0, y: 200 }, data: { kind: 'decision', label: '是否发现异常？' } },
+            { id: 'manual-review', position: { x: 200, y: 300 }, data: { kind: 'task', label: '值班员人工复核' } },
+            { id: 'archive', position: { x: 0, y: 400 }, data: { kind: 'task', label: '归档记录' } },
+            { id: 'unknown', position: { x: -200, y: 300 }, data: { kind: 'task', label: '登记未知' } },
+            { id: 'end', position: { x: 0, y: 500 }, data: { kind: 'end', label: '结束' } },
+          ],
+          edges: [
+            { id: 'e-start', source: 'start', target: 'check-data' },
+            { id: 'data-valid', source: 'check-data', target: 'detect', label: '有效' },
+            { id: 'data-invalid', source: 'check-data', target: 'unknown', label: '无效' },
+            { id: 'no-anomaly', source: 'detect', target: 'archive', label: '无异常' },
+            { id: 'anomaly', source: 'detect', target: 'manual-review', label: '疑似异常' },
+            { id: 'review-to-archive', source: 'manual-review', target: 'archive', label: '已给出结论' },
+            { id: 'archive-end', source: 'archive', target: 'end' },
+            { id: 'unknown-end', source: 'unknown', target: 'end' },
+          ],
+        },
+        systemDesign: structuredClone(mockAppDesign.systemDesign),
+      },
+      goals: [{
+        id: 'archive-before-end',
+        source: '有效巡检归档',
+        condition: '数据有效',
+        acceptance: '结束前完成归档记录',
+      }],
+      review: [{
+        goalId: 'archive-before-end',
+        status: 'met',
+        note: '有效路径均经过归档',
+        workflowNodeIds: ['archive'],
+        mustVisit: { nodeId: 'archive', afterEdgeIds: ['no-anomaly', 'review-to-archive'] },
+      }],
+    }
+    const v1 = store.commit(store.read(), baseSubmission, [])
+
+    // 1) 在 manual-review 后串行插入无标签出边的备注任务（G11 场景）
+    const inserted = structuredClone(baseSubmission)
+    inserted.baseRevision = v1.revision
+    inserted.design.workflow.nodes.push({ id: 'paper-note', position: { x: 200, y: 350 }, data: { kind: 'task', label: '填写纸质备注' } })
+    inserted.design.workflow.edges = inserted.design.workflow.edges.filter(e => e.id !== 'review-to-archive')
+    inserted.design.workflow.edges.push(
+      { id: 'review-to-note', source: 'manual-review', target: 'paper-note' },
+      { id: 'note-to-archive', source: 'paper-note', target: 'archive' },
+    )
+    inserted.review[0].mustVisit = { nodeId: 'archive', afterEdgeIds: ['no-anomaly', 'review-to-note'] }
+    expect(() => store.verify(v1, inserted, [])).not.toThrow()
+
+    // 2) 异常分支将 manual-review 合并为 review-and-archive 直连 end，正常分支仍走 archive（G09 场景）
+    const mergedBranch = structuredClone(baseSubmission)
+    mergedBranch.baseRevision = v1.revision
+    mergedBranch.design.workflow.nodes = mergedBranch.design.workflow.nodes
+      .filter(n => n.id !== 'manual-review')
+      .concat([{ id: 'review-and-archive', position: { x: 200, y: 350 }, data: { kind: 'task', label: '复核结论并归档记录' } }])
+    mergedBranch.design.workflow.edges = mergedBranch.design.workflow.edges
+      .filter(e => e.id !== 'anomaly' && e.id !== 'review-to-archive')
+      .concat([
+        { id: 'anomaly', source: 'detect', target: 'review-and-archive', label: '疑似异常' },
+        { id: 'merged-end', source: 'review-and-archive', target: 'end' },
+      ])
+    mergedBranch.review[0].workflowNodeIds = ['archive', 'review-and-archive']
+    mergedBranch.review[0].mustVisit = {
+      nodeIds: ['archive', 'review-and-archive'],
+      afterEdgeIds: ['no-anomaly', 'anomaly'],
+    } as unknown as typeof mergedBranch.review[0]['mustVisit']
+    expect(() => store.verify(v1, mergedBranch, [])).not.toThrow()
+
+    // 若其中一条分支仍绕过两个候选归档节点直达 end，必须拦截
+    const brokenMerged = structuredClone(mergedBranch)
+    brokenMerged.design.workflow.edges.find(e => e.id === 'anomaly')!.target = 'end'
+    brokenMerged.design.workflow.edges.push({ id: 'keep-reach', source: 'detect', target: 'review-and-archive', label: '需深度复核' })
+    expect(() => store.verify(v1, brokenMerged, [])).toThrow(/绕过必经任务/)
+
+    // 2b) 保留原节点 ID manual-review 并将其出边 review-to-archive 直连 end，同时保留 review-to-archive 在 afterEdgeIds 中（G09 首投场景）
+    const inPlaceMerged = structuredClone(baseSubmission)
+    inPlaceMerged.baseRevision = v1.revision
+    inPlaceMerged.design.workflow.nodes.find(n => n.id === 'manual-review')!.data.label = '值班员复核结论并归档记录'
+    inPlaceMerged.design.workflow.edges.find(e => e.id === 'review-to-archive')!.target = 'end'
+    inPlaceMerged.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'review-to-archive'],
+    } as unknown as typeof inPlaceMerged.review[0]['mustVisit']
+    expect(() => store.verify(v1, inPlaceMerged, [])).not.toThrow()
+
+    // 3) mustVisit 误填判断节点时明确提示删除 mustVisit 改用 workflowNodeIds/workflowEdgeIds（G01 场景）
+    const decisionMustVisit = structuredClone(baseSubmission)
+    decisionMustVisit.baseRevision = v1.revision
+    decisionMustVisit.review[0].mustVisit = { nodeId: 'detect', afterEdgeIds: ['no-anomaly', 'review-to-archive'] }
+    expect(() => store.verify(v1, decisionMustVisit, [])).toThrow(/必须是任务节点.*删除.*mustVisit/)
+
+    // 4) 删除并行分发任务后保留单路现已支配全图所有路径（G19 Turn 3 场景）
+    const forkBase = {
+      kind: 'app-design-result',
+      baseRevision: v1.revision,
+      design: {
+        kind: 'app-design',
+        schemaVersion: 2,
+        title: '空地并行',
+        workflow: {
+          viewport,
+          nodes: [
+            { id: 'start', position: { x: 0, y: 0 }, data: { kind: 'start', label: '开始' } },
+            { id: 'dispatch', position: { x: 0, y: 100 }, data: { kind: 'task', label: '同时派出两路' } },
+            { id: 'uav-task', position: { x: -120, y: 200 }, data: { kind: 'task', label: '无人机巡查' } },
+            { id: 'ugv-task', position: { x: 120, y: 200 }, data: { kind: 'task', label: '机器狗巡查' } },
+            { id: 'end', position: { x: 0, y: 320 }, data: { kind: 'end', label: '结束' } },
+          ],
+          edges: [
+            { id: 's-d', source: 'start', target: 'dispatch' },
+            { id: 'to-uav', source: 'dispatch', target: 'uav-task' },
+            { id: 'to-ugv', source: 'dispatch', target: 'ugv-task' },
+            { id: 'uav-e', source: 'uav-task', target: 'end' },
+            { id: 'ugv-e', source: 'ugv-task', target: 'end' },
+          ],
+        },
+        systemDesign: structuredClone(mockAppDesign.systemDesign),
+      },
+      goals: [{ id: 'ugv-patrol', source: '机器狗巡查', condition: '派出机器狗', acceptance: '执行机器狗巡查' }],
+      review: [{
+        goalId: 'ugv-patrol',
+        status: 'met',
+        note: '机器狗分支执行巡查',
+        workflowNodeIds: ['ugv-task'],
+        mustVisit: { nodeId: 'ugv-task', afterEdgeIds: ['to-ugv'] },
+      }],
+    }
+    const v2 = store.commit(v1, forkBase, [{
+      interactionId: 'replace-to-fork',
+      option: '替换为并行',
+      changes: [
+        { goalId: 'archive-before-end', after: null },
+        { goalId: 'ugv-patrol', after: forkBase.goals[0] },
+      ],
+    }])
+    const singlePath = structuredClone(forkBase)
+    singlePath.baseRevision = v2.revision
+    singlePath.design.workflow.nodes = singlePath.design.workflow.nodes.filter(n => n.id !== 'dispatch' && n.id !== 'uav-task')
+    singlePath.design.workflow.edges = [
+      { id: 'start-to-ugv', source: 'start', target: 'ugv-task' },
+      { id: 'ugv-e', source: 'ugv-task', target: 'end' },
+    ]
+    singlePath.review[0].mustVisit = { nodeId: 'ugv-task', afterEdgeIds: ['start-to-ugv'] }
+    expect(() => store.verify(v2, singlePath, [])).not.toThrow()
+  }))
+
+  it('常驻助手未显式触发 Skill 时拦截漏填 data.kind 的双图成果，防止静默丢弃改图，同时放行非绘图结构化结果', () => withStore((store, root) => {
+    const run = new DrawingRun(store, root)
+    try {
+      run.runId = 'run-assistant-missing-kind'
+      const ctx = {
+        scene: 'assistant' as const,
+        projectDesign: store,
+        drawingRun: run,
+        drawingRequested: false,
+        allowedHostActions: new Set<string>(),
+      }
+      const { kind: _omitted, ...withoutKind } = mockDrawingResult(run.base, false)
+      expect(validateDrawingSubmission(store, ctx, {
+        runId: run.runId, data: withoutKind, filesCount: 0, signal: new AbortController().signal,
+      })).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
+
+      expect(validateDrawingSubmission(store, ctx, {
+        runId: run.runId, data: {}, filesCount: 0, signal: new AbortController().signal,
+      })).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
+
+      expect(validateDrawingSubmission(store, ctx, {
+        runId: run.runId, data: { answerSummary: '普通非绘图问答输出' }, filesCount: 0, signal: new AbortController().signal,
+      })).toEqual({ ok: true })
+    } finally {
+      run.dispose()
+    }
+  }))
 })
