@@ -248,4 +248,9 @@ it('rejects fabricated human or manual pseudo-skills in systemDesign and unbound
   ]
   hyphenModule.systemDesign.edges = []
   expect(() => validateCatalogDesign(parseAppDesign(hyphenModule), catalog)).toThrow('技能 uav-patrol 须填写模组')
+
+  const missingEnd = structuredClone(design)
+  missingEnd.workflow.nodes = missingEnd.workflow.nodes.filter(node => node.id !== 'end')
+  missingEnd.workflow.edges = [{ id: 'begin', source: 'start', target: 'patrol' }]
+  expect(() => parseAppDesign(missingEnd)).toThrow(/流程需要一个开始节点和一个结束节点.*开始与结束节点不可删除/)
 })

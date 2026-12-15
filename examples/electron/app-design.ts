@@ -133,7 +133,9 @@ function validateWorkflow({ nodes, edges }: Workflow, skills: ReadonlySet<string
   indexById(edges, 'workflow.edges')
   const starts = nodes.filter(node => node.data.kind === 'start')
   const ends = nodes.filter(node => node.data.kind === 'end')
-  if (starts.length !== 1 || ends.length !== 1) throw new Error('流程需要一个开始节点和一个结束节点')
+  if (starts.length !== 1 || ends.length !== 1) {
+    throw new Error('流程需要一个开始节点和一个结束节点：开始与结束节点不可删除，也不可与普通业务节点合并或伪装替代；若用户要求删除开始或结束节点，请勿发提问卡或调用 submit_result，直接用正文说明规范要求保留开始与结束节点')
+  }
 
   const outgoing = new Map<string, typeof edges>()
   const incoming = new Map<string, string[]>()
