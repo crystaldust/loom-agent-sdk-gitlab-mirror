@@ -2,6 +2,7 @@
 """Record evidence-backed acceptance progress in the active workspace."""
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import tempfile
 
 PLAN = "delivery/module-development/plan.json"
 PROGRESS = "delivery/module-development/progress.json"
+MILESTONES = "delivery/module-development/milestones.json"
 
 
 def read_json(path):
@@ -93,6 +95,64 @@ def save(path, document):
             temporary.unlink(missing_ok=True)
 
 
+def milestone_status(root, path):
+    if not path.exists():
+        return {"exists": False, "completed": [], "stale": [], "milestones": {}}
+    document = read_json(path)
+    if document.get("version") != 1 or not isinstance(document.get("milestones"), dict):
+        raise ValueError("Invalid milestone checkpoint format.")
+    completed = []
+    stale = []
+    details = {}
+    for step, entry in document["milestones"].items():
+        inputs = entry.get("inputs") or {}
+        changed = []
+        for rel, recorded_sha in inputs.items():
+            try:
+                current_sha = digest(workspace_file(root, rel))
+                if current_sha != recorded_sha:
+                    changed.append(rel)
+            except ValueError:
+                changed.append(rel)
+        valid = len(changed) == 0
+        if valid:
+            completed.append(step)
+        else:
+            stale.append(step)
+        details[step] = {**entry, "valid": valid, "changed_inputs": changed}
+    return {"exists": True, "completed": completed, "stale": stale, "milestones": details}
+
+
+def handle_milestone(args, root):
+    rel_file = MILESTONES if args.file == PROGRESS else args.file
+    path = (root / rel_file).resolve()
+    path.relative_to(root)
+    if args.action == "status":
+        return milestone_status(root, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(f".{path.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == "clear":
+            path.unlink(missing_ok=True)
+            return {"exists": False, "completed": [], "stale": [], "milestones": {}}
+        if path.exists():
+            document = read_json(path)
+            if document.get("version") != 1 or not isinstance(document.get("milestones"), dict):
+                raise ValueError("Invalid milestone checkpoint format.")
+        else:
+            document = {"version": 1, "milestones": {}}
+        inputs = fingerprint(root, args.input or [])
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "inputs": inputs,
+        }
+        if args.note:
+            entry["note"] = args.note
+        document["milestones"][args.step] = entry
+        save(path, document)
+    return milestone_status(root, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -107,10 +167,21 @@ def main():
     record.add_argument("--mission", required=True)
     record.add_argument("--terminal", required=True)
     record.add_argument("--report", required=True)
+    milestone = commands.add_parser("milestone")
+    milestone_sub = milestone.add_subparsers(dest="action", required=True)
+    milestone_sub.add_parser("status")
+    milestone_sub.add_parser("clear")
+    mark = milestone_sub.add_parser("mark")
+    mark.add_argument("step")
+    mark.add_argument("--input", action="append", default=[])
+    mark.add_argument("--note", default="")
     args = parser.parse_args()
     root = args.workspace.resolve()
     path = (root / args.file).resolve()
     try:
+        if args.command == "milestone":
+            print(json.dumps(handle_milestone(args, root), ensure_ascii=False, indent=2))
+            return 0
         path.relative_to(root)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.with_name(f".{path.name}.lock").open("a") as lock:
