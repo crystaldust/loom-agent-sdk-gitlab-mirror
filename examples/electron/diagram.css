@@ -167,7 +167,8 @@
   text-align: center;
   padding: 8px 20px;
   border-radius: 999px;
-  background: linear-gradient(180deg, #ecfdf5 0%, #d1fae5 100%);
+  background-color: #d1fae5;
+  background-image: linear-gradient(180deg, #ecfdf5 0%, #d1fae5 100%);
   border-color: #34d399;
   box-shadow: 0 2px 6px rgb(16 185 129 / 12%);
 }
@@ -178,7 +179,8 @@
 }
 
 .diagram-node[data-kind="decision"] {
-  background: linear-gradient(180deg, #eff6ff 0%, #dbeafe 100%);
+  background-color: #dbeafe;
+  background-image: linear-gradient(180deg, #eff6ff 0%, #dbeafe 100%);
   border-color: #60a5fa;
   border-radius: 8px;
   box-shadow: 0 2px 6px rgb(59 130 246 / 10%);
@@ -189,7 +191,8 @@
 }
 
 .diagram-node[data-kind="business"] {
-  background: linear-gradient(180deg, #eff6ff 0%, #e0f2fe 100%);
+  background-color: #e0f2fe;
+  background-image: linear-gradient(180deg, #eff6ff 0%, #e0f2fe 100%);
   border-color: #60a5fa;
 }
 .diagram-node[data-kind="business"] .diagram-node-kind {
@@ -198,7 +201,8 @@
 }
 
 .diagram-node[data-kind="composite"] {
-  background: linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%);
+  background-color: #eef2ff;
+  background-image: linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%);
   border-color: #a5b4fc;
 }
 .diagram-node[data-kind="composite"] .diagram-node-kind {
@@ -235,7 +239,8 @@
 }
 .diagram-node[data-status="missing"] {
   border: 1.5px solid #dc2626;
-  background: linear-gradient(180deg, #fff5f5 0%, #fef2f2 100%);
+  background-color: #fef2f2;
+  background-image: linear-gradient(180deg, #fff5f5 0%, #fef2f2 100%);
   box-shadow: 0 2px 8px rgb(220 38 38 / 12%);
 }
 .diagram-node[data-status="missing"] .diagram-node-kind {

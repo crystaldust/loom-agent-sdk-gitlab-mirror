@@ -4,7 +4,7 @@
  */
 import type { InteractionResponse, PendingInteraction } from '@loom/agent-sdk'
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { goalProposalSchema, readDesignJson, type Goal, type GoalChange, type GoalConfirmation, type ProjectDesignStore } from './project-design'
 import { writePrivateFile, writePrivateJsonFile } from './settings'
@@ -34,10 +34,12 @@ function normalizeMatchText(value: string): string {
     .replace(/[？?！!。，,：:；;\s]+$/g, '')
 }
 
-function stripLabelAnnotation(value: string): string {
+const uiTagPattern = /\s*\((?:推荐|默认|选填|可选|建议|首选|recommended|default|optional)\)\s*$/i
+
+function stripUiAnnotation(value: string): string {
   let current = normalizeMatchText(value)
   while (true) {
-    const stripped = current.replace(/\s*\([^()]{1,40}\)\s*$/, '').trim()
+    const stripped = current.replace(uiTagPattern, '').trim()
     if (stripped === current || stripped.length < 2) break
     current = stripped
   }
@@ -52,66 +54,60 @@ function questionsMatch(proposalQuestion: string, askedQuestion: string): boolea
   return false
 }
 
-function compactLabelChars(value: string): string {
-  return stripLabelAnnotation(value).replace(/[\s，,。：:；;、·\-—"'“”‘’「」『』【】[\]()]/g, '').toLowerCase()
+const polarityPattern = /不保留|保留|跳过|取消|移除|删除|去掉|省略|不|免|无|非|未/g
+
+function polaritySequence(value: string): string {
+  return (value.match(polarityPattern) ?? []).join('|')
 }
 
-const negationPattern = /跳过|取消|移除|删除|去掉|省略|不|免|无|非|未/g
-
-function negationSignature(value: string): string {
-  const matches = value.match(negationPattern) ?? []
-  return [...new Set(matches)].sort().join('|')
+function splitCompactClauses(value: string): string[] {
+  return stripUiAnnotation(value)
+    .split(/[，,。；;：:()]+/)
+    .map(clause => clause.replace(/[\s、·\-—"'“”‘’「」『』【】[\]]/g, '').toLowerCase())
+    .filter(Boolean)
 }
 
-function isOrderedSubsequence(shorter: string, longer: string): boolean {
-  if (shorter.length < 4 || shorter.length > longer.length || shorter.length / longer.length < 0.45) return false
-  let sIdx = 0
-  for (let lIdx = 0; lIdx < longer.length && sIdx < shorter.length; lIdx++) {
-    if (longer[lIdx] === shorter[sIdx]) sIdx++
-  }
-  return sIdx === shorter.length
+function clausesContiguousMatch(clauseA: string, clauseB: string): boolean {
+  const [shorter, longer] = clauseA.length <= clauseB.length ? [clauseA, clauseB] : [clauseB, clauseA]
+  if (shorter.length < 4 || shorter.length / longer.length < 0.5) return false
+  return longer.includes(shorter)
 }
 
 function abbreviatedLabelsMatch(proposalLabel: string, askedLabel: string): boolean {
-  if (negationSignature(stripLabelAnnotation(proposalLabel)) !== negationSignature(stripLabelAnnotation(askedLabel))) {
+  const pClean = stripUiAnnotation(proposalLabel)
+  const qClean = stripUiAnnotation(askedLabel)
+  if (polaritySequence(pClean) !== polaritySequence(qClean)) {
     return false
   }
-  const pCompact = compactLabelChars(proposalLabel)
-  const qCompact = compactLabelChars(askedLabel)
-  return isOrderedSubsequence(qCompact, pCompact) || isOrderedSubsequence(pCompact, qCompact)
+  const pClauses = splitCompactClauses(pClean)
+  const qClauses = splitCompactClauses(qClean)
+  if (pClauses.length === 0 || pClauses.length !== qClauses.length) return false
+  return pClauses.every((pClause, idx) => clausesContiguousMatch(pClause, qClauses[idx]))
 }
 
-type ProposalOption = { label: string; changes: GoalChange[] }
+type ProposalOption = { label: string; description?: string; changes: GoalChange[] }
 type AskedOption = { label: string; description?: string }
+
+function isCancelOptionLabel(value: string): boolean {
+  const norm = stripUiAnnotation(value)
+  return norm === cancelOption || (norm.startsWith(`${cancelOption}(`) && norm.endsWith(')'))
+}
 
 function alignProposalOptions(proposalOptions: ProposalOption[], askedOptions: AskedOption[]): ProposalOption[] | undefined {
   let candidates = proposalOptions
-  const askedLastStem = askedOptions.length > 0 ? stripLabelAnnotation(askedOptions[askedOptions.length - 1].label) : ''
   if (askedOptions.length === proposalOptions.length + 1
-    && askedLastStem === cancelOption
-    && !proposalOptions.some(option => stripLabelAnnotation(option.label) === cancelOption)) {
+    && isCancelOptionLabel(askedOptions[askedOptions.length - 1].label)
+    && !proposalOptions.some(option => isCancelOptionLabel(option.label))) {
     candidates = [...proposalOptions, { label: askedOptions[askedOptions.length - 1].label, changes: [] }]
   }
 
-  const countStems = (labels: string[]) => {
-    const counts = new Map<string, number>()
-    for (const label of labels) {
-      const stem = stripLabelAnnotation(label)
-      counts.set(stem, (counts.get(stem) ?? 0) + 1)
-    }
-    return counts
-  }
-  const candidateStemCounts = countStems(candidates.map(option => option.label))
-  const askedStemCounts = countStems(askedOptions.map(option => option.label))
-
   const matchesStrict = (proposalOpt: ProposalOption, askedOpt: AskedOption): boolean => {
-    const pNorm = normalizeMatchText(proposalOpt.label)
-    const qNorm = normalizeMatchText(askedOpt.label)
-    if (pNorm === qNorm) return true
-    if (askedOpt.description && pNorm === normalizeMatchText(`${askedOpt.label}(${askedOpt.description})`)) return true
-    const pStem = stripLabelAnnotation(proposalOpt.label)
-    const qStem = stripLabelAnnotation(askedOpt.label)
-    return pStem === qStem && candidateStemCounts.get(pStem) === 1 && askedStemCounts.get(qStem) === 1
+    const pClean = stripUiAnnotation(proposalOpt.label)
+    const qClean = stripUiAnnotation(askedOpt.label)
+    if (pClean === qClean) return true
+    if (askedOpt.description && pClean === stripUiAnnotation(`${askedOpt.label}(${askedOpt.description})`)) return true
+    if (proposalOpt.description && qClean === stripUiAnnotation(`${proposalOpt.label}(${proposalOpt.description})`)) return true
+    return false
   }
 
   const matchesWithAbbreviation = (pIdx: number, qIdx: number): boolean => {
@@ -141,7 +137,7 @@ function alignProposalOptions(proposalOptions: ProposalOption[], askedOptions: A
     if (matchingIndices.length === 1 && !usedCandidates.has(matchingIndices[0])) {
       usedCandidates.add(matchingIndices[0])
       aligned.push({ label: askedOpt.label, changes: candidates[matchingIndices[0]].changes })
-    } else if (matchingIndices.length === 0 && stripLabelAnnotation(askedOpt.label) === cancelOption) {
+    } else if (matchingIndices.length === 0 && isCancelOptionLabel(askedOpt.label)) {
       aligned.push({ label: askedOpt.label, changes: [] })
     } else {
       return undefined
@@ -167,6 +163,26 @@ export class DrawingSessionWorkspace {
     if (realpathSync(this.directory) !== this.directory) throw new Error('绘图会话目录已变化')
     return new DrawingRun(store, this.directory, catalog, {
       path: this.contextPath, authoringSource: this.authoringSource, previousSaveError,
+    })
+  }
+
+  containsPath(workspaceRoot: string, file: string): boolean {
+    const target = resolve(workspaceRoot, file)
+    const candidates = [target]
+    try {
+      candidates.push(realpathSync(target))
+    } catch {
+      try {
+        candidates.push(join(realpathSync(dirname(target)), basename(target)))
+      } catch {
+        // 不存在的上级目录不可能是当前已创建的绘图会话目录。
+      }
+    }
+    const normalize = (value: string) => process.platform === 'linux' ? value : value.toLowerCase()
+    const root = normalize(this.directory)
+    return candidates.some(candidate => {
+      const norm = normalize(candidate)
+      return norm === root || norm.startsWith(root + sep)
     })
   }
 
@@ -223,7 +239,7 @@ export class DrawingRun {
     this.questionsAskedCount += 1
     const [question] = interaction.questions
     const canCancel = interaction.questions.length === 1 && !question.multiSelect
-      && question.options?.some(option => stripLabelAnnotation(option.label) === cancelOption) === true
+      && question.options?.some(option => isCancelOptionLabel(option.label)) === true
     const proposal = this.bindGoalProposal(interaction)
     const display = proposal?.display ?? interaction
     if (canCancel || proposal) {
@@ -246,7 +262,7 @@ export class DrawingRun {
     if (!this.context) return {}
     const parent = dirname(this.directory)
     if (!basename(parent).startsWith('.loom-drawing-session-')) return {}
-    let strayRaw: string | undefined
+    const strayRaws: string[] = []
     try {
       const currentName = basename(this.directory)
       for (const name of readdirSync(parent)) {
@@ -254,7 +270,7 @@ export class DrawingRun {
         const strayDir = join(parent, name)
         try {
           const candidate = readDesignJson(join(strayDir, 'goal-proposal.json'))
-          if (candidate !== undefined) strayRaw = candidate
+          if (candidate !== undefined) strayRaws.push(candidate)
         } catch {
           // 清理上一轮残留目录即可，不阻塞正常提问。
         } finally {
@@ -264,7 +280,10 @@ export class DrawingRun {
     } catch {
       return {}
     }
-    return strayRaw !== undefined ? { raw: strayRaw, fromStrayDirectory: true } : {}
+    if (strayRaws.length > 1) {
+      return { readError: '检测到多个历史残留目录中的 goal-proposal.json，已全部清理，请重新写入本轮 proposalPath' }
+    }
+    return strayRaws.length === 1 ? { raw: strayRaws[0], fromStrayDirectory: true } : {}
   }
 
   private bindGoalProposal(interaction: Question): Pick<BoundQuestion, 'display' | 'options'> | undefined {
@@ -405,7 +424,7 @@ export class DrawingRun {
     if (!question || question.responding !== undefined || response.kind !== 'question') return submit()
     const answer = response.answers?.[question.display.questions[0].id]
     const changes = typeof answer === 'string' ? question.options?.get(answer) : undefined
-    if (question.canCancel && typeof answer === 'string' && stripLabelAnnotation(answer) === cancelOption) {
+    if (question.canCancel && typeof answer === 'string' && isCancelOptionLabel(answer)) {
       question.responding = 'cancel'
     } else {
       question.responding = typeof answer === 'string' && changes?.length

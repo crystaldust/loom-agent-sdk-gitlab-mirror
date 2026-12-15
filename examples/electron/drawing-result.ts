@@ -1,8 +1,8 @@
 /** 校验并保存宿主收到的结构化绘图成果。 */
-import type { RunResult, SubmittedResultValidationInput, SubmittedResultValidationOutcome } from '@loom/agent-sdk'
+import type { AgentEvent, RunResult, SubmittedResultValidationInput, SubmittedResultValidationOutcome } from '@loom/agent-sdk'
 import { APP_DESIGN_SKILL, parseAppDesign, type AppDesign } from './app-design'
 import { diagramSkillRestrictions, readDiagramCatalog, validateCatalogDesign, type DiagramCatalog } from './diagram-availability'
-import type { DrawingRun } from './drawing-run'
+import type { DrawingRun, DrawingSessionWorkspace } from './drawing-run'
 import { readHostActionResult, type HostActionResult } from './host-actions'
 import type { ExampleScene } from './platform-knowledge'
 import { PROJECT_DESIGN_RESULT_KIND, type ProjectDesignStore } from './project-design'
@@ -20,12 +20,33 @@ function resultKind(data: unknown): unknown {
   return data && typeof data === 'object' && 'kind' in data ? data.kind : undefined
 }
 
+export function activatesDrawingRequest(
+  event: AgentEvent,
+  workspaceRoot: string,
+  workspace?: DrawingSessionWorkspace,
+): boolean {
+  if (event.type === 'context.skill_invoked' && event.skill.name === APP_DESIGN_SKILL) return true
+  if (event.type === 'tool.started'
+    && (event.toolName === 'Read' || event.toolName === 'Write' || event.toolName === 'Edit')
+    && typeof event.input.file_path === 'string'
+    && workspace?.containsPath(workspaceRoot, event.input.file_path)) {
+    return true
+  }
+  return false
+}
+
 function looksLikeIncompleteDrawingPayload(data: unknown): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false
   const record = data as Record<string, unknown>
-  if (Object.keys(record).length === 0) return true
-  return 'design' in record || 'baseRevision' in record || 'workflow' in record || 'systemDesign' in record
-    || ('goals' in record && 'review' in record)
+  if ('kind' in record && typeof record.kind === 'string' && record.kind.trim() !== '') return false
+  if ('baseRevision' in record || ('workflow' in record && 'systemDesign' in record) || ('goals' in record && 'review' in record)) {
+    return true
+  }
+  if ('design' in record && typeof record.design === 'object' && record.design !== null) {
+    const inner = record.design as Record<string, unknown>
+    return inner.kind === 'app-design' || 'workflow' in inner || 'systemDesign' in inner
+  }
+  return false
 }
 
 function diagramFromCatalog(data: AppDesign, catalog?: DiagramCatalog): StoredDiagram {
@@ -67,7 +88,7 @@ export function validateDrawingSubmission(project: ProjectDesignStore, context: 
 type CompletedDrawingOutput = { hostActions: HostActionResult } | { diagram: StoredDiagram; savedProject: boolean }
 
 export function completeDrawingResult({ runId, result }: { runId: string; result: RunResult }, {
-  projectDesign, drawingRun, allowedHostActions,
+  projectDesign, drawingRun, drawingRequested, allowedHostActions,
 }: DrawingContext, { docker, knowledgeDir }: {
   docker: boolean; knowledgeDir?: string
 }): CompletedDrawingOutput | undefined {
@@ -83,7 +104,7 @@ export function completeDrawingResult({ runId, result }: { runId: string; result
     }
     return { diagram: diagramFromCatalog(drawingRun.commit(data).design, drawingRun.catalog ?? undefined), savedProject: true }
   }
-  const invokedDesign = invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)
+  const invokedDesign = Boolean(drawingRequested) || invokedSkills.some(skill => skill.name === APP_DESIGN_SKILL)
   if ((!docker && kind === 'app-design') || (projectDesign && invokedDesign && files.length)) {
     throw new Error('项目绘图需要把完整双图和复核放在 submit_result.data，省略 files')
   }

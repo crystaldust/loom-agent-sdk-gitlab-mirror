@@ -49,7 +49,7 @@ const proposalOptionSchema = z.strictObject({
   description: z.string().optional(),
   preview: z.string().optional(),
   changes: z.array(proposalChangeSchema),
-}).transform(({ label, changes }) => ({ label, changes }))
+}).transform(({ label, description, changes }) => ({ label, ...(description !== undefined ? { description } : {}), changes }))
 const confirmationSchema = z.strictObject({ interactionId: text, option: text, changes: z.array(changeSchema) })
 const content = {
   design: z.unknown(), goals: z.array(legacyGoalSchema).min(1), review: z.array(reviewSchema),
@@ -244,20 +244,26 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
     }
     return undefined
   }
-  const resolveRetainedOrUpstreamEdge = (edgeId: string): { edge: AppDesign['workflow']['edges'][number]; viaUpstream: boolean } | undefined => {
-    const direct = resolveDirectRetainedEdge(edgeId)
-    if (direct) return { edge: direct, viaUpstream: false }
+  const resolveUpstreamEdge = (
+    edgeId: string,
+    targetSet: ReadonlySet<string>,
+    prevTargets: ReadonlySet<string>,
+  ) => {
     const old = priorEdges.get(edgeId)
     if (!old) return undefined
     const visitedTasks = new Set<string>()
     let cursor = old.source
-    while (!byNode.has(cursor) && priorNodes.get(cursor)?.data.kind === 'task' && !visitedTasks.has(cursor)) {
+    while (
+      (!byNode.has(cursor) || (targetSet.has(cursor) && !prevTargets.has(cursor)))
+      && priorNodes.get(cursor)?.data.kind === 'task'
+      && !visitedTasks.has(cursor)
+    ) {
       visitedTasks.add(cursor)
       const inc = priorIncoming.get(cursor) ?? []
       if (inc.length !== 1) break
       const prevEdge = inc[0]
       const up = resolveDirectRetainedEdge(prevEdge.id)
-      if (up) return { edge: up, viaUpstream: true }
+      if (up) return up
       cursor = prevEdge.source
     }
     return undefined
@@ -292,18 +298,32 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
         }
       }
       const targetSet = new Set(visitIds)
+      const prevTargets = new Set(previous?.mustVisit ? (previous.mustVisit.nodeIds ?? [previous.mustVisit.nodeId]) : [])
       const from = rule.afterEdgeIds?.map(id => {
         const edge = byEdge.get(id)
         if (!edge) throw new Error(`${label} 的必经分支 ${id} 已失效，请更新 review.mustVisit.afterEdgeIds`)
         if (item.outsideScopeEdgeIds?.includes(id)) throw new Error(`${label} 的必经分支 ${id} 不能同时被排除`)
-        return targetSet.has(edge.source) ? edge.source : edge.target
+        const mergedInPlace = Boolean(
+          previous?.mustVisit && priorNodes.has(edge.source) && targetSet.has(edge.source) && !prevTargets.has(edge.source),
+        )
+        return mergedInPlace ? edge.source : edge.target
       }) ?? [start]
       const globallyMandatory = !canReachEndBypassing([start], targetSet)
       if (rule.afterEdgeIds && previous?.mustVisit?.afterEdgeIds && !globallyMandatory) {
         const included = new Set(rule.afterEdgeIds)
         const matched = new Set<string>()
         for (const id of new Set(previous.mustVisit.afterEdgeIds)) {
-          const resolved = resolveRetainedOrUpstreamEdge(id)
+          const direct = resolveDirectRetainedEdge(id)
+          const upstream = (!direct || !included.has(direct.id))
+            ? resolveUpstreamEdge(id, targetSet, prevTargets)
+            : undefined
+          const resolved = direct && included.has(direct.id)
+            ? { edge: direct, viaUpstream: false }
+            : upstream
+              ? { edge: upstream, viaUpstream: true }
+              : direct
+                ? { edge: direct, viaUpstream: false }
+                : undefined
           if (!resolved || (!resolved.viaUpstream && matched.has(resolved.edge.id))) {
             throw new Error(
               `${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口（若全路径均必经该任务，可直接省略 mustVisit.afterEdgeIds）`,
@@ -312,7 +332,7 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
           if (!included.has(resolved.edge.id)) {
             throw new Error(`${label} 的必经校验须覆盖出口 ${resolved.edge.id}（请将该边加入 mustVisit.afterEdgeIds，或若全路径均必经该任务则省略 afterEdgeIds）`)
           }
-          matched.add(resolved.edge.id)
+          if (!resolved.viaUpstream) matched.add(resolved.edge.id)
         }
       }
       // 跳过必经任务后仍能到达终点，说明存在漏做路径。

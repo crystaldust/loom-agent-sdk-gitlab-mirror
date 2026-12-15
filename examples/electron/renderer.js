@@ -471,7 +471,18 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     const fragment = document.createDocumentFragment()
     let appended = 0
     for (const turn of turns || []) {
+      const pendingQs = Array.isArray(turn.resolvedQuestions) ? turn.resolvedQuestions : []
+      let qIdx = 0
+      const flushQuestionsBefore = (msgTimestamp) => {
+        while (qIdx < pendingQs.length) {
+          const q = pendingQs[qIdx]
+          if (msgTimestamp !== undefined && (q.timestamp === undefined || q.timestamp > msgTimestamp)) break
+          if (appendResolvedQuestionCard(fragment, q)) appended += 1
+          qIdx += 1
+        }
+      }
       for (const msg of turn.messages || []) {
+        if (msg.role !== 'user') flushQuestionsBefore(msg.timestamp)
         if (messageNodes.has(msg.messageId)) continue
         const node = createMessageNode(msg.role)
         setMessageText(node, msg.text, true)
@@ -481,6 +492,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         fragment.appendChild(node)
         appended += 1
       }
+      flushQuestionsBefore(undefined)
       if (turn.status !== 'completed') {
         const statusId = `status-${turn.runId}`
         if (!messageNodes.has(statusId)) {
@@ -665,6 +677,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         if (item.toolActivity) renderToolActivity(item.toolActivity, item.runId)
         else if (item.diagram) appendDesignCard(messagesEl, item.id, item.diagram)
         else if (item.hostActions) appendHostActions(messagesEl, item.runId, item.hostActions)
+        else if (item.resolvedQuestion) appendResolvedQuestionCard(messagesEl, item.resolvedQuestion)
         else if (item.role === 'thinking') {
           renderThinkingBlock(item.runId, item.id, item.text, item.status === 'completed', {
             timestamp: item.timestamp, finishedAt: item.thinkingFinishedAt,
@@ -1126,7 +1139,36 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     return desc && desc !== lbl ? desc : ''
   }
 
-  function resolveQuestionCard(card, interaction, submittedAnswers) {
+  function parseMultiSelectAnswer(answerValue, options) {
+    if (!answerValue) return { selected: [], custom: '' }
+    const knownLabels = (Array.isArray(options) ? options : [])
+      .map((o) => String(o?.label ?? '').trim())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length)
+    let rest = answerValue.trim()
+    const matched = []
+    const customParts = []
+    while (rest.length > 0) {
+      const hit = knownLabels.find(
+        (lbl) => rest === lbl || (rest.startsWith(lbl) && /^\s*,/.test(rest.slice(lbl.length))),
+      )
+      if (hit) {
+        matched.push(hit)
+        rest = rest.slice(hit.length).replace(/^\s*,\s*/, '').trim()
+      } else {
+        const commaIdx = rest.indexOf(',')
+        if (commaIdx < 0) {
+          customParts.push(rest)
+          break
+        }
+        customParts.push(rest.slice(0, commaIdx).trim())
+        rest = rest.slice(commaIdx + 1).trim()
+      }
+    }
+    return { selected: matched, custom: customParts.filter(Boolean).join(', ') }
+  }
+
+  function resolveQuestionCard(card, interaction, submittedAnswers, selectedLabelsByKey = null, customAnswersByKey = null) {
     if (!card || card.dataset.resolvedInteractionId) return
     const idKey = String(interaction.interactionId)
     pendingQuestionRecords.delete(idKey)
@@ -1153,10 +1195,18 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
       questions.forEach((q, idx) => {
         const qKey = q.id || `q_${idx}`
         const answerValue = String(submittedAnswers?.[qKey] ?? '').trim()
+        const explicitSelected = Array.isArray(selectedLabelsByKey?.[qKey]) ? selectedLabelsByKey[qKey] : null
+        const explicitCustom = typeof customAnswersByKey?.[qKey] === 'string' ? customAnswersByKey[qKey].trim() : null
+        const parsedMulti = !explicitSelected && q.multiSelect
+          ? parseMultiSelectAnswer(answerValue, q.options)
+          : null
+        const resolvedCustomText = explicitCustom !== null ? explicitCustom : (parsedMulti ? parsedMulti.custom : '')
         const selectedLabels = new Set(
-          q.multiSelect
-            ? answerValue.split(',').map((s) => s.trim()).filter(Boolean)
-            : answerValue ? [answerValue] : [],
+          explicitSelected
+            ? explicitSelected
+            : parsedMulti
+              ? parsedMulti.selected
+              : answerValue ? [answerValue] : [],
         )
         const qBlock = document.createElement('div')
         qBlock.style.display = 'flex'
@@ -1203,12 +1253,13 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
             }
             list.appendChild(item)
           }
-          if (answerValue && !matchedAnyOption) {
+          const customToRender = resolvedCustomText || (answerValue && !matchedAnyOption ? answerValue : '')
+          if (customToRender) {
             const customItem = document.createElement('li')
             customItem.className = 'resolved-option-item is-selected'
             const lbl = document.createElement('div')
             lbl.className = 'resolved-option-label'
-            lbl.textContent = `✓ 自定义回答：${answerValue}`
+            lbl.textContent = `✓ 自定义回答：${customToRender}`
             customItem.appendChild(lbl)
             list.appendChild(customItem)
           }
@@ -1225,6 +1276,19 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     card.replaceChildren(fragment)
   }
 
+  function appendResolvedQuestionCard(container, resolvedQuestion) {
+    if (!resolvedQuestion || !resolvedQuestion.interactionId) return false
+    const escapedId = CSS.escape(String(resolvedQuestion.interactionId))
+    const selector = `[data-interaction-id="${escapedId}"], [data-resolved-interaction-id="${escapedId}"]`
+    if (messagesEl.querySelector(selector)) return false
+    if (container !== messagesEl && container.querySelector?.(selector)) return false
+    const card = document.createElement('div')
+    card.className = 'card'
+    resolveQuestionCard(card, resolvedQuestion, resolvedQuestion.answers)
+    container.appendChild(card)
+    return true
+  }
+
   function appendInteractionCard(interaction) {
     removeEmptyState()
     const escapedId = CSS.escape(String(interaction.interactionId))
@@ -1235,23 +1299,34 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
     const idKey = String(interaction.interactionId)
     if (interaction.kind !== 'approval') {
-      pendingQuestionRecords.set(idKey, { interaction, submittedAnswers: null })
+      pendingQuestionRecords.set(idKey, {
+        interaction,
+        submittedAnswers: null,
+        selectedLabels: null,
+        customAnswers: null,
+      })
     }
 
     const card = document.createElement('div')
     card.className = 'card'
     card.dataset.interactionId = interaction.interactionId
 
-    const finishRespond = async (payload, setDisabled) => {
+    const finishRespond = async (payload, setDisabled, meta = null) => {
       setDisabled(true)
       const record = pendingQuestionRecords.get(idKey)
       if (record && payload.kind === 'question') {
         record.submittedAnswers = payload.answers
+        record.selectedLabels = meta?.selectedLabels ?? null
+        record.customAnswers = meta?.customAnswers ?? null
       }
       try {
         const receipt = await window.agentChat.respond(payload)
+        if (!card.isConnected) {
+          pendingQuestionRecords.delete(idKey)
+          return
+        }
         if (payload.kind === 'question' && (!receipt || receipt.status === 'applied' || receipt.status === 'duplicate')) {
-          resolveQuestionCard(card, interaction, payload.answers)
+          resolveQuestionCard(card, interaction, payload.answers, meta?.selectedLabels ?? null, meta?.customAnswers ?? null)
         } else {
           pendingQuestionRecords.delete(idKey)
           card.remove()
@@ -1260,7 +1335,15 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           appendMessage(`int-${interaction.interactionId}`, 'system', `交互已结束 (${receipt.status})`)
         }
       } catch (err) {
-        if (record) record.submittedAnswers = null
+        if (!card.isConnected) {
+          pendingQuestionRecords.delete(idKey)
+          return
+        }
+        if (record) {
+          record.submittedAnswers = null
+          record.selectedLabels = null
+          record.customAnswers = null
+        }
         setDisabled(false)
         appendMessage(`int-err-${Date.now()}`, 'system', `交互提交失败: ${err.message || err}`)
       }
@@ -1296,6 +1379,8 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     } else {
       const questions = Array.isArray(interaction.questions) ? interaction.questions : []
       const answers = {}
+      const selectedLabelsByKey = {}
+      const customAnswersByKey = {}
       const inputs = []
       const allButtons = []
 
@@ -1366,6 +1451,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
                       answers: { [qKey]: opt.label },
                     },
                     setAllDisabled,
+                    { selectedLabels: { [qKey]: [opt.label] }, customAnswers: {} },
                   )
                   return
                 }
@@ -1373,10 +1459,14 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
                   if (selectedSet.has(opt.label)) selectedSet.delete(opt.label)
                   else selectedSet.add(opt.label)
                   btn.style.outline = selectedSet.has(opt.label) ? '2px solid var(--accent)' : ''
-                  answers[qKey] = [...selectedSet].join(', ')
+                  selectedLabelsByKey[qKey] = [...selectedSet]
+                  const custom = customAnswersByKey[qKey] || ''
+                  answers[qKey] = [...selectedSet, ...(custom ? [custom] : [])].join(', ')
                 } else {
                   for (const b of optionBtns) b.style.outline = ''
                   btn.style.outline = '2px solid var(--accent)'
+                  selectedLabelsByKey[qKey] = [opt.label]
+                  delete customAnswersByKey[qKey]
                   answers[qKey] = opt.label
                 }
               }
@@ -1400,11 +1490,22 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
           customInput.addEventListener('input', () => {
             const custom = customInput.value.trim()
-            if (custom) {
+            if (q.multiSelect) {
+              if (custom) customAnswersByKey[qKey] = custom
+              else delete customAnswersByKey[qKey]
+              const combined = [...selectedSet, ...(custom ? [custom] : [])].join(', ')
+              if (combined) answers[qKey] = combined
+              else delete answers[qKey]
+            } else if (custom) {
+              customAnswersByKey[qKey] = custom
+              selectedLabelsByKey[qKey] = []
               answers[qKey] = custom
               for (const b of optionBtns) b.style.outline = ''
-            } else if (!Array.isArray(q.options) || q.options.length === 0) {
-              delete answers[qKey]
+            } else {
+              delete customAnswersByKey[qKey]
+              if (!Array.isArray(q.options) || q.options.length === 0) {
+                delete answers[qKey]
+              }
             }
           })
           qBlock.appendChild(customInput)
@@ -1424,6 +1525,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
               answers: payloadAnswers,
             },
             setAllDisabled,
+            { selectedLabels: { ...selectedLabelsByKey }, customAnswers: { ...customAnswersByKey } },
           )
         }
         card.appendChild(submitBtn)
@@ -1695,7 +1797,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         )
         const record = pendingQuestionRecords.get(idKey)
         if (card && record?.submittedAnswers && (!ev.resolution || ev.resolution === 'responded')) {
-          resolveQuestionCard(card, record.interaction, record.submittedAnswers)
+          resolveQuestionCard(card, record.interaction, record.submittedAnswers, record.selectedLabels, record.customAnswers)
         } else {
           pendingQuestionRecords.delete(idKey)
           if (card) card.remove()
@@ -2156,6 +2258,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     statusHintText = ''
     usageEl.textContent = 'Tokens: 0 in / 0 out'
     renderPermissionMode(undefined)
+    clearMessages()
     showEmptyState('此用户暂无打开的会话', '可以新建会话，或从左侧选择历史。')
     setStatus(`当前用户: ${currentUserId() ?? 'default'}`)
     try {

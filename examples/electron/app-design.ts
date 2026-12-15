@@ -266,3 +266,64 @@ export function parseAppDesign(data: unknown): AppDesign {
   }
   return design
 }
+
+export function orderWorkflowNodeIds(graph: {
+  nodes: readonly { id: string; kind: WorkflowNodeKind | SkillLevel }[]
+  edges: readonly { source: string; target: string }[]
+}): string[] {
+  const start = graph.nodes.find(node => node.kind === 'start')
+  const end = graph.nodes.find(node => node.kind === 'end')
+  if (!start) return graph.nodes.map(node => node.id)
+  const outgoing = new Map<string, string[]>(graph.nodes.map(node => [node.id, []]))
+  for (const edge of graph.edges) {
+    outgoing.get(edge.source)?.push(edge.target)
+  }
+
+  const bfsDist = new Map<string, number>([[start.id, 0]])
+  const queue = [start.id]
+  for (const id of queue) {
+    const dist = bfsDist.get(id)!
+    for (const target of outgoing.get(id) ?? []) {
+      if (!bfsDist.has(target)) {
+        bfsDist.set(target, dist + 1)
+        queue.push(target)
+      }
+    }
+  }
+
+  const active = new Set(graph.nodes.map(node => node.id).filter(id => id !== end?.id))
+  const ordered: string[] = []
+  while (active.size > 0) {
+    const indegree = new Map<string, number>([...active].map(id => [id, 0]))
+    for (const id of active) {
+      for (const target of outgoing.get(id) ?? []) {
+        if (target !== id && active.has(target)) {
+          indegree.set(target, (indegree.get(target) ?? 0) + 1)
+        }
+      }
+    }
+    let ready = [...active].filter(id => indegree.get(id) === 0)
+    if (ready.length === 0) {
+      const minDist = Math.min(...[...active].map(id => bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER))
+      const minDistNodes = [...active].filter(id => (bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER) === minDist)
+      const minDistSet = new Set(minDistNodes)
+      const internalIndegree = new Map<string, number>(minDistNodes.map(id => [id, 0]))
+      for (const id of minDistNodes) {
+        for (const target of outgoing.get(id) ?? []) {
+          if (target !== id && minDistSet.has(target)) {
+            internalIndegree.set(target, (internalIndegree.get(target) ?? 0) + 1)
+          }
+        }
+      }
+      const entryNodes = minDistNodes.filter(id => (internalIndegree.get(id) ?? 0) === 0)
+      ready = entryNodes.length > 0 ? entryNodes : [minDistNodes[0]]
+    }
+    ready.sort((a, b) => (bfsDist.get(a) ?? Number.MAX_SAFE_INTEGER) - (bfsDist.get(b) ?? Number.MAX_SAFE_INTEGER))
+    for (const id of ready) {
+      active.delete(id)
+      ordered.push(id)
+    }
+  }
+  if (end) ordered.push(end.id)
+  return ordered
+}

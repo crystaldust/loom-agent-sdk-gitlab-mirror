@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { PendingInteraction, RunResult } from '../../src/types.js'
+import type { AgentEvent, PendingInteraction, RunResult } from '../../src/types.js'
 import { APP_DESIGN_SKILL, parseAppDesign } from '../../examples/electron/app-design.js'
 import { mockAppDesign, mockDrawingResult } from '../../examples/electron/diagram-mock.js'
-import { completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
+import { activatesDrawingRequest, completeDrawingResult, validateDrawingSubmission } from '../../examples/electron/drawing-result.js'
 import { readDiagramCatalog } from '../../examples/electron/diagram-availability.js'
 import { DrawingRun, DrawingSessionWorkspace } from '../../examples/electron/drawing-run.js'
 import { assertProjectDesignIsolation, ProjectDesignStore, readLegacyDesignDraft } from '../../examples/electron/project-design.js'
@@ -590,8 +590,132 @@ describe('Electron 项目设计保存', () => {
         }],
       })
       expect(inverted.goalChangeDetails).toBeUndefined()
+
+      // 括号内限定词语义相反（如「（删除拍照目标）」vs「（保留拍照目标，标为能力缺失）」）绝不可因主干相同而误绑定
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '请选择 tb3 替换方式：',
+        options: [
+          { label: '改用 tb3 巡检（删除拍照目标）', changes: [{ goalId: goal.id, after: null }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const bracketInverted = run.captureQuestion({
+        interactionId: 'q-bracket-invert',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '请选择 tb3 替换方式：',
+          options: [
+            { label: '改用 tb3 巡检（保留拍照目标，标为能力缺失）' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(bracketInverted.goalChangeDetails).toBeUndefined()
+
+      // 跨分句隐瞒连带删除目标（如「删除异常分支并删除归档目标」vs「删除异常分支」）绝不可误绑定
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '请选择异常分支删减方案：',
+        options: [
+          { label: '删除异常分支并删除归档目标', changes: [{ goalId: goal.id, after: null }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const hiddenSecondDelete = run.captureQuestion({
+        interactionId: 'q-hidden-delete',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '请选择异常分支删减方案：',
+          options: [
+            { label: '删除异常分支' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(hiddenSecondDelete.goalChangeDetails).toBeUndefined()
+
+      // 跨分句字符子序列错拼动宾（如「删除人工复核，保留归档目标」vs「删除归档目标」）绝不可误绑定
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '请选择复核与归档调整方案：',
+        options: [
+          { label: '删除人工复核，保留归档目标', changes: [{ goalId: goal.id, after: updatedGoal }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const splicedSubseq = run.captureQuestion({
+        interactionId: 'q-spliced-subseq',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '请选择复核与归档调整方案：',
+          options: [
+            { label: '删除归档目标' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(splicedSubseq.goalChangeDetails).toBeUndefined()
     } finally {
       run.dispose()
+    }
+  }))
+
+  it('当存在多个历史残留提案目录时全部清理并拒绝歧义代绑', () => withStore((store, root) => {
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace)
+    const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
+    const session = new DrawingSessionWorkspace(workspace, join(process.cwd(), 'examples/electron/skills/app-diagram-authoring/references/authoring.md'))
+    try {
+      const stale1 = session.start(store, undefined)
+      const path1 = stale1.proposalPath
+      stale1.dispose()
+      const stale2 = session.start(store, undefined)
+      const path2 = stale2.proposalPath
+      stale2.dispose()
+
+      const active = session.start(store, undefined)
+      try {
+        const goal = first.goals[0]
+        for (const [idx, p] of [path1, path2].entries()) {
+          mkdirSync(join(p, '..'), { recursive: true })
+          writeFileSync(p, JSON.stringify({
+            baseRevision: first.revision,
+            question: '是否调整验收条件？',
+            options: [
+              { label: '调整验收条件', changes: [{ goalId: goal.id, after: { ...goal, acceptance: `候选方案-${idx}` } }] },
+              { label: '取消本次变更', changes: [] },
+            ],
+          }))
+        }
+        const displayed = active.captureQuestion({
+          interactionId: 'q-ambig-stray',
+          runId: 'run-ambig',
+          kind: 'question',
+          questions: [{
+            id: 'goal',
+            question: '是否调整验收条件？',
+            options: [{ label: '调整验收条件' }, { label: '取消本次变更' }],
+          }],
+        })
+        expect(displayed.goalChangeDetails).toBeUndefined()
+        expect(existsSync(join(path1, '..'))).toBe(false)
+        expect(existsSync(join(path2, '..'))).toBe(false)
+
+        const badSubmission = mockDrawingResult(first, false)
+        badSubmission.goals = [{ ...goal, acceptance: '候选方案-0' }]
+        expect(() => active.verify(badSubmission)).toThrow(/多个.*残留/)
+      } finally {
+        active.dispose()
+      }
+    } finally {
+      session.dispose()
     }
   }))
 
@@ -625,7 +749,7 @@ describe('Electron 项目设计保存', () => {
     expect(() => store.verify(saved, blankEdge, [])).toThrow(/afterEdgeIds/)
   }))
 
-  it('支持 mustVisit.nodeIds 分路等效必经、任务合并/串行插入边回溯与全路径支配免锁旧边', () => withStore(store => {
+  it('支持 mustVisit.nodeIds 分路等效必经、任务合并/串行插入边回溯与全路径支配免锁旧边', () => withStore((store, root) => {
     const viewport = { x: 0, y: 0, zoom: 1 }
     const baseSubmission = {
       kind: 'app-design-result',
@@ -722,6 +846,28 @@ describe('Electron 项目设计保存', () => {
     } as unknown as typeof inPlaceMerged.review[0]['mustVisit']
     expect(() => store.verify(v1, inPlaceMerged, [])).not.toThrow()
 
+    // 2c) 就地合并原节点 manual-review 并同时重命名其唯一出边为 review-archive-end -> end 时，不得与边覆盖要求死锁冲突
+    const inPlaceMergedRenamedEdge = structuredClone(inPlaceMerged)
+    inPlaceMergedRenamedEdge.design.workflow.edges.find(e => e.id === 'review-to-archive')!.id = 'review-archive-end'
+    inPlaceMergedRenamedEdge.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'review-archive-end'],
+    } as unknown as typeof inPlaceMergedRenamedEdge.review[0]['mustVisit']
+    expect(() => store.verify(v1, inPlaceMergedRenamedEdge, [])).not.toThrow()
+
+    // 2d) 就地合并原节点 manual-review 后，模型将 afterEdgeIds 回溯到该节点的唯一上游分支入边 anomaly（G09 首投场景）同样合法；若 anomaly 绕过则仍拦截
+    const inPlaceMergedUpstreamEdge = structuredClone(inPlaceMergedRenamedEdge)
+    inPlaceMergedUpstreamEdge.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'anomaly'],
+    } as unknown as typeof inPlaceMergedUpstreamEdge.review[0]['mustVisit']
+    expect(() => store.verify(v1, inPlaceMergedUpstreamEdge, [])).not.toThrow()
+
+    const bypassedUpstream = structuredClone(inPlaceMergedUpstreamEdge)
+    bypassedUpstream.design.workflow.edges.find(e => e.id === 'anomaly')!.target = 'end'
+    bypassedUpstream.design.workflow.edges.push({ id: 'alt-to-review', source: 'detect', target: 'manual-review', label: '特大异常' })
+    expect(() => store.verify(v1, bypassedUpstream, [])).toThrow(/绕过必经任务/)
+
     // 3) mustVisit 误填判断节点时明确提示删除 mustVisit 改用 workflowNodeIds/workflowEdgeIds（G01 场景）
     const decisionMustVisit = structuredClone(baseSubmission)
     decisionMustVisit.baseRevision = v1.revision
@@ -781,33 +927,160 @@ describe('Electron 项目设计保存', () => {
     ]
     singlePath.review[0].mustVisit = { nodeId: 'ugv-task', afterEdgeIds: ['start-to-ugv'] }
     expect(() => store.verify(v2, singlePath, [])).not.toThrow()
+
+    // 5) 重试回路或任务自身出边不得因 targetSet.has(edge.source) 漏检逃逸路径
+    const retryEscape = {
+      kind: 'app-design-result',
+      baseRevision: null,
+      design: {
+        kind: 'app-design',
+        schemaVersion: 2,
+        title: '失败必重试校验',
+        workflow: {
+          viewport,
+          nodes: [
+            { id: 'start', position: { x: 0, y: 0 }, data: { kind: 'start', label: '开始' } },
+            { id: 'attempt', position: { x: 0, y: 100 }, data: { kind: 'task', label: '执行采集' } },
+            { id: 'check', position: { x: 0, y: 200 }, data: { kind: 'decision', label: '采集是否成功？' } },
+            { id: 'retry-decide', position: { x: 180, y: 300 }, data: { kind: 'decision', label: '是否继续重试？' } },
+            { id: 'end', position: { x: 0, y: 420 }, data: { kind: 'end', label: '结束' } },
+          ],
+          edges: [
+            { id: 's-a', source: 'start', target: 'attempt' },
+            { id: 'a-c', source: 'attempt', target: 'check' },
+            { id: 'c-ok', source: 'check', target: 'end', label: '采集成功' },
+            { id: 'c-fail', source: 'check', target: 'retry-decide', label: '采集失败' },
+            { id: 'r-again', source: 'retry-decide', target: 'attempt', label: '继续重试' },
+            { id: 'r-giveup', source: 'retry-decide', target: 'end', label: '放弃直退' },
+          ],
+        },
+        systemDesign: structuredClone(mockAppDesign.systemDesign),
+      },
+      goals: [{ id: 'must-retry', source: '失败必重采', condition: '采集后进入复核', acceptance: '必须再次执行采集' }],
+      review: [{
+        goalId: 'must-retry',
+        status: 'met',
+        note: '测试自出边 a-c 后的逃逸路径',
+        workflowNodeIds: ['attempt'],
+        mustVisit: { nodeId: 'attempt', afterEdgeIds: ['a-c'] },
+      }],
+    }
+    const freshStore = new ProjectDesignStore(join(root, 'fresh-retry'))
+    expect(() => freshStore.verify(freshStore.read(), retryEscape, [])).toThrow(/绕过必经任务 attempt/)
+
+    // 6) 上游回溯边与直接保留边共存时，校验结果不得依赖 previous.mustVisit.afterEdgeIds 的排列顺序
+    const orderBase = {
+      kind: 'app-design-result',
+      baseRevision: v2.revision,
+      design: {
+        kind: 'app-design',
+        schemaVersion: 2,
+        title: '回溯顺序无关性',
+        workflow: {
+          viewport,
+          nodes: [
+            { id: 'start', position: { x: 0, y: 0 }, data: { kind: 'start', label: '开始' } },
+            { id: 'detect', position: { x: 0, y: 100 }, data: { kind: 'decision', label: '是否异常？' } },
+            { id: 'prep', position: { x: 150, y: 200 }, data: { kind: 'task', label: '整理材料' } },
+            { id: 'archive', position: { x: 150, y: 300 }, data: { kind: 'task', label: '异常归档' } },
+            { id: 'end', position: { x: 0, y: 420 }, data: { kind: 'end', label: '结束' } },
+          ],
+          edges: [
+            { id: 's-det', source: 'start', target: 'detect' },
+            { id: 'e-normal-skip', source: 'detect', target: 'end', label: '正常免归档' },
+            { id: 'e-parent', source: 'detect', target: 'prep', label: '异常需归档' },
+            { id: 'e-child', source: 'prep', target: 'archive' },
+            { id: 'arch-end', source: 'archive', target: 'end' },
+          ],
+        },
+        systemDesign: structuredClone(mockAppDesign.systemDesign),
+      },
+      goals: [{ id: 'anom-archive', source: '异常必归档', condition: '异常分支', acceptance: '结束前完成异常归档' }],
+      review: [{
+        goalId: 'anom-archive',
+        status: 'met',
+        note: '同时登记子边在父边之前',
+        workflowNodeIds: ['archive'],
+        outsideScopeEdgeIds: ['e-normal-skip'],
+        mustVisit: { nodeId: 'archive', afterEdgeIds: ['e-child', 'e-parent'] },
+      }],
+    }
+    const v3 = store.commit(v2, orderBase, [{
+      interactionId: 'replace-order-base',
+      option: '切换测试基线',
+      changes: [
+        { goalId: 'ugv-patrol', after: null },
+        { goalId: 'anom-archive', after: orderBase.goals[0] },
+      ],
+    }])
+    const collapsedPrep = structuredClone(orderBase)
+    collapsedPrep.baseRevision = v3.revision
+    collapsedPrep.design.workflow.nodes = collapsedPrep.design.workflow.nodes.filter(n => n.id !== 'prep')
+    collapsedPrep.design.workflow.edges = [
+      { id: 's-det', source: 'start', target: 'detect' },
+      { id: 'e-normal-skip', source: 'detect', target: 'end', label: '正常免归档' },
+      { id: 'e-parent', source: 'detect', target: 'archive', label: '异常需归档' },
+      { id: 'arch-end', source: 'archive', target: 'end' },
+    ]
+    collapsedPrep.review[0].mustVisit = { nodeId: 'archive', afterEdgeIds: ['e-parent'] }
+    expect(() => store.verify(v3, collapsedPrep, [])).not.toThrow()
   }))
 
-  it('常驻助手未显式触发 Skill 时拦截漏填 data.kind 的双图成果，防止静默丢弃改图，同时放行非绘图结构化结果', () => withStore((store, root) => {
-    const run = new DrawingRun(store, root)
+  it('常驻助手通过访问绘图会话目录自动激活绘图态，拦截空对象/files 错误提交且不误伤显式非绘图结构化结果', () => withStore((store, root) => {
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace)
+    const session = new DrawingSessionWorkspace(workspace, join(process.cwd(), 'examples/electron/skills/app-diagram-authoring/references/authoring.md'))
+    const run = session.start(store, undefined)
     try {
       run.runId = 'run-assistant-missing-kind'
-      const ctx = {
+      const baseEvent = { sessionId: 's1', sessionInstanceId: 'si1', timestamp: '2026-12-15T00:00:00Z' }
+      const unrelatedRead: AgentEvent = {
+        ...baseEvent, type: 'tool.started', runId: run.runId, toolUseId: 't1', toolName: 'Read',
+        input: { file_path: join(workspace, 'README.md') },
+      }
+      const contextRead: AgentEvent = {
+        ...baseEvent, type: 'tool.started', runId: run.runId, toolUseId: 't2', toolName: 'Read',
+        input: { file_path: session.contextPath },
+      }
+      expect(activatesDrawingRequest(unrelatedRead, workspace, session)).toBe(false)
+      expect(activatesDrawingRequest(contextRead, workspace, session)).toBe(true)
+
+      const idleCtx = {
         scene: 'assistant' as const,
         projectDesign: store,
         drawingRun: run,
         drawingRequested: false,
         allowedHostActions: new Set<string>(),
       }
+      // 未进入绘图态时：放行带显式非绘图 kind（即使含 workflow / design 字段）及普通非绘图结果
+      expect(validateDrawingSubmission(store, idleCtx, {
+        runId: run.runId, data: { kind: 'inspection-report', workflow: 'daily', design: 'modular' }, filesCount: 0,
+        signal: new AbortController().signal,
+      })).toEqual({ ok: true })
+      expect(validateDrawingSubmission(store, idleCtx, {
+        runId: run.runId, data: {}, filesCount: 0, signal: new AbortController().signal,
+      })).toEqual({ ok: true })
+      expect(validateDrawingSubmission(store, idleCtx, {
+        runId: run.runId, data: { answerSummary: '普通非绘图问答输出' }, filesCount: 0, signal: new AbortController().signal,
+      })).toEqual({ ok: true })
+
+      // 即使尚未置位 drawingRequested，漏填外层 data.kind 的真实双图提交仍能被识别拦截
       const { kind: _omitted, ...withoutKind } = mockDrawingResult(run.base, false)
-      expect(validateDrawingSubmission(store, ctx, {
+      expect(validateDrawingSubmission(store, idleCtx, {
         runId: run.runId, data: withoutKind, filesCount: 0, signal: new AbortController().signal,
       })).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
 
-      expect(validateDrawingSubmission(store, ctx, {
+      // 访问绘图目录激活 drawingRequested 后：空对象 {}、files 提交与残缺字段一律严格拦截
+      const activeCtx = { ...idleCtx, drawingRequested: true }
+      expect(validateDrawingSubmission(store, activeCtx, {
         runId: run.runId, data: {}, filesCount: 0, signal: new AbortController().signal,
       })).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
-
-      expect(validateDrawingSubmission(store, ctx, {
-        runId: run.runId, data: { answerSummary: '普通非绘图问答输出' }, filesCount: 0, signal: new AbortController().signal,
-      })).toEqual({ ok: true })
+      expect(validateDrawingSubmission(store, activeCtx, {
+        runId: run.runId, data: undefined, filesCount: 1, signal: new AbortController().signal,
+      })).toMatchObject({ ok: false, error: expect.stringContaining('submit_result.data') })
     } finally {
       run.dispose()
+      session.dispose()
     }
   }))
 })

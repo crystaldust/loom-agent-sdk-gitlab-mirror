@@ -9,7 +9,7 @@ import { toSvg } from 'html-to-image'
 import '@xyflow/react/dist/style.css'
 import './diagram.css'
 import {
-  capabilityLabel, firstCapabilityGap, parseAppDesign, resolveCapabilityGaps, skillLevels,
+  capabilityLabel, firstCapabilityGap, orderWorkflowNodeIds, parseAppDesign, resolveCapabilityGaps, skillLevels,
   type AppDesign, type DiagramView, type SkillLevel, type WorkflowNodeKind,
 } from './app-design'
 import type { DiagramSkillRestrictions } from './diagram-availability'
@@ -128,59 +128,6 @@ function groupByModule(nodes: SemanticGraph['nodes']): Map<string, SemanticGraph
   return groups
 }
 
-/**
- * 基于从 start 出发的最短 BFS 距离配合 Kahn 拓扑剥离排列流程节点（end 置底）：
- * - 并行分支（如同时派出的无人机与地面车）具有相同 BFS 距离，保持同层并排，不被深度优先遍历拆散；
- * - 无环菱形汇合按真实拓扑先后排列，不误反转正向边；
- * - 遇到循环时仅在距 start 最近的环入口节点处破环，配合 MODEL_ORDER 只把真实回边向上/向左回指。
- */
-function orderWorkflowNodeIds(graph: SemanticGraph): string[] {
-  const start = graph.nodes.find(node => node.kind === 'start')
-  const end = graph.nodes.find(node => node.kind === 'end')
-  if (!start) return graph.nodes.map(node => node.id)
-  const outgoing = new Map<string, string[]>(graph.nodes.map(node => [node.id, []]))
-  for (const edge of graph.edges) {
-    outgoing.get(edge.source)?.push(edge.target)
-  }
-
-  const bfsDist = new Map<string, number>([[start.id, 0]])
-  const queue = [start.id]
-  for (const id of queue) {
-    const dist = bfsDist.get(id)!
-    for (const target of outgoing.get(id) ?? []) {
-      if (!bfsDist.has(target)) {
-        bfsDist.set(target, dist + 1)
-        queue.push(target)
-      }
-    }
-  }
-
-  const active = new Set(graph.nodes.map(node => node.id).filter(id => id !== end?.id))
-  const ordered: string[] = []
-  while (active.size > 0) {
-    const indegree = new Map<string, number>([...active].map(id => [id, 0]))
-    for (const id of active) {
-      for (const target of outgoing.get(id) ?? []) {
-        if (target !== id && active.has(target)) {
-          indegree.set(target, (indegree.get(target) ?? 0) + 1)
-        }
-      }
-    }
-    let ready = [...active].filter(id => indegree.get(id) === 0)
-    if (ready.length === 0) {
-      const minDist = Math.min(...[...active].map(id => bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER))
-      ready = [...active].filter(id => (bfsDist.get(id) ?? Number.MAX_SAFE_INTEGER) === minDist)
-    }
-    ready.sort((a, b) => (bfsDist.get(a) ?? Number.MAX_SAFE_INTEGER) - (bfsDist.get(b) ?? Number.MAX_SAFE_INTEGER))
-    for (const id of ready) {
-      active.delete(id)
-      ordered.push(id)
-    }
-  }
-  if (end) ordered.push(end.id)
-  return ordered
-}
-
 // Measure with the same DOM classes used in the graph, including label wrapping.
 function measureGraph(graph: SemanticGraph, showModule: boolean) {
   const measure = document.createElement('div')
@@ -213,8 +160,14 @@ function measureGraph(graph: SemanticGraph, showModule: boolean) {
     return {
       nodes: nodeElements.map(element => ({ width: element.offsetWidth, height: element.offsetHeight })),
       nodeStyles: nodeElements.map(element => {
-        const { backgroundColor, border, borderRadius, color, fontFamily, fontSize, fontWeight, lineHeight, padding } = getComputedStyle(element)
-        return { backgroundColor, border, borderRadius, color, fontFamily, fontSize, fontWeight, lineHeight, padding }
+        const {
+          backgroundColor, backgroundImage, border, borderRadius, color, fontFamily, fontSize, fontWeight, lineHeight, padding,
+        } = getComputedStyle(element)
+        return {
+          backgroundColor,
+          ...(backgroundImage && backgroundImage !== 'none' ? { backgroundImage } : {}),
+          border, borderRadius, color, fontFamily, fontSize, fontWeight, lineHeight, padding,
+        }
       }),
       labels: edgeElements.map(element => element && {
         text: element.textContent ?? '', width: element.offsetWidth + 16, height: element.offsetHeight + 8,

@@ -224,6 +224,14 @@ export async function checkDiagramDemo(window: BrowserWindow, closeSession: () =
       findButton(modal, '查看绘图数据').click();
       const workflowExport = JSON.parse(await readDiagramData('React Flow JSON'));
       const exportedTask = workflowExport.nodes.find(node => node.id === 'dispatch');
+      const exportedStart = workflowExport.nodes.find(node => node.id === 'start');
+      const hasOpaqueBg = style => Boolean(
+        (style?.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
+        || (style?.backgroundImage && style.backgroundImage !== 'none'),
+      );
+      if (!hasOpaqueBg(exportedTask?.style) || !hasOpaqueBg(exportedStart?.style)) {
+        throw new Error('Workflow export lost node background styling');
+      }
       if (exportedTask?.data.restriction !== 'missing' || !exportedTask.data.label.includes('能力缺失')
         || exportedTask.data.skillIds?.[0] !== 'dispatch') {
         throw new Error('Workflow export lost the restricted skill marking');
@@ -998,6 +1006,10 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
         || !resolvedCard.textContent?.includes('信息完整后直接派单')) {
         throw new Error('The answered AskUserQuestion card was not preserved as a resolved record in the message stream');
       }
+      const liveBootAfterQuestion = await window.agentChat.bootstrap();
+      if (!liveBootAfterQuestion.history.some(item => item.resolvedQuestion?.interactionId === String(pendingInteractionId))) {
+        throw new Error('Active session bootstrap history did not retain the answered AskUserQuestion card');
+      }
       const result = await waitFor(async () => (await window.agentChat.getState()).lastResult, 'completed drawing run');
       if (result.runId !== activeRun.runId || result.status !== 'completed'
         || result.data?.kind !== 'app-design-result' || result.files?.length !== 0 || node('ui-action-' + result.runId)
@@ -1182,11 +1194,13 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
       node('addUserBtn').click();
       node('newUserIdInput').value = otherUserId;
       node('addUserForm').requestSubmit();
-      await waitFor(() => node('userSelect').value === otherUserId && !firstCard() && node('sendBtn').disabled,
+      await waitFor(() => node('userSelect').value === otherUserId && !firstCard()
+        && !node('messages').querySelector('.card-resolved') && node('sendBtn').disabled,
         'account switch hides previous cards');
       const other = await window.agentChat.configure({ ...options, userId: otherUserId, scene: 'drawing', persistence: 'disabled' });
-      if (other.history.some(item => item.diagram) || other.workspaceRoot.startsWith(${JSON.stringify(accountDirectory + sep)})) {
-        throw new Error('Account B inherited account A drawings');
+      if (other.history.some(item => item.diagram || item.resolvedQuestion)
+        || other.workspaceRoot.startsWith(${JSON.stringify(accountDirectory + sep)})) {
+        throw new Error('Account B inherited account A drawings or resolved question cards');
       }
       const otherRun = await window.agentChat.run('生成账户 B 的双图');
       const otherId = other.sessionState.sessionId;
@@ -1217,6 +1231,17 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
         throw new Error('Resuming did not reload the account design');
       }
       await waitFor(firstCard, 'renderer restores the original drawing cards');
+      const persistedPage = await window.agentChat.getSessionMessages({ userId, sessionId });
+      if (!persistedPage.turns.some(turn => turn.resolvedQuestions?.some(q => q.answers[q.questions[0]?.id] === ${JSON.stringify(mockDrawingClarificationAnswer)}))
+        || !persistedPage.turns.some(turn => turn.resolvedQuestions?.some(q => q.goalChangeDetails?.length && q.answers[q.questions[0]?.id] === ${JSON.stringify(mockDrawingGoalChoice)}))) {
+        throw new Error('getSessionMessages did not restore persisted resolvedQuestions with goalChangeDetails for account A');
+      }
+      const restoredResolvedCards = [...node('messages').querySelectorAll('.card.card-resolved')];
+      if (restoredResolvedCards.length < 3
+        || !restoredResolvedCards.some(el => el.textContent?.includes('✓ ' + ${JSON.stringify(mockDrawingClarificationAnswer)}) && el.textContent?.includes('信息完整后直接派单'))
+        || !restoredResolvedCards.some(el => el.textContent?.includes('✓ ' + ${JSON.stringify(mockDrawingGoalChoice)}) && el.querySelector('.goal-change-details'))) {
+        throw new Error('Resuming historical session did not render persisted .card-resolved question cards in DOM');
+      }
       const legacyId = ${JSON.stringify(legacyId)};
       const legacy = await window.agentChat.configure({ ...options, userId, sessionId: legacyId, persistence: 'resume_only' });
       const oldSnapshot = await window.agentChat.getSessionMessages({ userId, sessionId: legacyId });

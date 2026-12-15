@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { firstCapabilityGap, parseAppDesign, resolveCapabilityGaps } from '../../examples/electron/app-design.js'
+import { firstCapabilityGap, orderWorkflowNodeIds, parseAppDesign, resolveCapabilityGaps } from '../../examples/electron/app-design.js'
 import { diagramSkillRestrictions, readDiagramCatalog, validateCatalogDesign } from '../../examples/electron/diagram-availability.js'
 
 const viewport = { x: 0, y: 0, zoom: 1 }
@@ -241,6 +241,20 @@ it('rejects fabricated human or manual pseudo-skills in systemDesign and unbound
   humanByLabel.systemDesign.edges = []
   expect(() => validateCatalogDesign(parseAppDesign(humanByLabel), catalog)).toThrow(/人工步骤.*review-step.*不得作为概要技能节点/)
 
+  // 面向人员的平台自动软件技能（如推送告警给值班员、查询巡检员排班表、自动派单给值守员）不得被误判为伪人工技能
+  const platformSoftware = structuredClone(design)
+  platformSoftware.workflow.nodes[1].data.skillIds = ['dispatch-clerk']
+  platformSoftware.systemDesign.nodes = [
+    { id: 'dispatch-clerk', position: { x: 0, y: 0 }, data: { label: '自动派单至值守员', level: 'composite' } },
+    { id: 'notify-operator', position: { x: -120, y: 120 }, data: { label: '推送告警给值班员', level: 'basic' } },
+    { id: 'query-staff-roster', position: { x: 120, y: 120 }, data: { label: '查询巡检员排班表', level: 'basic' } },
+  ]
+  platformSoftware.systemDesign.edges = [
+    { id: 'e1', source: 'dispatch-clerk', target: 'notify-operator' },
+    { id: 'e2', source: 'dispatch-clerk', target: 'query-staff-roster' },
+  ]
+  expect(() => validateCatalogDesign(parseAppDesign(platformSoftware), catalog)).not.toThrow()
+
   const hyphenModule = structuredClone(design)
   hyphenModule.workflow.nodes[1].data.skillIds = ['uav-patrol']
   hyphenModule.systemDesign.nodes = [
@@ -253,4 +267,28 @@ it('rejects fabricated human or manual pseudo-skills in systemDesign and unbound
   missingEnd.workflow.nodes = missingEnd.workflow.nodes.filter(node => node.id !== 'end')
   missingEnd.workflow.edges = [{ id: 'begin', source: 'start', target: 'patrol' }]
   expect(() => parseAppDesign(missingEnd)).toThrow(/流程需要一个开始节点和一个结束节点.*开始与结束节点不可删除/)
+})
+
+it('preserves forward edge ordering among equal-BFS-distance cycle nodes regardless of input array order', () => {
+  // start -> D -> A, D -> B, and cycle A -> B -> C -> A (both A and B have BFS distance 2, A -> B is forward)
+  const ordered = orderWorkflowNodeIds({
+    nodes: [
+      { id: 'end', kind: 'end' },
+      { id: 'C', kind: 'decision' },
+      { id: 'B', kind: 'task' },
+      { id: 'A', kind: 'task' },
+      { id: 'D', kind: 'task' },
+      { id: 'start', kind: 'start' },
+    ],
+    edges: [
+      { source: 'start', target: 'D' },
+      { source: 'D', target: 'A' },
+      { source: 'D', target: 'B' },
+      { source: 'A', target: 'B' },
+      { source: 'B', target: 'C' },
+      { source: 'C', target: 'A' },
+      { source: 'C', target: 'end' },
+    ],
+  })
+  expect(ordered).toEqual(['start', 'D', 'A', 'B', 'C', 'end'])
 })

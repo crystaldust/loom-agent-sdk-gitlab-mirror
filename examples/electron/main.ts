@@ -34,8 +34,8 @@ import { APP_DESIGN_SKILL } from './app-design'
 import { readDiagramCatalog } from './diagram-availability'
 import { assertProjectDesignIsolation, legacyProjectDesignDirectory, ProjectDesignStore, projectDesignStorageRoot, readLegacyDesignDraft } from './project-design'
 import { DrawingSessionWorkspace, type DrawingRun } from './drawing-run'
-import { completeDrawingResult, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
-import { accountDirectoryName, ResultHistory, type DemoTurn, type StoredDiagram } from './result-history'
+import { activatesDrawingRequest, completeDrawingResult, storedDiagramFromDesign, validateDrawingSubmission } from './drawing-result'
+import { accountDirectoryName, ResultHistory, type DemoTurn, type ResolvedQuestionRecord, type StoredDiagram } from './result-history'
 import { dialogActionSchema, projectLocatorSchema, type HostActionResult } from './host-actions'
 import { previewDemoAction, resolveDemoProject } from './host-catalog'
 import { exampleKnowledgeOptions, loadHostActionGuide, loadSceneInstructions, type ExampleScene } from './platform-knowledge'
@@ -71,6 +71,7 @@ interface ChatRecord {
   toolActivity?: ToolActivity
   diagram?: StoredDiagram
   hostActions?: HostActionResult
+  resolvedQuestion?: ResolvedQuestionRecord
   attachments?: AttachmentDescriptor[]
 }
 
@@ -133,6 +134,13 @@ let liveChat: Omit<SessionView, 'sessionState' | 'history' | 'streamingTimestamp
   drawingRequested?: boolean
   drawingError?: string
   toolActivity: ToolActivityTracker
+  pendingQuestions: Map<string, {
+    runId: string
+    interaction: Extract<PendingInteraction, { kind: 'question' }> & {
+      goalChangeDetails?: ResolvedQuestionRecord['goalChangeDetails']
+    }
+    submittedAnswers?: Record<string, string>
+  }>
   runBudget?: RunBudget
 } | undefined
 let mockServer: Server | null = null
@@ -724,6 +732,10 @@ function forwardEventToRenderer(event: AgentEvent): void {
   let uiSource: AgentEvent = event
   const { projectDesign, drawingRun } = liveChat
   if (drawingRun && event.type === 'run.state' && event.status === 'started') drawingRun.runId ??= event.runId
+  if (liveChat.drawingWorkspace && liveChat.runBudget
+    && activatesDrawingRequest(event, liveChat.workspaceRoot, liveChat.drawingWorkspace)) {
+    liveChat.drawingRequested = true
+  }
   if (event.type === 'interaction.requested') {
     const { interaction } = event
     if (interaction.kind === 'approval' && blocksDrawingApproval(liveChat, interaction)) {
@@ -741,16 +753,50 @@ function forwardEventToRenderer(event: AgentEvent): void {
       }).catch(() => console.warn('ELECTRON_DRAWING_APPROVAL_CLEANUP_FAILED'))
       return
     }
-    if (interaction.kind === 'question' && drawingRun?.runId === event.runId) {
-      uiSource = { ...event, interaction: drawingRun.captureQuestion(interaction) }
+    if (interaction.kind === 'question') {
+      const displayed = drawingRun?.runId === event.runId ? drawingRun.captureQuestion(interaction) : interaction
+      uiSource = { ...event, interaction: displayed }
+      liveChat.pendingQuestions.set(interaction.interactionId, { runId: event.runId, interaction: displayed })
     }
   }
-  if (drawingRun && event.type === 'interaction.resolved' && drawingRun.runId === event.runId) {
-    drawingRun.resolve(event.interactionId, event.resolution)
-  }
-  if (event.type === 'context.skill_invoked' && event.skill.name === APP_DESIGN_SKILL
-    && liveChat.drawingWorkspace && liveChat.runBudget) {
-    liveChat.drawingRequested = true
+  if (event.type === 'interaction.resolved') {
+    if (drawingRun && drawingRun.runId === event.runId) {
+      drawingRun.resolve(event.interactionId, event.resolution)
+    }
+    const trackedQuestion = liveChat.pendingQuestions.get(event.interactionId)
+    liveChat.pendingQuestions.delete(event.interactionId)
+    if (trackedQuestion && event.resolution === 'responded' && trackedQuestion.submittedAnswers) {
+      const resolvedQuestion: ResolvedQuestionRecord = {
+        interactionId: event.interactionId,
+        questions: trackedQuestion.interaction.questions.map(q => ({
+          id: q.id,
+          ...(q.header !== undefined ? { header: q.header } : {}),
+          question: q.question,
+          ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
+          ...(q.options !== undefined ? {
+            options: q.options.map(o => ({ label: o.label, ...(o.description !== undefined ? { description: o.description } : {}) })),
+          } : {}),
+        })),
+        answers: trackedQuestion.submittedAnswers,
+        ...(trackedQuestion.interaction.goalChangeDetails?.length
+          ? { goalChangeDetails: trackedQuestion.interaction.goalChangeDetails }
+          : {}),
+        timestamp: event.timestamp,
+      }
+      const recordId = `resolved-question-${event.interactionId}`
+      liveChat.history.set(recordId, {
+        id: recordId,
+        role: 'system',
+        text: '',
+        runId: event.runId,
+        timestamp: event.timestamp,
+        resolvedQuestion,
+      })
+      const state = liveChat.session.getState()
+      if (state.persistence && state.persistence.mode !== 'disabled') {
+        resultHistory.save(event.sessionId, liveChat.userId, event.runId, { resolvedQuestion })
+      }
+    }
   }
   const toolActivities = liveChat.toolActivity.observe(event)
   let executionBudgetMessage: string | undefined
@@ -806,6 +852,9 @@ function forwardEventToRenderer(event: AgentEvent): void {
       liveChat.history.delete(id)
     }
   } else if (event.type === 'run.completed') {
+    for (const [qid, entry] of liveChat.pendingQuestions) {
+      if (entry.runId === event.runId) liveChat.pendingQuestions.delete(qid)
+    }
     for (const [id, record] of liveChat.history) {
       if (record.runId !== event.runId) continue
       if (record.role === 'thinking') {
@@ -915,10 +964,23 @@ function captureSessionView(): SessionView {
 
 function historyRecords(turns: DemoTurn[]): Map<string, ChatRecord> {
   const records = new Map<string, ChatRecord>()
-  for (const { runId, status, messages, error, diagram, hostActions } of turns) {
+  for (const { runId, status, messages, error, diagram, hostActions, resolvedQuestions } of turns) {
+    const pendingQs = [...(resolvedQuestions ?? [])]
+    let qIdx = 0
+    const flushQuestionsBefore = (msgTimestamp?: number) => {
+      while (qIdx < pendingQs.length) {
+        const q = pendingQs[qIdx]
+        if (msgTimestamp !== undefined && (q.timestamp === undefined || q.timestamp > msgTimestamp)) break
+        const qId = `resolved-question-${q.interactionId}`
+        records.set(qId, { id: qId, role: 'system', text: '', runId, timestamp: q.timestamp, resolvedQuestion: q })
+        qIdx++
+      }
+    }
     for (const { messageId: id, role, text, timestamp, attachments } of messages) {
+      if (role !== 'user') flushQuestionsBefore(timestamp)
       records.set(id, { id, role, text, runId, timestamp, ...(attachments?.length ? { attachments } : {}) })
     }
+    flushQuestionsBefore(undefined)
     if (status !== 'completed') {
       const id = `status-${runId}`
       const detail = error ? ` ([${error.code}] ${error.message})` : ''
@@ -1158,6 +1220,7 @@ async function configureSession(config: SessionStartInput, persistSettings: bool
       thinkingEnabled: config.thinking === true,
       inputCapabilities: config.inputCapabilities,
       toolActivity: new ToolActivityTracker(config.apiKey, persistence === 'disabled' ? undefined : timingLog.append),
+      pendingQuestions: new Map(),
     }
     return {
       sessionState, history: [...history.values()], nextCursor: page.nextCursor, userId, initialSkills, scene, workspaceRoot,
@@ -1542,7 +1605,43 @@ function registerIpc(): void {
       if (blocksDrawingApproval(liveChat, pending)) throw new Error('项目绘图不允许开启额外工具权限')
     }
     const drawing = liveChat?.drawingRun
-    return drawing ? drawing.respond(response, () => session.respond(response)) : session.respond(response)
+    let trackedQuestion = liveChat && response.kind === 'question'
+      ? liveChat.pendingQuestions.get(response.interactionId)
+      : undefined
+    if (liveChat && response.kind === 'question' && !trackedQuestion) {
+      const activeRun = session.getState().activeRun
+      const rawPending = activeRun?.pendingInteractions.find(
+        (item): item is Extract<PendingInteraction, { kind: 'question' }> =>
+          item.kind === 'question' && item.interactionId === response.interactionId,
+      )
+      if (activeRun && rawPending) {
+        const displayed = (drawing?.display(rawPending) ?? rawPending) as Extract<PendingInteraction, { kind: 'question' }> & {
+          goalChangeDetails?: ResolvedQuestionRecord['goalChangeDetails']
+        }
+        trackedQuestion = { runId: activeRun.runId, interaction: displayed }
+        liveChat.pendingQuestions.set(response.interactionId, trackedQuestion)
+      }
+    }
+    if (trackedQuestion && response.kind === 'question') {
+      const normalizedAnswers: Record<string, string> = {}
+      for (const [key, value] of Object.entries(response.answers ?? {})) {
+        if (typeof value === 'string') normalizedAnswers[key] = value
+      }
+      trackedQuestion.submittedAnswers = normalizedAnswers
+    }
+    try {
+      const receipt = await (drawing ? drawing.respond(response, () => session.respond(response)) : session.respond(response))
+      if (trackedQuestion && receipt.status !== 'applied' && receipt.status !== 'duplicate'
+        && liveChat?.pendingQuestions.get(response.interactionId) === trackedQuestion) {
+        trackedQuestion.submittedAnswers = undefined
+      }
+      return receipt
+    } catch (error) {
+      if (trackedQuestion && liveChat?.pendingQuestions.get(response.interactionId) === trackedQuestion) {
+        trackedQuestion.submittedAnswers = undefined
+      }
+      throw error
+    }
   })
 
   ipcMain.handle('agent:cancel', async (evt) => {
