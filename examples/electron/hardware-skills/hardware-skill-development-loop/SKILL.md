@@ -20,5 +20,5 @@ description: 模组技能开发、调参、首次新模组开荒与复测的轻�
 
 ## 4. 直接交付与开荒自动建档
 - **已有平台 SKILL 的常规开发**：正例、非法输入拒绝与基线回归均通过后，立即输出简明交付摘要；**不写 `REQUIREMENTS.md`、不写 `NOTES.md`、不生成候选 `SKILL.md`**。
-- **缺少平台 SKILL 的首次开荒**：业务能力与运动体检通过后，**必须按 [理解项目规范](references/understand-qywx-project.md) 在可写 `.qywx/development/<平台>/<平台>-skill-development/` 自动生成脱敏通用的首版平台 SKILL（35～55 行 `SKILL.md` + `<1s` 离线快检与安全重启脚本）**，并在交付摘要中一并汇报。
+- **缺少平台 SKILL 的首次开荒**：业务能力与运动体检通过后，**必须按 [理解项目规范](references/understand-qywx-project.md) 在可写 `.qywx/development/<平台>/<平台>-skill-development/` 自动生成面向硬件模组本身的脱敏首版平台 SKILL（35～55 行 `SKILL.md` 显式解耦「平台通用契约」与「当前仿真验收台架」+ 空白工程开箱可移植脚本）**，并在交付摘要中一并汇报。
 - 低频按需分支：宿主显式分阶段调度（`survey/implementation/acceptance/consolidation`）时读 [阶段交接与续跑](references/staged-development.md)；已有平台 SKILL 但用户显式要求复盘迭代时调用 `hardware-skill-retrospective`。
