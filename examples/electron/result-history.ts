@@ -24,6 +24,8 @@ export interface ResolvedQuestionRecord {
     options?: Array<{ label: string; description?: string }>
   }>
   answers: Record<string, string>
+  selectedLabels?: Record<string, string[]>
+  customAnswers?: Record<string, string>
   goalChangeDetails?: Array<{
     label: string
     changes: Array<{ before: Goal | null; after: Goal | null }>
@@ -57,6 +59,8 @@ const resolvedQuestionSchema: z.ZodType<ResolvedQuestionRecord> = z.strictObject
     })).optional(),
   })),
   answers: z.record(z.string(), z.string()),
+  selectedLabels: z.record(z.string(), z.array(z.string())).optional(),
+  customAnswers: z.record(z.string(), z.string()).optional(),
   goalChangeDetails: z.array(z.strictObject({
     label: z.string(),
     changes: z.array(z.strictObject({

@@ -241,19 +241,59 @@ it('rejects fabricated human or manual pseudo-skills in systemDesign and unbound
   humanByLabel.systemDesign.edges = []
   expect(() => validateCatalogDesign(parseAppDesign(humanByLabel), catalog)).toThrow(/人工步骤.*review-step.*不得作为概要技能节点/)
 
-  // 面向人员的平台自动软件技能（如推送告警给值班员、查询巡检员排班表、自动派单给值守员）不得被误判为伪人工技能
+  // 面向人员的平台自动软件技能（含系统自动处理人工复核产出的结果，如「自动同步人工复核结果」）不得被误判为伪人工技能
   const platformSoftware = structuredClone(design)
-  platformSoftware.workflow.nodes[1].data.skillIds = ['dispatch-clerk']
+  platformSoftware.workflow.nodes[1].data.skillIds = ['dispatch-clerk', 'auto-sync-manual-review']
   platformSoftware.systemDesign.nodes = [
     { id: 'dispatch-clerk', position: { x: 0, y: 0 }, data: { label: '自动派单至值守员', level: 'composite' } },
     { id: 'notify-operator', position: { x: -120, y: 120 }, data: { label: '推送告警给值班员', level: 'basic' } },
     { id: 'query-staff-roster', position: { x: 120, y: 120 }, data: { label: '查询巡检员排班表', level: 'basic' } },
+    { id: 'auto-sync-manual-review', position: { x: 240, y: 0 }, data: { label: '自动同步人工复核结果', level: 'basic' } },
+    { id: 'sync-manual-review-result', position: { x: 240, y: 120 }, data: { label: '同步人工复核结果至工单库', level: 'basic' } },
+    { id: 'query-manual-audit-log', position: { x: 240, y: 240 }, data: { label: '查询人工巡检记录', level: 'basic' } },
+    { id: 'archive-signed-report', position: { x: 360, y: 0 }, data: { label: '自动归档由值班员签发的巡检报告', level: 'basic' } },
+    { id: 'archive-post-fault-report', position: { x: 360, y: 60 }, data: { label: '自动归档设备故障后由值班员填写的处置报告', level: 'basic' } },
+    { id: 'sync-logistics-ledger', position: { x: 480, y: 0 }, data: { label: '自动同步后勤台账', level: 'basic' } },
+    { id: 'sync-transfer-ticket', position: { x: 480, y: 120 }, data: { label: '自动同步转运工单', level: 'basic' } },
+    { id: 'archive-post-transfer-report', position: { x: 480, y: 240 }, data: { label: '自动归档转运后由值班员填写的处置报告', level: 'basic' } },
+    { id: 'sync-backfilled-ledger', position: { x: 600, y: 0 }, data: { label: '自动同步由值班员补录的台账', level: 'basic' } },
+    { id: 'archive-authored-report', position: { x: 600, y: 120 }, data: { label: '自动归档由巡检员撰写的报告', level: 'basic' } },
+    { id: 'archive-compiled-plan', position: { x: 600, y: 240 }, data: { label: '自动归档收到告警后由班组长编制的处置方案', level: 'basic' } },
+    { id: 'read-post-patrol-summary', position: { x: 360, y: 180 }, data: { label: '读取巡检结束后班组长人工填写的台账记录', level: 'basic' } },
+    { id: 'read-manual-ledger', position: { x: 360, y: 120 }, data: { label: '读取由人工录入的台账数据', level: 'basic' } },
+    { id: 'sync-inspector-conclusion', position: { x: 360, y: 240 }, data: { label: '同步由巡检员提交的复核结论', level: 'basic' } },
   ]
   platformSoftware.systemDesign.edges = [
     { id: 'e1', source: 'dispatch-clerk', target: 'notify-operator' },
     { id: 'e2', source: 'dispatch-clerk', target: 'query-staff-roster' },
   ]
   expect(() => validateCatalogDesign(parseAppDesign(platformSoftware), catalog)).not.toThrow()
+
+  // 执行主体仍是人工的动作（即使包含「同步」或以系统提醒前置）仍须作为人工步骤拦截
+  for (const [manualId, manualLabel] of [
+    ['manual-sync', '人工同步数据'],
+    ['compound-human', '自动派单后人工复核结果'],
+    ['simul-human', '同步进行人工复核'],
+    ['report-signed-by-clerk', '巡检报告由值班员签发'],
+    ['archive-done-by-clerk', '归档由值班员执行'],
+    ['sync-done-by-inspector', '同步由巡检员完成'],
+    ['alert-then-clerk-review', '自动告警后由值班员复核'],
+    ['ticket-then-clerk-issue', '自动生成工单后由值班员签发处置报告'],
+    ['ticket-then-clerk-active', '自动生成工单后值班员签发处置报告'],
+    ['dispatch-transfer-human', '自动派单转人工处理'],
+    ['alert-leading-after-human', '自动告警后由值班员填写的处置报告'],
+    ['push-alert-then-clerk-verify-received', '自动推送告警后由值班员核对收到的通知'],
+    ['push-alert-then-clerk-verify-system', '自动推送告警后由值班员核对系统的通知'],
+    ['gen-ticket-then-clerk-confirm-ticket', '自动生成工单后由值班员确认的工单'],
+  ] as const) {
+    const badManual = structuredClone(design)
+    badManual.workflow.nodes[1].data.skillIds = [manualId]
+    badManual.systemDesign.nodes = [
+      { id: manualId, position: { x: 0, y: 0 }, data: { label: manualLabel, level: 'basic' } },
+    ]
+    badManual.systemDesign.edges = []
+    expect(() => validateCatalogDesign(parseAppDesign(badManual), catalog)).toThrow(/人工步骤/)
+  }
 
   const hyphenModule = structuredClone(design)
   hyphenModule.workflow.nodes[1].data.skillIds = ['uav-patrol']

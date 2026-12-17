@@ -21,6 +21,7 @@ import * as projectNavigationMock from '../../examples/electron/project-navigati
 import { accountDirectoryName } from '../../examples/electron/result-history.js'
 import * as settings from '../../examples/electron/settings.js'
 import { RunBudget } from '../../examples/electron/run-budget.js'
+import * as questionTracker from '../../examples/electron/question-tracker.js'
 import { ToolActivityTracker } from '../../examples/electron/tool-activity.js'
 import { ContainerSessionProxy } from '../../src/container/containerSessionProxy.js'
 import { createSessionManager, type InteractionResponse, type PendingInteraction, type PersistedTurn, type RunInput, type SessionOptions, type SkillsStatus } from '../../src/index.js'
@@ -199,6 +200,7 @@ async function fixture(
       : name === './diagram-mock' ? diagramMock
       : name === './diagram-smoke' ? { checkDiagramDemo: async () => {} }
       : name === './run-budget' ? { RunBudget }
+      : name === './question-tracker' ? questionTracker
       : name === './docker-profile' ? { hardwareWorkspaceBinding, pinDockerTarget, readDockerProfile }
       : name === './hardware-project' ? { importHardwareProject, restoreHardwareProject }
       : name === './hardware-docker' ? {

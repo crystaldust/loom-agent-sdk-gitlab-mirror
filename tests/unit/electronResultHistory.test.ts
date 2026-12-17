@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import type { PersistedTurn } from '../../src/types.js'
 import { mockAppDesign } from '../../examples/electron/diagram-mock.js'
 import { ResultHistory, type ResolvedQuestionRecord } from '../../examples/electron/result-history.js'
+import { PendingQuestionTracker } from '../../examples/electron/question-tracker.js'
 import { writePrivateJsonFile } from '../../examples/electron/settings.js'
 
 function withHistoryDir(fn: (root: string, history: ResultHistory) => void) {
@@ -121,4 +122,228 @@ describe('ResultHistory 已答提问卡持久化与多账号隔离', () => {
     const [legacyTurn] = history.withResults('legacy-s', undefined, [makeTurn('legacy-r')])
     expect(legacyTurn.hostActions?.kind).toBe('host-action.create-project')
   }))
+
+  it('持久化多选提问卡的结构化 selectedLabels 与 customAnswers，避免逗号拼接与组合选项歧义', () => withHistoryDir((_root, history) => {
+    const sessionId = 'multi-select-session'
+    const userId = 'account-multi'
+    const runId = 'run-multi-1'
+    const multiQuestion = {
+      interactionId: 'int-multi-notify',
+      questions: [{
+        id: 'channels',
+        header: '通知方式',
+        question: '请选择告警通知渠道',
+        multiSelect: true,
+        options: [
+          { label: '短信' },
+          { label: '邮件' },
+          { label: '短信, 邮件' },
+        ],
+      }],
+      answers: { channels: '短信, 邮件, 企业微信群' },
+      selectedLabels: { channels: ['短信', '邮件'] },
+      customAnswers: { channels: '企业微信群' },
+      timestamp: 1797330100000,
+    } as ResolvedQuestionRecord
+
+    history.save(sessionId, userId, runId, { resolvedQuestion: multiQuestion })
+    const [restored] = history.withResults(sessionId, userId, [makeTurn(runId)])
+    expect(restored.resolvedQuestions).toEqual([multiQuestion])
+  }))
+
+  it('首个在途提交等待回执期间发生重载重复提交时，首个提交独占持有答案与多选信息且不被第二次提交覆盖', async () => {
+    const tracker = new PendingQuestionTracker()
+    const interactionId = 'int-race-dup'
+    tracker.trackRequested('run-race-1', {
+      interactionId,
+      runId: 'run-race-1',
+      kind: 'question',
+      questions: [{
+        id: 'channel',
+        header: '通知渠道',
+        question: '请选择告警通知方式',
+        multiSelect: true,
+        options: [{ label: '短信' }, { label: '邮件' }],
+      }],
+    })
+
+    // 模拟 SessionOwner.respond 真实回执行为：首次调用进入在途 RPC，并发二次调用等待首次完成后返回 duplicate
+    let releaseFirstRpc!: () => void
+    const firstRpcGate = new Promise<void>(resolve => { releaseFirstRpc = resolve })
+    let inFlightDelivery: Promise<{ interactionId: string; status: 'applied' }> | null = null
+    let deliveredToModel: Record<string, string> | undefined
+    let resolvedRecord: ResolvedQuestionRecord | undefined
+
+    const fakeSessionRespond = async (input: { interactionId: string; kind: 'question'; answers: Record<string, string> }) => {
+      if (inFlightDelivery) {
+        const first = await inFlightDelivery
+        return first.status === 'applied'
+          ? { interactionId: input.interactionId, status: 'duplicate' as const }
+          : first
+      }
+      inFlightDelivery = (async () => {
+        await firstRpcGate
+        deliveredToModel = { ...input.answers }
+        resolvedRecord = tracker.resolve(interactionId, 'responded', 1797330200000)
+        return { interactionId: input.interactionId, status: 'applied' as const }
+      })()
+      return await inFlightDelivery
+    }
+
+    // 窗口 1 提交「短信」并在途等待
+    const firstSubmit = tracker.submit({
+      response: { interactionId, kind: 'question', answers: { channel: '短信' } },
+      rawMeta: { selectedLabels: { channel: ['短信'] }, customAnswers: {} },
+      forward: () => fakeSessionRespond({ interactionId, kind: 'question', answers: { channel: '短信' } }),
+    })
+
+    // 窗口重载后在首次回执到达前再次提交「邮件」
+    const secondSubmit = tracker.submit({
+      response: { interactionId, kind: 'question', answers: { channel: '邮件' } },
+      rawMeta: { selectedLabels: { channel: ['邮件'] }, customAnswers: { channel: '补充邮件抄送' } },
+      forward: () => fakeSessionRespond({ interactionId, kind: 'question', answers: { channel: '邮件' } }),
+    })
+
+    releaseFirstRpc()
+    const [receipt1, receipt2] = await Promise.all([firstSubmit, secondSubmit])
+    expect(receipt1.status).toBe('applied')
+    expect(receipt2.status).toBe('duplicate')
+    expect(deliveredToModel).toEqual({ channel: '短信' })
+    expect(resolvedRecord?.answers).toEqual({ channel: '短信' })
+    expect(resolvedRecord?.selectedLabels).toEqual({ channel: ['短信'] })
+    expect(resolvedRecord?.customAnswers).toBeUndefined()
+
+    // 若首次提交本身失败抛错（未生效），锁释放后后续重试提交应可正常接管
+    const retryInteractionId = 'int-retry-after-fail'
+    tracker.trackRequested('run-race-2', {
+      interactionId: retryInteractionId,
+      runId: 'run-race-2',
+      kind: 'question',
+      questions: [{
+        id: 'channel',
+        question: '请选择告警通知方式',
+        options: [{ label: '短信' }, { label: '邮件' }],
+      }],
+    })
+    await expect(tracker.submit({
+      response: { interactionId: retryInteractionId, kind: 'question', answers: { channel: '短信' } },
+      rawMeta: { selectedLabels: { channel: ['短信'] } },
+      forward: async () => { throw new Error('RPC transient failure') },
+    })).rejects.toThrow('RPC transient failure')
+
+    let retryResolved: ResolvedQuestionRecord | undefined
+    const retryReceipt = await tracker.submit({
+      response: { interactionId: retryInteractionId, kind: 'question', answers: { channel: '邮件' } },
+      rawMeta: { selectedLabels: { channel: ['邮件'] } },
+      forward: async () => {
+        retryResolved = tracker.resolve(retryInteractionId, 'responded', 1797330300000)
+        return { interactionId: retryInteractionId, status: 'applied' }
+      },
+    })
+    expect(retryReceipt.status).toBe('applied')
+    expect(retryResolved?.answers).toEqual({ channel: '邮件' })
+    expect(retryResolved?.selectedLabels).toEqual({ channel: ['邮件'] })
+  })
+
+  it('直接通过 SDK respond 提交 string[] 数组形式多选答案且未传展示元数据时，完整保留答案与结构化选项而不丢失', async () => {
+    const tracker = new PendingQuestionTracker()
+    const interactionId = 'int-sdk-string-array'
+    tracker.trackRequested('run-array-1', {
+      interactionId,
+      runId: 'run-array-1',
+      kind: 'question',
+      questions: [{
+        id: 'channels',
+        header: '通知方式',
+        question: '请选择告警通知渠道',
+        multiSelect: true,
+        options: [
+          { label: '短信' },
+          { label: '邮件' },
+          { label: '短信, 邮件' },
+        ],
+      }],
+    })
+
+    let resolved: ResolvedQuestionRecord | undefined
+    const receipt = await tracker.submit({
+      response: {
+        interactionId,
+        kind: 'question',
+        answers: { channels: ['短信', '邮件', '企业微信群'] },
+      },
+      forward: async () => {
+        resolved = tracker.resolve(interactionId, 'responded', 1797330400000)
+        return { interactionId, status: 'applied' }
+      },
+    })
+
+    expect(receipt.status).toBe('applied')
+    expect(resolved?.answers).toEqual({ channels: '短信, 邮件, 企业微信群' })
+    expect(resolved?.selectedLabels).toEqual({ channels: ['短信', '邮件'] })
+    expect(resolved?.customAnswers).toEqual({ channels: '企业微信群' })
+
+    // 只传部分展示元数据（如仅传 selectedLabels 未传 customAnswers，无论是 string[] 还是逗号拼接 string），均须独立补齐缺失的 customAnswers
+    for (const [subId, rawAnswer] of [
+      ['int-partial-meta-arr', ['短信', '企业微信群']],
+      ['int-partial-meta-str', '短信, 企业微信群'],
+    ] as const) {
+      tracker.trackRequested('run-partial-meta', {
+        interactionId: subId,
+        runId: 'run-partial-meta',
+        kind: 'question',
+        questions: [{
+          id: 'channels',
+          question: '请选择告警通知渠道',
+          multiSelect: true,
+          options: [{ label: '短信' }, { label: '邮件' }],
+        }],
+      })
+      let partialResolved: ResolvedQuestionRecord | undefined
+      await tracker.submit({
+        response: {
+          interactionId: subId,
+          kind: 'question',
+          answers: { channels: rawAnswer as string | string[] },
+        },
+        rawMeta: { selectedLabels: { channels: ['短信'] } },
+        forward: async () => {
+          partialResolved = tracker.resolve(subId, 'responded', 1797330500000)
+          return { interactionId: subId, status: 'applied' }
+        },
+      })
+      expect(partialResolved?.answers).toEqual({ channels: '短信, 企业微信群' })
+      expect(partialResolved?.selectedLabels).toEqual({ channels: ['短信'] })
+      expect(partialResolved?.customAnswers).toEqual({ channels: '企业微信群' })
+    }
+
+    // 从拼接字符串中提取自定义回答时，只剥离已确认的选项前缀，完整保留自定义文本内部原有的逗号与空格（如「1,000」）
+    tracker.trackRequested('run-comma-preserve', {
+      interactionId: 'int-comma-preserve',
+      runId: 'run-comma-preserve',
+      kind: 'question',
+      questions: [{
+        id: 'channels',
+        question: '请选择告警通知渠道与阈值备注',
+        multiSelect: true,
+        options: [{ label: '短信' }, { label: '邮件' }],
+      }],
+    })
+    let commaResolved: ResolvedQuestionRecord | undefined
+    await tracker.submit({
+      response: {
+        interactionId: 'int-comma-preserve',
+        kind: 'question',
+        answers: { channels: '短信, 阈值设为 1,000 次' },
+      },
+      rawMeta: { selectedLabels: { channels: ['短信'] } },
+      forward: async () => {
+        commaResolved = tracker.resolve('int-comma-preserve', 'responded', 1797330600000)
+        return { interactionId: 'int-comma-preserve', status: 'applied' }
+      },
+    })
+    expect(commaResolved?.answers).toEqual({ channels: '短信, 阈值设为 1,000 次' })
+    expect(commaResolved?.selectedLabels).toEqual({ channels: ['短信'] })
+    expect(commaResolved?.customAnswers).toEqual({ channels: '阈值设为 1,000 次' })
+  })
 })

@@ -216,9 +216,25 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
   const priorNodes = new Map(base.design?.workflow.nodes.map(node => [node.id, node]))
   const priorEdges = new Map(base.design?.workflow.edges.map(edge => [edge.id, edge]))
   const priorIncoming = new Map<string, AppDesign['workflow']['edges']>()
+  const priorOutgoing = new Map<string, string[]>()
   for (const edge of base.design?.workflow.edges ?? []) {
     if (!priorIncoming.has(edge.target)) priorIncoming.set(edge.target, [])
     priorIncoming.get(edge.target)!.push(edge)
+    if (!priorOutgoing.has(edge.source)) priorOutgoing.set(edge.source, [])
+    priorOutgoing.get(edge.source)!.push(edge.target)
+  }
+  const priorEnd = base.design?.workflow.nodes.find(node => node.data.kind === 'end')?.id
+  const canPriorReachEndBypassing = (entries: readonly string[], blocked: ReadonlySet<string>): boolean => {
+    if (!priorEnd) return false
+    const seen = new Set<string>(blocked)
+    const queue = [...entries]
+    for (const node of queue) {
+      if (seen.has(node)) continue
+      if (node === priorEnd) return true
+      seen.add(node)
+      for (const target of priorOutgoing.get(node) ?? []) queue.push(target)
+    }
+    return false
   }
   const canReachEndBypassing = (entries: readonly string[], blocked: ReadonlySet<string>): boolean => {
     const seen = new Set<string>(blocked)
@@ -244,29 +260,50 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
     }
     return undefined
   }
-  const resolveUpstreamEdge = (
-    edgeId: string,
+  const isBacktrackableTask = (
+    nodeId: string,
     targetSet: ReadonlySet<string>,
     prevTargets: ReadonlySet<string>,
-  ) => {
-    const old = priorEdges.get(edgeId)
-    if (!old) return undefined
+    allowLegacyPrevTarget = false,
+  ): boolean =>
+    (!byNode.has(nodeId)
+      || (targetSet.has(nodeId) && !prevTargets.has(nodeId))
+      || (allowLegacyPrevTarget && (targetSet.has(nodeId) || prevTargets.has(nodeId))))
+    && priorNodes.get(nodeId)?.data.kind === 'task'
+  const resolveEffectiveUpstreamEdges = (
+    startNodeId: string,
+    targetSet: ReadonlySet<string>,
+    prevTargets: ReadonlySet<string>,
+    priorOutsideScope: ReadonlySet<string>,
+    allowLegacyPrevTarget = false,
+  ): AppDesign['workflow']['edges'] | undefined => {
+    if (!isBacktrackableTask(startNodeId, targetSet, prevTargets, allowLegacyPrevTarget)) return undefined
     const visitedTasks = new Set<string>()
-    let cursor = old.source
-    while (
-      (!byNode.has(cursor) || (targetSet.has(cursor) && !prevTargets.has(cursor)))
-      && priorNodes.get(cursor)?.data.kind === 'task'
-      && !visitedTasks.has(cursor)
-    ) {
+    const stack = [startNodeId]
+    const resolvedEntries = new Map<string, AppDesign['workflow']['edges'][number]>()
+    let sawExcludedIncoming = false
+    while (stack.length > 0) {
+      const cursor = stack.pop()!
+      if (visitedTasks.has(cursor)) continue
       visitedTasks.add(cursor)
       const inc = priorIncoming.get(cursor) ?? []
-      if (inc.length !== 1) break
-      const prevEdge = inc[0]
-      const up = resolveDirectRetainedEdge(prevEdge.id)
-      if (up) return up
-      cursor = prevEdge.source
+      if (inc.length === 0) return undefined
+      for (const prevEdge of inc) {
+        if (priorOutsideScope.has(prevEdge.id)) {
+          sawExcludedIncoming = true
+          continue
+        }
+        if (isBacktrackableTask(prevEdge.source, targetSet, prevTargets, allowLegacyPrevTarget)) {
+          if (!visitedTasks.has(prevEdge.source)) stack.push(prevEdge.source)
+          continue
+        }
+        const up = resolveDirectRetainedEdge(prevEdge.id)
+        if (!up) return undefined
+        resolvedEntries.set(up.id, up)
+      }
     }
-    return undefined
+    if (resolvedEntries.size > 0) return [...resolvedEntries.values()]
+    return sawExcludedIncoming ? [] : undefined
   }
   const reviews = new Map(version.review.map(item => [item.goalId, item]))
   const gaps = catalog && resolveCapabilityGaps(version.design.systemDesign, diagramSkillRestrictions(version.design.systemDesign, catalog))
@@ -299,47 +336,113 @@ function checkReviewEvidence(base: ProjectDesignVersion, version: ProjectDesignV
       }
       const targetSet = new Set(visitIds)
       const prevTargets = new Set(previous?.mustVisit ? (previous.mustVisit.nodeIds ?? [previous.mustVisit.nodeId]) : [])
-      const from = rule.afterEdgeIds?.map(id => {
-        const edge = byEdge.get(id)
-        if (!edge) throw new Error(`${label} 的必经分支 ${id} 已失效，请更新 review.mustVisit.afterEdgeIds`)
-        if (item.outsideScopeEdgeIds?.includes(id)) throw new Error(`${label} 的必经分支 ${id} 不能同时被排除`)
-        const mergedInPlace = Boolean(
-          previous?.mustVisit && priorNodes.has(edge.source) && targetSet.has(edge.source) && !prevTargets.has(edge.source),
-        )
-        return mergedInPlace ? edge.source : edge.target
-      }) ?? [start]
+      const priorOutsideScope = new Set(previous?.outsideScopeEdgeIds ?? [])
+      const outsideScopeSet = new Set(item.outsideScopeEdgeIds ?? [])
+      // 识别历史旧存档中已落盘的合并任务出边（其 source 已在 prevTargets 内，且其 target 在上一版可不经 prevTargets 直达终点）
+      const legacyMergedPriorEdgeIds = new Set<string>()
+      const legacyMergedRetainedEdgeIds = new Set<string>()
+      for (const prevEdgeId of previous?.mustVisit?.afterEdgeIds ?? []) {
+        const old = priorEdges.get(prevEdgeId)
+        if (old && prevTargets.has(old.source) && canPriorReachEndBypassing([old.target], prevTargets)) {
+          legacyMergedPriorEdgeIds.add(prevEdgeId)
+          const retained = resolveDirectRetainedEdge(prevEdgeId)
+          if (retained) legacyMergedRetainedEdgeIds.add(retained.id)
+        }
+      }
       const globallyMandatory = !canReachEndBypassing([start], targetSet)
-      if (rule.afterEdgeIds && previous?.mustVisit?.afterEdgeIds && !globallyMandatory) {
-        const included = new Set(rule.afterEdgeIds)
+      // 1) 先将合并节点出边归一化为实际适用的上游入口（跳过上一版已明确标记在 outsideScopeEdgeIds 中的非适用分支）
+      let finalAfterEdgeIds: string[] | undefined
+      if (rule.afterEdgeIds) {
+        const normalizedAfterEdgeIds: string[] = []
+        let collapseToGlobalMandatory = false
+        for (const id of rule.afterEdgeIds) {
+          const edge = byEdge.get(id)
+          if (!edge) throw new Error(`${label} 的必经分支 ${id} 已失效，请更新 review.mustVisit.afterEdgeIds`)
+          if (outsideScopeSet.has(id)) throw new Error(`${label} 的必经分支 ${id} 不能同时被排除`)
+          const mergedInPlace = Boolean(
+            previous?.mustVisit && priorNodes.has(edge.source) && targetSet.has(edge.source) && !prevTargets.has(edge.source),
+          )
+          const legacyMergedInPlace = Boolean(
+            previous?.mustVisit && targetSet.has(edge.source)
+            && (legacyMergedPriorEdgeIds.has(id) || legacyMergedRetainedEdgeIds.has(id)),
+          )
+          if (mergedInPlace || legacyMergedInPlace) {
+            const upstreamEntries = resolveEffectiveUpstreamEdges(
+              edge.source,
+              targetSet,
+              prevTargets,
+              priorOutsideScope,
+              legacyMergedInPlace,
+            )
+            if (!upstreamEntries) {
+              if (!globallyMandatory) {
+                throw new Error(
+                  `${label} 无法确认合并节点 ${edge.source} 的原适用分支入口，请保留原上游分支出口或在 mustVisit.afterEdgeIds 中改填上游分支出口`,
+                )
+              }
+              collapseToGlobalMandatory = true
+            } else {
+              for (const up of upstreamEntries) normalizedAfterEdgeIds.push(up.id)
+            }
+          } else {
+            normalizedAfterEdgeIds.push(id)
+          }
+        }
+        const deduped = [...new Set(normalizedAfterEdgeIds)]
+        finalAfterEdgeIds = collapseToGlobalMandatory || deduped.length === 0 ? undefined : deduped
+      }
+      // 2) 对归一化后的最终适用范围核对排除冲突（防止合并当轮把原本适用的上游分支新加入 outsideScopeEdgeIds 并落盘冲突规则）
+      for (const id of finalAfterEdgeIds ?? []) {
+        if (outsideScopeSet.has(id)) throw new Error(`${label} 的必经分支 ${id} 不能同时被排除`)
+      }
+      // 3) 基于归一化后的最终适用出口核对原适用范围连续性与可达必经性
+      if (finalAfterEdgeIds && previous?.mustVisit?.afterEdgeIds && !globallyMandatory) {
+        const included = new Set(finalAfterEdgeIds)
         const matched = new Set<string>()
         for (const id of new Set(previous.mustVisit.afterEdgeIds)) {
+          if (priorOutsideScope.has(id)) continue
+          const old = priorEdges.get(id)
           const direct = resolveDirectRetainedEdge(id)
-          const upstream = (!direct || !included.has(direct.id))
-            ? resolveUpstreamEdge(id, targetSet, prevTargets)
+          const isLegacyMergedOut = legacyMergedPriorEdgeIds.has(id)
+          const upstreamEdges = (!direct || !included.has(direct.id)) && old
+            ? resolveEffectiveUpstreamEdges(old.source, targetSet, prevTargets, priorOutsideScope, isLegacyMergedOut)
             : undefined
-          const resolved = direct && included.has(direct.id)
-            ? { edge: direct, viaUpstream: false }
-            : upstream
-              ? { edge: upstream, viaUpstream: true }
-              : direct
-                ? { edge: direct, viaUpstream: false }
-                : undefined
-          if (!resolved || (!resolved.viaUpstream && matched.has(resolved.edge.id))) {
+          if (direct && included.has(direct.id)) {
+            if (matched.has(direct.id)) {
+              throw new Error(
+                `${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口（若全路径均必经该任务，可直接省略 mustVisit.afterEdgeIds）`,
+              )
+            }
+            matched.add(direct.id)
+          } else if (upstreamEdges) {
+            for (const up of upstreamEdges) {
+              if (!included.has(up.id)) {
+                throw new Error(`${label} 的必经校验须覆盖出口 ${up.id}（请将该边加入 mustVisit.afterEdgeIds，或若全路径均必经该任务则省略 afterEdgeIds）`)
+              }
+            }
+          } else if (direct) {
+            throw new Error(`${label} 的必经校验须覆盖出口 ${direct.id}（请将该边加入 mustVisit.afterEdgeIds，或若全路径均必经该任务则省略 afterEdgeIds）`)
+          } else {
             throw new Error(
               `${label} 无法确认原适用出口 ${id}，请保留出口 ID 或在原节点保留唯一同条件出口（若全路径均必经该任务，可直接省略 mustVisit.afterEdgeIds）`,
             )
           }
-          if (!included.has(resolved.edge.id)) {
-            throw new Error(`${label} 的必经校验须覆盖出口 ${resolved.edge.id}（请将该边加入 mustVisit.afterEdgeIds，或若全路径均必经该任务则省略 afterEdgeIds）`)
-          }
-          if (!resolved.viaUpstream) matched.add(resolved.edge.id)
         }
       }
+      const from = finalAfterEdgeIds ? finalAfterEdgeIds.map(id => byEdge.get(id)!.target) : [start]
       // 跳过必经任务后仍能到达终点，说明存在漏做路径。
       if (canReachEndBypassing(from, targetSet)) {
         throw new Error(
           `${label} 有路径可绕过必经任务 ${visitIds.join(' / ')}（若不同分支由不同任务节点分别完成该必做动作，可在 mustVisit 中传 nodeIds: ["节点A", "节点B"]）。请复核：${goal.acceptance}`,
         )
+      }
+      // 4) 保存已通过全部冲突与路径校验的最终归一化规则
+      if (rule.afterEdgeIds) {
+        if (finalAfterEdgeIds) {
+          rule.afterEdgeIds = finalAfterEdgeIds
+        } else {
+          delete rule.afterEdgeIds
+        }
       }
     }
     if (gaps) {

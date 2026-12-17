@@ -1141,31 +1141,48 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
 
   function parseMultiSelectAnswer(answerValue, options) {
     if (!answerValue) return { selected: [], custom: '' }
-    const knownLabels = (Array.isArray(options) ? options : [])
+    const remaining = (Array.isArray(options) ? options : [])
       .map((o) => String(o?.label ?? '').trim())
       .filter(Boolean)
       .sort((a, b) => b.length - a.length)
     let rest = answerValue.trim()
     const matched = []
-    const customParts = []
-    while (rest.length > 0) {
-      const hit = knownLabels.find(
+    while (rest.length > 0 && remaining.length > 0) {
+      const hitIdx = remaining.findIndex(
         (lbl) => rest === lbl || (rest.startsWith(lbl) && /^\s*,/.test(rest.slice(lbl.length))),
       )
-      if (hit) {
-        matched.push(hit)
-        rest = rest.slice(hit.length).replace(/^\s*,\s*/, '').trim()
-      } else {
-        const commaIdx = rest.indexOf(',')
-        if (commaIdx < 0) {
-          customParts.push(rest)
-          break
-        }
-        customParts.push(rest.slice(0, commaIdx).trim())
-        rest = rest.slice(commaIdx + 1).trim()
-      }
+      if (hitIdx < 0) break
+      const [hit] = remaining.splice(hitIdx, 1)
+      matched.push(hit)
+      rest = rest.slice(hit.length).replace(/^\s*,\s*/, '').trim()
     }
-    return { selected: matched, custom: customParts.filter(Boolean).join(', ') }
+    return { selected: matched, custom: rest }
+  }
+
+  function extractRemainingCustomText(answerValue, selectedList) {
+    if (!answerValue || !Array.isArray(selectedList)) return ''
+    const remaining = selectedList
+      .map((lbl) => String(lbl ?? '').trim())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length)
+    let rest = answerValue.trim()
+    while (rest.length > 0 && remaining.length > 0) {
+      const hitIdx = remaining.findIndex(
+        (lbl) => rest === lbl || (rest.startsWith(lbl) && /^\s*,/.test(rest.slice(lbl.length))),
+      )
+      if (hitIdx < 0) break
+      const [hit] = remaining.splice(hitIdx, 1)
+      rest = rest.slice(hit.length).replace(/^\s*,\s*/, '').trim()
+    }
+    while (rest.length > 0 && remaining.length > 0) {
+      const hitIdx = remaining.findIndex(
+        (lbl) => rest === lbl || (rest.endsWith(lbl) && /,\s*$/.test(rest.slice(0, -lbl.length))),
+      )
+      if (hitIdx < 0) break
+      const [hit] = remaining.splice(hitIdx, 1)
+      rest = rest.slice(0, rest.length - hit.length).replace(/\s*,\s*$/, '').trim()
+    }
+    return rest
   }
 
   function resolveQuestionCard(card, interaction, submittedAnswers, selectedLabelsByKey = null, customAnswersByKey = null) {
@@ -1200,13 +1217,21 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         const parsedMulti = !explicitSelected && q.multiSelect
           ? parseMultiSelectAnswer(answerValue, q.options)
           : null
-        const resolvedCustomText = explicitCustom !== null ? explicitCustom : (parsedMulti ? parsedMulti.custom : '')
+        const resolvedCustomText = explicitCustom !== null
+          ? explicitCustom
+          : explicitSelected
+            ? extractRemainingCustomText(answerValue, explicitSelected)
+            : parsedMulti
+              ? parsedMulti.custom
+              : ''
         const selectedLabels = new Set(
           explicitSelected
             ? explicitSelected
             : parsedMulti
               ? parsedMulti.selected
-              : answerValue ? [answerValue] : [],
+              : explicitCustom && explicitCustom === answerValue
+                ? []
+                : answerValue ? [answerValue] : [],
         )
         const qBlock = document.createElement('div')
         qBlock.style.display = 'flex'
@@ -1284,7 +1309,13 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
     if (container !== messagesEl && container.querySelector?.(selector)) return false
     const card = document.createElement('div')
     card.className = 'card'
-    resolveQuestionCard(card, resolvedQuestion, resolvedQuestion.answers)
+    resolveQuestionCard(
+      card,
+      resolvedQuestion,
+      resolvedQuestion.answers,
+      resolvedQuestion.selectedLabels ?? null,
+      resolvedQuestion.customAnswers ?? null,
+    )
     container.appendChild(card)
     return true
   }
@@ -1320,13 +1351,32 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
         record.customAnswers = meta?.customAnswers ?? null
       }
       try {
-        const receipt = await window.agentChat.respond(payload)
+        const receipt = await window.agentChat.respond(
+          payload,
+          payload.kind === 'question' && meta ? meta : undefined,
+        )
         if (!card.isConnected) {
           pendingQuestionRecords.delete(idKey)
           return
         }
-        if (payload.kind === 'question' && (!receipt || receipt.status === 'applied' || receipt.status === 'duplicate')) {
+        if (payload.kind === 'question' && (!receipt || receipt.status === 'applied')) {
           resolveQuestionCard(card, interaction, payload.answers, meta?.selectedLabels ?? null, meta?.customAnswers ?? null)
+        } else if (payload.kind === 'question' && receipt.status === 'duplicate') {
+          // 首个在途/已生效提交已胜出，不能把后一次重复提交的本地选项写进卡片；若尚未由 interaction.resolved 转卡则同步主进程权威记录
+          pendingQuestionRecords.delete(idKey)
+          if (!card.dataset.resolvedInteractionId) {
+            const latest = await window.agentChat.bootstrap()
+            const committed = latest?.history?.find((item) => item.resolvedQuestion?.interactionId === idKey)?.resolvedQuestion
+            if (committed && card.isConnected) {
+              resolveQuestionCard(
+                card,
+                committed,
+                committed.answers,
+                committed.selectedLabels ?? null,
+                committed.customAnswers ?? null,
+              )
+            }
+          }
         } else {
           pendingQuestionRecords.delete(idKey)
           card.remove()
@@ -1405,6 +1455,10 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           finishRespond(
             { interactionId: interaction.interactionId, kind: 'question', answers: { q_0: inputEl.value } },
             setAllDisabled,
+            {
+              selectedLabels: {},
+              customAnswers: inputEl.value.trim() ? { q_0: inputEl.value.trim() } : {},
+            },
           )
         card.append(title, inputEl, submitBtn)
       } else {
@@ -1423,6 +1477,7 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           }
 
           const selectedSet = new Set()
+          selectedLabelsByKey[qKey] = []
           const optionBtns = []
           const customInput = document.createElement('input')
           customInput.type = 'text'
@@ -1796,7 +1851,19 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm'
           `[data-interaction-id="${CSS.escape(idKey)}"]`,
         )
         const record = pendingQuestionRecords.get(idKey)
-        if (card && record?.submittedAnswers && (!ev.resolution || ev.resolution === 'responded')) {
+        if ((!ev.resolution || ev.resolution === 'responded') && ev.resolvedQuestion) {
+          if (card) {
+            resolveQuestionCard(
+              card,
+              ev.resolvedQuestion,
+              ev.resolvedQuestion.answers,
+              ev.resolvedQuestion.selectedLabels ?? null,
+              ev.resolvedQuestion.customAnswers ?? null,
+            )
+          } else if (appendResolvedQuestionCard(messagesEl, ev.resolvedQuestion)) {
+            scrollToBottom()
+          }
+        } else if (card && record?.submittedAnswers && (!ev.resolution || ev.resolution === 'responded')) {
           resolveQuestionCard(card, record.interaction, record.submittedAnswers, record.selectedLabels, record.customAnswers)
         } else {
           pendingQuestionRecords.delete(idKey)

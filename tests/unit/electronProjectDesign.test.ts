@@ -403,7 +403,7 @@ describe('Electron 项目设计保存', () => {
     }
   }))
 
-  it('回收同会话内误写到上一轮失效目录的同基线提案，并拒绝过期基线提案', () => withStore(async (store, root) => {
+  it('拒绝跨轮复用上一轮失效目录中的残留提案，要求写入本轮 proposalPath', () => withStore(async (store, root) => {
     const workspace = join(root, 'workspace')
     mkdirSync(workspace)
     const first = store.commit(store.read(), mockDrawingResult(store.read(), false), [])
@@ -443,7 +443,7 @@ describe('Electron 项目设计保存', () => {
         badSubmission.goals = [updatedGoal]
         expect(() => turn2.verify(badSubmission)).toThrow(/与本轮用户确认不一致[\s\S]*写到了上一轮已失效的旧目录/)
 
-        // 若误写到上一轮路径但 baseRevision 与本轮一致，可安全绑定并清理残留目录
+        // 即使上一轮残留路径中的 baseRevision 与本轮一致，也严禁跨轮代绑，必须清理旧目录并要求写入本轮 proposalPath
         mkdirSync(join(staleProposalPath, '..'), { recursive: true })
         writeFileSync(staleProposalPath, JSON.stringify({
           baseRevision: first.revision,
@@ -453,8 +453,8 @@ describe('Electron 项目设计保存', () => {
             { label: '取消本次变更', changes: [] },
           ],
         }))
-        const recoveredDisplay = turn2.captureQuestion({
-          interactionId: 'q-recovered',
+        const rejectedStrayDisplay = turn2.captureQuestion({
+          interactionId: 'q-rejected-stray',
           runId: 'run-2',
           kind: 'question',
           questions: [{
@@ -463,10 +463,35 @@ describe('Electron 项目设计保存', () => {
             options: [{ label: '调整验收条件' }, { label: '取消本次变更' }],
           }],
         })
-        expect(recoveredDisplay.goalChangeDetails).toHaveLength(1)
+        expect(rejectedStrayDisplay.goalChangeDetails).toBeUndefined()
         expect(existsSync(join(staleProposalPath, '..'))).toBe(false)
-        await turn2.respond({ kind: 'question', interactionId: 'q-recovered', answers: { goal: '调整验收条件' } }, async () => {
-          turn2.resolve('q-recovered', 'responded')
+        await turn2.respond({ kind: 'question', interactionId: 'q-rejected-stray', answers: { goal: '调整验收条件' } }, async () => {
+          turn2.resolve('q-rejected-stray', 'responded')
+        })
+        expect(() => turn2.verify(badSubmission)).toThrow(/写到了上一轮已失效的旧目录[\s\S]*proposalPath/)
+
+        // 仅当写入本轮 turn2.proposalPath 时才允许绑定并授权变更
+        writeFileSync(turn2.proposalPath, JSON.stringify({
+          baseRevision: first.revision,
+          question: '是否调整验收条件？',
+          options: [
+            { label: '调整验收条件', changes: [{ goalId: goal.id, after: updatedGoal }] },
+            { label: '取消本次变更', changes: [] },
+          ],
+        }))
+        const currentTurnDisplay = turn2.captureQuestion({
+          interactionId: 'q-current-turn',
+          runId: 'run-2',
+          kind: 'question',
+          questions: [{
+            id: 'goal',
+            question: '是否调整验收条件？',
+            options: [{ label: '调整验收条件' }, { label: '取消本次变更' }],
+          }],
+        })
+        expect(currentTurnDisplay.goalChangeDetails).toHaveLength(1)
+        await turn2.respond({ kind: 'question', interactionId: 'q-current-turn', answers: { goal: '调整验收条件' } }, async () => {
+          turn2.resolve('q-current-turn', 'responded')
         })
         expect(() => turn2.verify(badSubmission)).not.toThrow()
       } finally {
@@ -662,6 +687,36 @@ describe('Electron 项目设计保存', () => {
         }],
       })
       expect(splicedSubseq.goalChangeDetails).toBeUndefined()
+
+      // 同名选项仅靠 description 区分时，由于回执按 label 键传值会导致后项覆盖前项，必须拒绝绑定并提示唯一 label
+      const altGoal = { ...goal, acceptance: '方案B：仅在夜间值班员确认后派单' }
+      writeFileSync(run.proposalPath, JSON.stringify({
+        baseRevision: first.revision,
+        question: '请选择目标调整方案：',
+        options: [
+          { label: '调整派单目标（方案A）', changes: [{ goalId: goal.id, after: updatedGoal }] },
+          { label: '调整派单目标（方案B）', changes: [{ goalId: goal.id, after: altGoal }] },
+          { label: '取消本次变更', changes: [] },
+        ],
+      }))
+      const duplicateAskedLabels = run.captureQuestion({
+        interactionId: 'q-dup-label',
+        runId: 'run-abbrev',
+        kind: 'question',
+        questions: [{
+          id: 'goal',
+          question: '请选择目标调整方案：',
+          options: [
+            { label: '调整派单目标', description: '方案A' },
+            { label: '调整派单目标', description: '方案B' },
+            { label: '取消本次变更' },
+          ],
+        }],
+      })
+      expect(duplicateAskedLabels.goalChangeDetails).toBeUndefined()
+      const dupSubmission = mockDrawingResult(first, false)
+      dupSubmission.goals = [updatedGoal]
+      expect(() => run.verify(dupSubmission)).toThrow(/重复 label/)
     } finally {
       run.dispose()
     }
@@ -846,6 +901,116 @@ describe('Electron 项目设计保存', () => {
     } as unknown as typeof inPlaceMerged.review[0]['mustVisit']
     expect(() => store.verify(v1, inPlaceMerged, [])).not.toThrow()
 
+    // 2b 跨轮持续性回归：就地合并成功保存为 v2 后，下一轮仅修改标题（不改图拓扑与复核结论）必须正常通过，不得误报漏做任务或连续性死锁
+    const sequentialStore = new ProjectDesignStore(join(root, 'sequential-merge-store'))
+    const seqV1 = sequentialStore.commit(sequentialStore.read(), baseSubmission, [])
+    const seqMergeInput = structuredClone(inPlaceMerged)
+    seqMergeInput.baseRevision = seqV1.revision
+    const seqV2 = sequentialStore.commit(seqV1, seqMergeInput, [])
+    expect(seqV2.review[0].mustVisit?.afterEdgeIds).toEqual(['no-anomaly', 'anomaly'])
+    const titleOnlyOnV2 = {
+      kind: 'app-design-result',
+      baseRevision: seqV2.revision,
+      design: { ...structuredClone(seqV2.design), title: '无人机巡逻归档基线（夜间版）' },
+      goals: structuredClone(seqV2.goals),
+      review: structuredClone(seqV2.review),
+    }
+    expect(() => sequentialStore.verify(seqV2, titleOnlyOnV2, [])).not.toThrow()
+
+    // 兼容已落盘旧存档（磁盘上 afterEdgeIds 仍存有合并节点自身出边 review-to-archive -> end）：
+    // 下一轮无论保持原复核只改标题，还是主动修正为上游入口 anomaly，均须通过；若将原上游入口直连 end 则仍须拦截
+    const legacySavedV2: typeof seqV2 = {
+      ...structuredClone(seqV2),
+      review: [{
+        ...structuredClone(seqV2.review[0]),
+        mustVisit: {
+          nodeId: 'archive',
+          nodeIds: ['archive', 'manual-review'],
+          afterEdgeIds: ['no-anomaly', 'review-to-archive'],
+        },
+      }],
+    }
+    const legacyStoreDir = join(root, 'legacy-merged-store')
+    mkdirSync(legacyStoreDir, { recursive: true })
+    const legacyStore = new ProjectDesignStore(legacyStoreDir)
+    writeFileSync(legacyStore.path, JSON.stringify({
+      ...legacySavedV2.design,
+      project: {
+        revision: legacySavedV2.revision,
+        goals: legacySavedV2.goals,
+        review: legacySavedV2.review,
+        confirmations: [],
+      },
+    }, null, 2) + '\n')
+    const loadedLegacyV2 = legacyStore.read()
+    const keepLegacyEdgesEdit = {
+      kind: 'app-design-result',
+      baseRevision: loadedLegacyV2.revision,
+      design: { ...structuredClone(loadedLegacyV2.design!), title: '旧存档仅改标题' },
+      goals: structuredClone(loadedLegacyV2.goals),
+      review: structuredClone(loadedLegacyV2.review),
+    }
+    expect(() => legacyStore.verify(loadedLegacyV2, keepLegacyEdgesEdit, [])).not.toThrow()
+
+    const fixLegacyToUpstreamEdit = structuredClone(keepLegacyEdgesEdit)
+    fixLegacyToUpstreamEdit.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'anomaly'],
+    } as unknown as typeof fixLegacyToUpstreamEdit.review[0]['mustVisit']
+    expect(() => legacyStore.verify(loadedLegacyV2, fixLegacyToUpstreamEdit, [])).not.toThrow()
+
+    const bypassOnLegacyEdit = structuredClone(keepLegacyEdgesEdit)
+    bypassOnLegacyEdit.design.workflow.edges.find(e => e.id === 'anomaly')!.target = 'end'
+    bypassOnLegacyEdit.design.workflow.edges.push({
+      id: 'legacy-keep-reach',
+      source: 'detect',
+      target: 'manual-review',
+      label: '其他复核',
+    })
+    expect(() => legacyStore.verify(loadedLegacyV2, bypassOnLegacyEdit, [])).toThrow(/绕过必经任务/)
+
+    // 共用归档任务的已排除分支回归：
+    // 1) 若「参考材料」(ref-material) 在 v1 已标为 outsideScopeEdgeIds 不适用，且与异常分支共用 manual-review，
+    //    合并 manual-review 时归一化不得把 ref-material 写进 afterEdgeIds 造成自相矛盾，下一轮只改标题必须通过；
+    // 2) 若某原适用分支在 v1 未被排除，合并当轮试图同时将其加入 outsideScopeEdgeIds，必须在合并当轮直接拦截，不得保存冲突规则。
+    const sharedBranchStore = new ProjectDesignStore(join(root, 'shared-outside-scope-store'))
+    const sharedBaseInput = structuredClone(baseSubmission)
+    sharedBaseInput.baseRevision = null
+    sharedBaseInput.design.workflow.edges.push({
+      id: 'ref-material',
+      source: 'detect',
+      target: 'manual-review',
+      label: '参考材料',
+    })
+    sharedBaseInput.review[0].outsideScopeEdgeIds = ['ref-material']
+    const sharedV1 = sharedBranchStore.commit(sharedBranchStore.read(), sharedBaseInput, [])
+
+    const sharedMergeInput = structuredClone(sharedBaseInput)
+    sharedMergeInput.baseRevision = sharedV1.revision
+    sharedMergeInput.design.workflow.nodes.find(n => n.id === 'manual-review')!.data.label = '复核结论并归档记录'
+    sharedMergeInput.design.workflow.edges.find(e => e.id === 'review-to-archive')!.target = 'end'
+    sharedMergeInput.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'review-to-archive'],
+    } as unknown as typeof sharedMergeInput.review[0]['mustVisit']
+    const sharedV2 = sharedBranchStore.commit(sharedV1, sharedMergeInput, [])
+    expect(sharedV2.review[0].outsideScopeEdgeIds).toEqual(['ref-material'])
+    expect(sharedV2.review[0].mustVisit?.afterEdgeIds).toEqual(['no-anomaly', 'anomaly'])
+
+    const sharedV3TitleOnly = {
+      kind: 'app-design-result',
+      baseRevision: sharedV2.revision,
+      design: { ...structuredClone(sharedV2.design), title: '参考材料排除后改标题' },
+      goals: structuredClone(sharedV2.goals),
+      review: structuredClone(sharedV2.review),
+    }
+    expect(() => sharedBranchStore.verify(sharedV2, sharedV3TitleOnly, [])).not.toThrow()
+
+    // 若合并当轮试图把原本适用的 anomaly 分支新塞进 outsideScopeEdgeIds，必须在当轮直接拒绝，不得保存冲突规则
+    const sneakyExcludeOnMerge = structuredClone(inPlaceMerged)
+    sneakyExcludeOnMerge.review[0].outsideScopeEdgeIds = ['anomaly']
+    expect(() => store.verify(v1, sneakyExcludeOnMerge, [])).toThrow(/必经分支 anomaly 不能同时被排除/)
+
     // 2c) 就地合并原节点 manual-review 并同时重命名其唯一出边为 review-archive-end -> end 时，不得与边覆盖要求死锁冲突
     const inPlaceMergedRenamedEdge = structuredClone(inPlaceMerged)
     inPlaceMergedRenamedEdge.design.workflow.edges.find(e => e.id === 'review-to-archive')!.id = 'review-archive-end'
@@ -854,6 +1019,39 @@ describe('Electron 项目设计保存', () => {
       afterEdgeIds: ['no-anomaly', 'review-archive-end'],
     } as unknown as typeof inPlaceMergedRenamedEdge.review[0]['mustVisit']
     expect(() => store.verify(v1, inPlaceMergedRenamedEdge, [])).not.toThrow()
+
+    // 2b/2c 安全回归：保留合并任务出边（review-to-archive -> end）时，若将原「需归档」分支（anomaly）改为直连 end，即便另加分支维持 manual-review 可达，也必须拦截漏归档
+    const bypassedInPlaceMerged = structuredClone(inPlaceMerged)
+    bypassedInPlaceMerged.design.workflow.edges.find(e => e.id === 'anomaly')!.target = 'end'
+    bypassedInPlaceMerged.design.workflow.edges.push({
+      id: 'other-to-review',
+      source: 'detect',
+      target: 'manual-review',
+      label: '其他复核分支',
+    })
+    expect(() => store.verify(v1, bypassedInPlaceMerged, [])).toThrow(/绕过必经任务/)
+
+    // 多入边合并回归：若合并任务原本承接两条适用分支（anomaly 与 minor-anomaly），将其中一条改为直连 end 且保留合并任务出边时，同样必须拦截
+    const multiStore = new ProjectDesignStore(join(root, 'multi-in-store'))
+    const multiInBase = structuredClone(baseSubmission)
+    multiInBase.baseRevision = null
+    multiInBase.design.workflow.edges.push({
+      id: 'minor-anomaly',
+      source: 'detect',
+      target: 'manual-review',
+      label: '轻微异常',
+    })
+    const vMulti = multiStore.commit(multiStore.read(), multiInBase, [])
+    const bypassedMultiInPlace = structuredClone(multiInBase)
+    bypassedMultiInPlace.baseRevision = vMulti.revision
+    bypassedMultiInPlace.design.workflow.nodes.find(n => n.id === 'manual-review')!.data.label = '值班员复核并归档'
+    bypassedMultiInPlace.design.workflow.edges.find(e => e.id === 'review-to-archive')!.target = 'end'
+    bypassedMultiInPlace.design.workflow.edges.find(e => e.id === 'minor-anomaly')!.target = 'end'
+    bypassedMultiInPlace.review[0].mustVisit = {
+      nodeIds: ['archive', 'manual-review'],
+      afterEdgeIds: ['no-anomaly', 'review-to-archive'],
+    } as unknown as typeof bypassedMultiInPlace.review[0]['mustVisit']
+    expect(() => multiStore.verify(vMulti, bypassedMultiInPlace, [])).toThrow(/绕过必经任务/)
 
     // 2d) 就地合并原节点 manual-review 后，模型将 afterEdgeIds 回溯到该节点的唯一上游分支入边 anomaly（G09 首投场景）同样合法；若 anomaly 绕过则仍拦截
     const inPlaceMergedUpstreamEdge = structuredClone(inPlaceMergedRenamedEdge)

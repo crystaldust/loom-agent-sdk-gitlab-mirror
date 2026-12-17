@@ -93,7 +93,21 @@ function isCancelOptionLabel(value: string): boolean {
   return norm === cancelOption || (norm.startsWith(`${cancelOption}(`) && norm.endsWith(')'))
 }
 
+function hasDuplicateOptionLabels(options: ReadonlyArray<{ label: string }>): boolean {
+  const seenRaw = new Set<string>()
+  const seenNormalized = new Set<string>()
+  for (const option of options) {
+    const raw = option.label.trim()
+    const normalized = stripUiAnnotation(option.label)
+    if (!raw || seenRaw.has(raw) || seenNormalized.has(normalized)) return true
+    seenRaw.add(raw)
+    seenNormalized.add(normalized)
+  }
+  return false
+}
+
 function alignProposalOptions(proposalOptions: ProposalOption[], askedOptions: AskedOption[]): ProposalOption[] | undefined {
+  if (hasDuplicateOptionLabels(proposalOptions) || hasDuplicateOptionLabels(askedOptions)) return undefined
   let candidates = proposalOptions
   if (askedOptions.length === proposalOptions.length + 1
     && isCancelOptionLabel(askedOptions[askedOptions.length - 1].label)
@@ -248,7 +262,7 @@ export class DrawingRun {
     return display
   }
 
-  private readAndConsumeProposalRaw(): { raw?: string; fromStrayDirectory?: boolean; readError?: string } {
+  private readAndConsumeProposalRaw(): { raw?: string; readError?: string } {
     try {
       const direct = readDesignJson(this.proposalPath)
       if (direct !== undefined) {
@@ -262,17 +276,14 @@ export class DrawingRun {
     if (!this.context) return {}
     const parent = dirname(this.directory)
     if (!basename(parent).startsWith('.loom-drawing-session-')) return {}
-    const strayRaws: string[] = []
+    let strayProposalCount = 0
     try {
       const currentName = basename(this.directory)
       for (const name of readdirSync(parent)) {
         if (name === currentName || !name.startsWith('.loom-drawing-')) continue
         const strayDir = join(parent, name)
         try {
-          const candidate = readDesignJson(join(strayDir, 'goal-proposal.json'))
-          if (candidate !== undefined) strayRaws.push(candidate)
-        } catch {
-          // 清理上一轮残留目录即可，不阻塞正常提问。
+          if (existsSync(join(strayDir, 'goal-proposal.json'))) strayProposalCount += 1
         } finally {
           rmSync(strayDir, { recursive: true, force: true })
         }
@@ -280,15 +291,18 @@ export class DrawingRun {
     } catch {
       return {}
     }
-    if (strayRaws.length > 1) {
-      return { readError: '检测到多个历史残留目录中的 goal-proposal.json，已全部清理，请重新写入本轮 proposalPath' }
+    if (strayProposalCount > 1) {
+      return { readError: `检测到多个历史残留目录中的 goal-proposal.json，已全部清理，请重新写入本轮 proposalPath (${this.proposalPath})` }
     }
-    return strayRaws.length === 1 ? { raw: strayRaws[0], fromStrayDirectory: true } : {}
+    if (strayProposalCount === 1) {
+      return { readError: `检测到 goal-proposal.json 写到了上一轮已失效的旧目录（已清理），请重新写入本轮 proposalPath (${this.proposalPath})` }
+    }
+    return {}
   }
 
   private bindGoalProposal(interaction: Question): Pick<BoundQuestion, 'display' | 'options'> | undefined {
     const tag = `第 ${this.questionsAskedCount} 次提问`
-    const { raw, fromStrayDirectory, readError } = this.readAndConsumeProposalRaw()
+    const { raw, readError } = this.readAndConsumeProposalRaw()
     if (readError) {
       this.proposalDiagnostics.push(`${tag}读取 goal-proposal.json 失败：${readError}`)
       return
@@ -302,14 +316,17 @@ export class DrawingRun {
       const proposal = goalProposalSchema.parse(JSON.parse(raw))
       const question = interaction.questions[0]
       if (proposal.baseRevision !== this.base.revision) {
-        const where = fromStrayDirectory ? '写到了上一轮已失效的旧目录且 ' : ''
         this.proposalDiagnostics.push(
-          `${tag}时 goal-proposal.json ${where}baseRevision (${JSON.stringify(proposal.baseRevision)}) 与本轮基线 (${JSON.stringify(this.base.revision)}) 不一致`,
+          `${tag}时 goal-proposal.json 的 baseRevision (${JSON.stringify(proposal.baseRevision)}) 与本轮基线 (${JSON.stringify(this.base.revision)}) 不一致`,
         )
         return
       }
       if (interaction.questions.length !== 1 || question.multiSelect || !question.options?.length) {
         this.proposalDiagnostics.push(`${tag}时目标变更卡必须为单个单选问题（multiSelect: false）并提供选项`)
+        return
+      }
+      if (hasDuplicateOptionLabels(proposal.options) || hasDuplicateOptionLabels(question.options)) {
+        this.proposalDiagnostics.push(`${tag}时目标变更卡的选项存在重复 label，各选项 label 必须互不相同`)
         return
       }
       if (!questionsMatch(proposal.question, question.question)) {

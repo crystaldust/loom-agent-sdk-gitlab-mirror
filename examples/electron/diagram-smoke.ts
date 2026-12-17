@@ -1254,6 +1254,75 @@ async function checkDrawingClarification(window: BrowserWindow): Promise<void> {
     })()
   `)
   if (readFileSync(sharedPath, 'utf8') !== sharedDesign) throw new Error('The old shared design was modified')
+  // 验证提交答案在途重载窗口竞态（新窗口无本地 submittedAnswers 时收到携带 resolvedQuestion 的 interaction.resolved）
+  // 及多选组合选项（分别勾选「短信」「邮件」与同名组合项「短信, 邮件」并存）的结构化高亮恢复
+  const liveLegacyState = await window.webContents.executeJavaScript(`
+    (async () => {
+      const state = await window.agentChat.getState();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (document.getElementById('statusPill')?.textContent?.includes(state.sessionId.slice(0, 8))) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      return { sessionId: state.sessionId, sessionInstanceId: state.sessionInstanceId };
+    })()
+  `) as { sessionId: string; sessionInstanceId: string }
+  const reloadRaceInteractionId = 'smoke-reload-race-multiselect'
+  const reloadRaceQuestions = [{
+    id: 'channels',
+    header: '通知方式',
+    question: '请选择告警通知渠道',
+    multiSelect: true,
+    options: [
+      { label: '短信' },
+      { label: '邮件' },
+      { label: '短信, 邮件' },
+    ],
+  }]
+  window.webContents.send('agent:event', {
+    type: 'interaction.requested',
+    sessionId: liveLegacyState.sessionId,
+    sessionInstanceId: liveLegacyState.sessionInstanceId,
+    sequence: 999_001,
+    runId: 'smoke-reload-run',
+    timestamp: Date.now(),
+    interaction: {
+      interactionId: reloadRaceInteractionId,
+      runId: 'smoke-reload-run',
+      kind: 'question',
+      questions: reloadRaceQuestions,
+    },
+  })
+  window.webContents.send('agent:event', {
+    type: 'interaction.resolved',
+    sessionId: liveLegacyState.sessionId,
+    sessionInstanceId: liveLegacyState.sessionInstanceId,
+    sequence: 999_002,
+    runId: 'smoke-reload-run',
+    timestamp: Date.now(),
+    interactionId: reloadRaceInteractionId,
+    resolution: 'responded',
+    resolvedQuestion: {
+      interactionId: reloadRaceInteractionId,
+      questions: reloadRaceQuestions,
+      answers: { channels: '短信, 邮件, 阈值设为 1,000 次' },
+      selectedLabels: { channels: ['短信', '邮件'] },
+    },
+  })
+  await window.webContents.executeJavaScript(`
+    (() => {
+      const card = document.querySelector('[data-resolved-interaction-id="${reloadRaceInteractionId}"]');
+      if (!card || !card.classList.contains('card-resolved')) {
+        throw new Error('Reloaded window lost the answered question card when interaction.resolved arrived without local submittedAnswers');
+      }
+      const selected = [...card.querySelectorAll('.resolved-option-item.is-selected .resolved-option-label')]
+        .map(el => el.textContent?.trim());
+      if (JSON.stringify(selected) !== JSON.stringify(['✓ 短信', '✓ 邮件', '✓ 自定义回答：阈值设为 1,000 次'])) {
+        throw new Error('Multi-select resolved card highlighted wrong option or rewrote custom punctuation: ' + JSON.stringify(selected));
+      }
+      card.remove();
+    })()
+  `)
   await window.webContents.executeJavaScript(`
     (() => {
       const users = document.getElementById('userSelect');

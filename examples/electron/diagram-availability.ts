@@ -94,15 +94,84 @@ function moduleRestrictions(modules: NonNullable<DiagramCatalog['modules']>): Di
   return Object.fromEntries(restrictions)
 }
 
-const manualSkillIdPattern = /^(?:human|manual)(?:$|[._-])|(?:^|[._-])(?:human|manual)[._-]|(?:[._-])(?:human|manual)$/i
-const explicitManualLabelPattern = /(?:人工|手工作业|手动)/
+const humanRoleSource = '值班员|值守员|操作员|巡检员|班组长|安全员|工作人员'
+const manualWordSource = '人工|手工作业|手动'
+const humanActorSource = `${manualWordSource}|${humanRoleSource}`
+const outputObjectNounSource =
+  '结果|结论|记录|数据|状态|意见|报告|报表|台账|工单|信息|反馈|表单|清单|日志|回执|通知|告警|超时|耗时|指标|详情|摘要|参数|档案|排班(?:表)?|名录|方案|文档|文件|材料|资料|图片|照片|图像|视频|截图|消息|指令|任务|请求|邮件|短信|申请|凭证'
+
+const leadingManualIdPattern = /^(?:human|manual)(?:$|[._-])/i
+const anyManualIdTokenPattern = /(?:^|[._-])(?:human|manual)(?:$|[._-])/i
+const leadingHumanSubjectPattern = new RegExp(`^(?:由)?(?:${humanActorSource})`)
+const leadingSequentialHumanPattern = new RegExp(`^[，,；;\\s]*(?:[并且后再转]|交由|进入|然后|随后)(?:由)?(?:${humanActorSource})`)
+const sequentialHumanClausePattern = new RegExp(`(?:[，,；;]|并|且|后|再|转|交由|进入|然后|随后)(?:由)?(?:${humanActorSource})`)
 const automatedSystemActionPattern = /(?:自动|系统|平台|推送|通知|发送|派单|分派|告警|提醒|查询|检索|读取|匹配|同步)/
-const humanRolePrefixPattern = /^(?:由)?(?:值班员|值守员|操作员|巡检员|班组长|安全员)/
+const automatedVerbLeadPattern = /^(?:(?:自动|系统|平台|后台|接口)(?:自动)?\s*)?(?:同步(?!进行|开展|执行|完成)|推送|通知|发送|派单|分派|告警|提醒|查询|检索|读取|获取|拉取|匹配|汇总|归档|导出|上传|写入|入库|更新|校验|解析|订阅|监听|触发)/
+const byActorPattern = new RegExp(`由(?:${humanActorSource})`)
+const explicitManualPattern = new RegExp(`(?:${manualWordSource})`)
+const completedPriorObjectPattern = new RegExp(`(?:${outputObjectNounSource})$`)
+const temporalEventTriggerLeadPattern = /^(?:收到|接到|发现|发生|触发|出现|产生|遇到|检测到|识别到)/
+const connectorBeforeHouPattern = /(?:[，,；;并且再转]|交由|进入|然后|随后)$/
+const connectorBeforeDirectRelativePattern = /(?:[，,；;并且后再转]|交由|进入|然后|随后)$/
+const relativeClauseCandidatePattern = new RegExp(
+  `(后)?(?:由)?(?:${humanActorSource})[^，,。；;并且]{1,10}的[\\u4e00-\\u9fa5A-Za-z0-9_-]{0,6}(?:${outputObjectNounSource})`,
+  'g',
+)
+const directCompoundObjectModifierPattern = new RegExp(
+  `(?<![，,；;并且后再转由])(?:${humanActorSource})[^，,。；;并且]{0,12}(?:${outputObjectNounSource})`,
+  'g',
+)
+
+function maskValidObjectModifiers(rest: string): string {
+  const withoutRelativeModifiers = rest.replace(
+    relativeClauseCandidatePattern,
+    (match, leadingHou: string | undefined, offset: number, fullRest: string) => {
+      const prefix = fullRest.slice(0, offset).trimEnd()
+      if (leadingHou) {
+        // 「后」前必须是非空的事件/时间词（如「设备故障后」「收到告警后」），不能已是前一个自动动词完成的直接产出物宾语（如「自动推送告警后...」「自动生成工单后...」）
+        if (
+          !prefix
+          || connectorBeforeHouPattern.test(prefix)
+          || (!temporalEventTriggerLeadPattern.test(prefix) && completedPriorObjectPattern.test(prefix))
+        ) {
+          return match
+        }
+        return '<OBJ>'
+      }
+      if (connectorBeforeDirectRelativePattern.test(prefix)) {
+        return match
+      }
+      return '<OBJ>'
+    },
+  )
+  return withoutRelativeModifiers.replace(directCompoundObjectModifierPattern, '<OBJ>')
+}
 
 function isFabricatedManualSkill(id: string, label: string): boolean {
-  if (manualSkillIdPattern.test(id) || explicitManualLabelPattern.test(label)) return true
-  if (automatedSystemActionPattern.test(label)) return false
-  return humanRolePrefixPattern.test(label.trim())
+  const clean = label.trim().replace(/^能力缺失\s*·\s*/, '').trim()
+  if (leadingManualIdPattern.test(id) || leadingHumanSubjectPattern.test(clean)) {
+    return true
+  }
+  const verbMatch = automatedVerbLeadPattern.exec(clean)
+  if (verbMatch) {
+    const rest = clean.slice(verbMatch[0].length).trim()
+    if (leadingSequentialHumanPattern.test(rest)) return true
+    const maskedRest = maskValidObjectModifiers(rest)
+    if (
+      byActorPattern.test(maskedRest)
+      || explicitManualPattern.test(maskedRest)
+      || sequentialHumanClausePattern.test(maskedRest)
+    ) {
+      return true
+    }
+    return false
+  }
+  if (sequentialHumanClausePattern.test(clean) || byActorPattern.test(clean) || explicitManualPattern.test(clean)) {
+    return true
+  }
+  if (anyManualIdTokenPattern.test(id)) return true
+  if (automatedSystemActionPattern.test(clean)) return false
+  return false
 }
 
 export function validateCatalogDesign(design: AppDesign, catalog?: DiagramCatalog): void {

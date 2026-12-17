@@ -1,5 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AttachmentSelection, ConfiguredSessionState, DemoAgentEvent, DemoStartupProgress, SessionStartInput, SettingsUpdate } from './main'
+import type {
+  AttachmentSelection,
+  ConfiguredSessionState,
+  DemoAgentEvent,
+  DemoStartupProgress,
+  QuestionResponseMeta,
+  SessionStartInput,
+  SettingsUpdate,
+} from './main'
 import type { DemoTurn, StoredDiagram } from './result-history'
 import type { DiagramView } from './app-design'
 import type { DialogAction, ProjectLocator } from './host-actions'
@@ -40,8 +48,8 @@ contextBridge.exposeInMainWorld('agentChat', {
     ipcRenderer.invoke('demo:previewHostAction', action, userId),
   saveDiagramPng: (view: DiagramView, png: Uint8Array): Promise<boolean> => ipcRenderer.invoke('agent:saveDiagramPng', view, png),
   run: (input: string | Omit<RunInput, 'attachments'>): Promise<RunResult> => ipcRenderer.invoke('agent:run', input),
-  respond: (response: InteractionResponse): Promise<ResponseReceipt> =>
-    ipcRenderer.invoke('agent:respond', response),
+  respond: (response: InteractionResponse, meta?: QuestionResponseMeta): Promise<ResponseReceipt> =>
+    ipcRenderer.invoke('agent:respond', response, meta),
   cancel: (): Promise<{ confirmed: boolean }> => ipcRenderer.invoke('agent:cancel'),
   getState: (): Promise<SessionState | null> => ipcRenderer.invoke('agent:getState'),
   readAccountDesign: (options: { sessionId: string; userId?: string }): Promise<StoredDiagram> =>
