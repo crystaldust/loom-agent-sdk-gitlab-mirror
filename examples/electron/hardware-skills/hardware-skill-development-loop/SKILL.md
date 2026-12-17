@@ -6,7 +6,7 @@ description: 模组技能开发、调参、首次新模组开荒与复测的轻�
 # 模组技能开发轻量元流程
 
 ## 1. 定向开工、双模式分流与现场续跑（禁止漫游普查）
-- 新会话第一项工具调用加载本元 SKILL：若会话已配置目标平台 SKILL（如 `aerostack2-sitl-development` 或 `go2w-skill-development`），第二项立即加载平台 SKILL 并直接 `Read` 核心源码（改代码前 Shell 探测不超过 2 次）；**若会话未配置目标平台 SKILL（新模组首次开荒），立即读取 [理解项目规范](references/understand-qywx-project.md) 沿 `.qywx` 定向摸清控制模式与真实运动真值源（区分静态出生锚点与运动传感器流），执行开荒与收尾自动生成平台 SKILL 规程**。
+- 新会话第一项工具调用加载本元 SKILL：若会话已配置目标平台 SKILL（如 `aerostack2-sitl-development` 或 `go2w-skill-development`），第二项立即加载平台 SKILL 并直接 `Read` 核心源码（改代码前 Shell 探测不超过 2 次）；**若会话未配置目标平台 SKILL（新模组首次开荒），立即读取 [理解项目规范](references/understand-qywx-project.md) 沿 `.qywx` 定向摸清控制模式与真实运动真值源（区分静态出生锚点与运动传感器流；改代码前定向探测不超过 5 次，直接复用既有执行器/SDK 接口，严禁反编译仿真引擎二进制），执行开荒与收尾自动生成平台 SKILL 规程**。
 - **半成品现场轻量续跑**：若用户指令为继续/修复，或工作区已存在上轮遗留改动与 `delivery/module-development/milestones.json`，先用 1 条命令核对既有里程碑文件指纹、构建产物与运行进程，**直接从首个未完成或输入已变更的环节接着推进，严禁盲目推倒重来，也严禁在源码变更后跳过重验**。
 
 ## 2. 最小规格与姿态状态闭环
