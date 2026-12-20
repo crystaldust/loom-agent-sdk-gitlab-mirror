@@ -1,13 +1,13 @@
 ---
 name: uav-skill-development
-description: UAV（PX4/Aerostack2）模组技能开发的能力契约、标准运控接口与 SITL 仿真验收入口
+description: 无人机 / UAV（PX4/Aerostack2）模组技能开发的能力契约、标准运控接口与 SITL 仿真验收入口
 ---
 
 # UAV 模组技能开发
 
 ## 平台能力与控制通用契约（实机与仿真共用）
 
-- 规范入口：`.qywx/qywx.yaml`（apiVersion `qywx/v1.2.1`）、`products/uav/product.yaml` 与选定 Profile；能力声明位于 `capabilities_uav/capabilities_manifest.json` 与 `capabilities_uav/<capability_id>.xml`，两者按 capability ID 同步；每个参数须有 `type`、`default`、单位与取值范围说明。
+- 规范入口：`.qywx/qywx.yaml`（apiVersion `qywx/v1.2.1`）、`products/uav/product.yaml` 与选定 Profile；能力声明位于 `capabilities_uav/capabilities_manifest.json` 与 `capabilities_uav/<capability_id>.xml`，两者按 capability ID 同步；每个参数（含可选种子或自动开关）须有 `type`、非空 `default`（自动/不固定语义用 `-1` 或 `0` 等有限哨兵值，禁写 `null` 或省略）、单位与取值范围说明。
 - 执行链同步：仿真适配层 `sim/aerostack2/capabilities_manifest.json`、`sim/aerostack2/qywx-executor.py` 的能力枚举和参数校验须与能力清单一致；非法参数在受理阶段同步拒绝；原有任务序列（`three-step-mission.json`）保持受理并执行成功；单步能力在空参数 `{}` 时按清单 `default` 执行。
 - 参数约定：数值必须有限，命名带单位后缀（`_m`、`_mps`、`_s` 等），取值范围在清单 description 与校验器中保持一致；步骤 ID 在单次任务内唯一。
 - 行为树与实现：`capabilities_uav/<capability_id>.xml` 与 `components/core` 中的 capability/implementation 声明按 capability ID 一一对应，新增或调整能力时同步维护。
