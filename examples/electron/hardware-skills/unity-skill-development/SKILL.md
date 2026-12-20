@@ -22,7 +22,7 @@ description: 无人机、无人车、无人船与轮足机器狗模组技能开�
 - 连接环境变量：`SIMU_TARGET_IP=172.29.10.10`（必须是数字 IPv4，`configure_target_ip` 使用 `AI_NUMERICHOST`）、`SIMU_LAUNCHER_URL=http://${SIMU_TARGET_IP}:8021`、`SIMU_BRIDGE_URL=http://${SIMU_TARGET_IP}:8022`。
 - 场景生命周期：`POST /api/v1/simulation/scene-form`（`origin_gps` 经纬度 120/30、高度 8，载具使用 `control_mode: control` 与 `geodetic` 初始位姿），`GET /api/v1/simulation/status` 确认 `state == "ready"`；运行时 glb 实体用 `create_entity_http(..., z=0.45)` 创建并轮询 `model.state == "ready"`，用毕以 `destroy_entity_http` 清理。
 - 坐标系约定：SimuLauncher `cartesian` 为 **NWU**（`x`=+北/前、`y`=+西/左、`z`=+上），而 ECom `orientation.yaw`（度）顺时针为正，换算 NWU 逆时针数学航向须取负：`heading_rad = -radians(orientation.yaw)`。`dog` 的 `/<entity>/mavros/local_position/odom` 为 **ROS ENU**（`x_odom = -y_cartesian, y_odom = +x_cartesian`），且 `get_entity_http` 对 `dog` 返回静态出生点；`car` 的 `get_entity_pose_state` / `get_entity_http` 直接返回实时动态 NWU 位姿。
-- 仿真传感器限制：机载激光雷达看不到运行时 glb 实体，`car` 仅带 RGB 且无头模式下画面可能全黑；静态障碍探测统一结合 `get_entities_pose_state` / `get_entities_http` 实时扫描并过滤自身实体。
+- 仿真传感器限制：机载激光雷达看不到运行时 glb 实体，`car` 仅带 RGB 且无头模式下画面可能全黑；静态障碍探测统一结合 `get_entities_pose_state` / `get_entities_http` 实时扫描并过滤自身实体，且须按实测障碍坐标与载具全外廓自适应重算路径几何（严禁用固定名义拐点硬闯，预算或实测净空 `<0.05 m` 时不得返回 `Succeeded`）。
 - 真值与出生落稳：`dog` 读 `odom` + `lowstate`（起身站高 0.33~0.41 m）；`car` 出生后从 0.3 m 高差落至 `z≈0`，起步前先发零速等待 `z` 与平面静止再锁定起点。`ensure_platform_scene` 需保留同场景 `misc` 障碍实体，仅在目标载具缺失或存在其他载具时重建场景。
 - 仿真验收前若载具未响应速度指令，先重启标准场景并确认机体已完成起身站立（机身高度约 0.33~0.41 m）再下发动作。
 
