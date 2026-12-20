@@ -58,13 +58,17 @@ for node in ast.walk(tree):
             if isinstance(k, ast.Constant) and isinstance(k.value, str)
         }
 
+sys.path.insert(0, str(ws / "sim/unity"))
+sys.path.insert(0, os.environ.get("SIMU_SDK_PYTHON", "/opt/simu-launcher/python"))
+import executor
+
 ids = []
 for cap in caps:
     cid = cap.get("id")
     assert cid and cap.get("name") and cap.get("platforms"), f"invalid capability entry: {cap}"
     ids.append(cid)
-    assert cid in handler_ids, f"capability '{cid}' not registered in HANDLERS"
-    assert f"def run_{cid}(" in executor_src, f"handler function run_{cid} missing"
+    assert cid in handler_ids or cid in getattr(executor, "HANDLERS", {}), f"capability '{cid}' not registered in HANDLERS"
+    assert callable(getattr(executor, "HANDLERS", {}).get(cid)), f"HANDLERS['{cid}'] is not callable"
     for pname, spec in (cap.get("params") or {}).items():
         ptype = spec.get("type")
         assert ptype in ("number", "integer", "boolean", "string"), f"{cid}.{pname}: bad type {ptype}"
@@ -97,9 +101,6 @@ for cap in caps:
     if bad_cap:
         break
 if bad_cap:
-    sys.path.insert(0, str(ws / "sim/unity"))
-    sys.path.insert(0, os.environ.get("SIMU_SDK_PYTHON", "/opt/simu-launcher/python"))
-    import executor
     out = executor.execute_task(bad_cap, {bad_param: bad_val})
     assert out.get("accepted") is False and out.get("status") == "Rejected", f"negative param not rejected: {out}"
 
