@@ -11,10 +11,10 @@ description: UAV（PX4/Aerostack2）模组技能开发的能力契约、标准�
 - 执行链同步：仿真适配层 `sim/aerostack2/capabilities_manifest.json`、`sim/aerostack2/qywx-executor.py` 的能力枚举和参数校验须与能力清单一致；非法参数在受理阶段同步拒绝；原有任务序列（`three-step-mission.json`）保持受理并执行成功；单步能力在空参数 `{}` 时按清单 `default` 执行。
 - 参数约定：数值必须有限，命名带单位后缀（`_m`、`_mps`、`_s` 等），取值范围在清单 description 与校验器中保持一致；步骤 ID 在单次任务内唯一。
 - 行为树与实现：`capabilities_uav/<capability_id>.xml` 与 `components/core` 中的 capability/implementation 声明按 capability ID 一一对应，新增或调整能力时同步维护。
-- 标准运控与状态接口：仅使用 `as2_msgs` Action（`TakeoffBehavior`、`GoToBehavior`、`LandBehavior`）、MAVROS `set_arming_state`/`set_offboard_mode`、`/uav1/self_localization/pose` 与 `/uav1/mavros/state`；禁止直写 `/gazebo/*` 等仿真私有话题，保证技能可迁移到实机。
-- 闭环控制铁律：起飞前确认地面静止、未解锁且动作服务就绪；每个动作后以位姿反馈校验到达，悬停前等待位置收敛并做终态漂移检查；超时或状态异常必须失败退出，不得仅凭动作返回成功判定完成。
+- 标准运控与状态接口：仅使用 `as2_msgs` Action（`TakeoffBehavior`、`GoToBehavior`、`FollowPathBehavior`［`FollowPath` + `PoseWithID`/`YawMode`，结果字段 `follow_path_success`，新增客户端须加入 `ready()`］、`LandBehavior`）或 `/uav1/controller/set_control_mode` + `/uav1/motion_reference/twist`（≥20 Hz 限加速度连续速度流）、MAVROS `set_arming_state`/`set_offboard_mode`、`/uav1/self_localization/pose` 与 `/uav1/mavros/state`；禁止直写 `/gazebo/*` 私有控制话题。
+- 闭环控制铁律：起飞前确认地面静止、未解锁且服务就绪；注意 Aerostack2 `GoTo`/`FollowPath` 内置到位阈值约 `0.20 m`（返回成功后残余静态偏差常在 `0.08~0.16 m`），因此事后目标到位容差宜取 `0.15~0.22 m`（切勿设 `<0.10 m` 死等超时），而“悬停停稳”应按滑窗内自身位置漂移直径 `≤0.10 m` 且速度 `≤0.08 m/s`（保持 `≥1.0~1.5 s`）判定；受限区优先用低速（`0.3~0.5 m/s`）加密 `FollowPath`（`0.15~0.25 m` 步长）或 20 Hz 限加速度 `twist` 流避免逐点急停俯仰振荡。
 - 事件语义：任务事件按 `TASK_STARTED` → 各步 `STEP_COMPLETED` → `TASK_COMPLETED` 或 `TASK_FAILED` 发布，状态以 `AgentState` 终态为准。
-- 整机三维全外廓（相对 `base_link`，含碰撞盒、可视网格与桨叶）：`[L_front, L_rear, W_half, Z_top_visual] ≈ [0.43, 0.43, 0.43, 0.08] m`，底部约 `-0.23 m`；空间几何约束任务须按该外廓留 `≥0.05 m` 净空并做三维包络校验。
+- 整机三维全外廓（相对 `base_link`，含碰撞盒、可视网格与桨叶）：`[L_front, L_rear, W_half, Z_top_visual] ≈ [0.43, 0.43, 0.43, 0.08] m`，底部约 `-0.23 m`；注意地面静止时 `base_link` 在 Gazebo 世界系高出 `odom z=0` 基准约 `+0.24 m`（`z_world_base ≈ z_odom + 0.24 m`），空间几何约束任务须计入该高程基准差并留 `≥0.05 m` 三维包络净空。
 - 扩展位置：PC 侧执行器与清单属于可写工作区文件，无需重编 `/opt` 预装包；不得修改只读 Bundle 挂载。
 
 ## 当前 Profile 仿真验收台架（Profile: uav/default）
@@ -22,7 +22,7 @@ description: UAV（PX4/Aerostack2）模组技能开发的能力契约、标准�
 - 运行时：容器已含 ROS 2 Humble、Aerostack2、PX4 SITL 与 Gazebo；环境设置 `AEROSTACK2_SITL_TEST=1`、`ROS_DOMAIN_ID=83`、`ROS_LOCALHOST_ONLY=1`，并加载 `/opt/ros/humble/setup.bash` 与 `$WORKSPACE_INSTALL/setup.bash`。
 - 托管启动入口：`sim/aerostack2/start.sh <输出目录> qywx` 拉起无界面 Gazebo、PX4 SITL、MAVROS、Aerostack2 平台/估计器/控制器/行为与 `qywx-executor.py`；地面站夹具写入 `prearm.json`，执行器服务为 `/agent/uav1/execute_task`、`/agent/uav1/list_capabilities`。
 - 遥测与结果：执行器将 `/uav1/self_localization/pose` 写入 `<输出目录>/telemetry.jsonl`，执行结果写入 `flight-result.json` 与 `qywx-result.json`；单架次实例只能完成一次任务，复测前必须重启台架。
-- 独立交叉证据：Gazebo 录制位于 `<输出目录>/state-log` 与 `ground-truth.log`，PX4 日志位于 `px4-logs`，可用于核对执行器上报之外的模型真实位姿。
+- 独立交叉证据与仿真建障：Gazebo 录制位于 `<输出目录>/state-log` 与 `ground-truth.log`，PX4 日志位于 `px4-logs`；受限空间仿真测试障碍物用标准 `gz service -s /world/default/create --reqtype gz.msgs.EntityFactory --reptype gz.msgs.Boolean --timeout 5000 --req 'sdf: "..."'` 动态生成带 `<collision>` 与 `<visual>` 的静态模型，并用 `gz model -m <name> -p` 回读实测世界位姿参与轨迹解算（避开基线 `(0..3.5, 0..2.5) m` 航线或在任务内按需生成）。
 - 首次任务：执行器在起飞前等待 `prearm.json` 就绪、FCU 连接与位姿刷新，并检查初始为地面未解锁状态；不满足时拒绝启动任务。
 - 任务格式：JSON 含 `mission_id`、`agent_id: uav1` 与 `steps`（`step_id`、`capability_id`、`params`）；执行状态与步骤事件通过 `AgentState`、`TaskEvent` 观察。
 
