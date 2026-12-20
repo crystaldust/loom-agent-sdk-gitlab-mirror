@@ -3,7 +3,7 @@ set -euo pipefail
 
 PLATFORM="${1:-dog}"
 if [[ "$PLATFORM" == "-h" || "$PLATFORM" == "--help" ]]; then
-  echo "Usage: $0 [uav|car|dog]"
+  echo "Usage: $0 [uav|car|dog|boat]"
   exit 0
 fi
 
@@ -35,6 +35,13 @@ specs = {
         "position": {"longitude_deg": 120.0, "latitude_deg": 30.0, "altitude_m": 8.45},
         "orientation": {"pitch": 0, "yaw": 0, "roll": 0},
     },
+    "boat": {
+        "entity_name": "boat_01", "entity_id": 1, "entity_type": "boat",
+        "control_mode": "control", "initial_pose_kind": "geodetic",
+        "model": {"kind": "builtin", "model-id": 1},
+        "position": {"longitude_deg": 119.90418234, "latitude_deg": 30.27205044, "altitude_m": 82.0},
+        "orientation": {"pitch": 0, "yaw": 0, "roll": 0},
+    },
 }
 if platform not in specs:
     print(f"unsupported platform: {platform}", file=sys.stderr)
@@ -49,10 +56,16 @@ launcher_url, platform, spec_json = sys.argv[1], sys.argv[2], sys.argv[3]
 payload = {
     "scene_id": f"baseline-{platform}",
     "ptz_base": False,
-    "origin_gps": {"longitude_deg": 120.0, "latitude_deg": 30.0, "altitude_m": 8.0},
+    "origin_gps": (
+        {"longitude_deg": 119.90418234, "latitude_deg": 30.27205044, "altitude_m": 3.2}
+        if platform == "boat"
+        else {"longitude_deg": 120.0, "latitude_deg": 30.0, "altitude_m": 8.0}
+    ),
     "entities": [json.loads(spec_json)],
     "dry_run": False,
 }
+if platform == "boat":
+    payload["source"] = {"type": "b3dm", "uri": "/home/zll/Work/zll/MapData/zjsys/Data/tileset.json"}
 req = urllib.request.Request(
     launcher_url.rstrip("/") + "/api/v1/simulation/scene-form",
     data=json.dumps(payload).encode("utf-8"),
