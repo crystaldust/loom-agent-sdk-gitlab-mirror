@@ -10,10 +10,10 @@ description: 无人机、无人车、无人船与轮足机器狗模组技能开�
 - 能力目录以 `capabilities_manifest.json` 为准：新增或修改能力时同步参数规格（`type`、`default`、`min`、`max`）、`sim/unity/executor.py` 的处理函数与 `HANDLERS` 注册；任何能力都必须支持空参 `{}` 按默认值直跑。
 - 参数校验在调用仿真或设备前完成，越界或类型错误应返回 `accepted: false, status: "Rejected"`，不得先下发动作再报错。
 - 外部扩展只写在可写工作区，不修改 `/opt/*` 或只读 Bundle；需要外部二进制插件时通过平台热加载参数挂载，离线快检在无插件工程下不报错，显式 `--require-plugin` 时才强制校验导出符号。
-- 运控与状态只走平台标准接口：`set_entity_velocity`（车/狗 `cmd_vel` 语义，线速度向前为正、角速度左转为正）、轮足狗 `/<entity>/lowcmd` + `/<entity>/lowstate`、无人船 `set_entity_mavros_arming_http(True)` + `set_entity_mavros_mode_http("MANUAL")` + `set_entity_manual_control(entity, y, z)`（`y∈[-1000,1000]` 左转为正，`z∈[0,1000]` 油门、`500` 为零速中立）及 RUP1 船载设备话题（见 `:8022/api/v1/ros_udp/topics` 注册表 `/<boat>/payload/*`）；禁止直连引擎私有接口。
-- 闭环控制铁律：控制指令须以 ≥10 Hz 持续下发（停发 0.5 s 即停）；`dog` 与 `boat` 位置基于 `/<entity>/mavros/local_position/odom`（ROS ENU），`car` 无 `odom`，用 `set_entity_pose_publish_rate(25)` + `get_entity_pose_state`（用毕在 `finally` 归零频率）。车/船存在 1~2 s 加速与水动/制动惯性，须按剩余距离平滑减速并维持中立/零速待停稳。
+- 运控与状态只走平台标准接口：无人机 `uav`（`model-id=4, control_mode="pose"`）以 20~25 Hz 余弦加减速流式下发 `set_entity_cartesian_position` 与 `set_entity_orientation`；车/狗用 `set_entity_velocity`（线速度前正、角速度左正）及狗 `/<dog>/lowcmd`；无人船用 `set_entity_mavros_arming_http(True)` + `set_entity_mavros_mode_http("MANUAL")` + `set_entity_manual_control(entity, y, z)`（`y∈[-1000,1000]` 左正，`z∈[0,1000]` 油门、`500` 零速中立）；RUP1 设备控制统一 `POST :8022/api/v1/ros_udp/publish`（`{"device","topic","type","msg"}`，可用话题查 `:8022/api/v1/ros_udp/topics`）。
+- 闭环控制铁律：控制指令须 ≥10 Hz 持续下发（停发 0.5 s 即停）；`dog` 与 `boat` 读 `/<entity>/mavros/local_position/odom`（ROS ENU），`uav` 与 `car` 无 `odom`，用 `set_entity_pose_publish_rate(25)` + `get_entity_pose_state` 读取实时 NWU 位姿（`finally` 归零频率）。车/船有 1~2 s 惯性，`uav` 位姿流禁单步跳变，末端均须平滑减速并保持零速待稳。
 - 控制循环内禁止阻塞调用：激光雷达（约 0.23 s）与 HTTP 场景查询放到后台或低频缓存，主循环保持 20 Hz；轨迹仅在位姿帧刷新或阶段切换时写入，避免零阶保持重复帧。
-- 整机三维外包络基准值（`[L_front, L_rear, W_half, Z_top_offset, Z_bottom_offset]`）：轮足狗 `dog` `[0.40, 0.36, 0.22, 0.10, 0.33] m`；无人车 `car` `[2.20, 2.20, 1.00, 1.60, 0.25] m`；无人船 `boat`（`ship_RU`）`[1.50, 1.50, 0.60, 0.80, 0.30] m`。受限空间动作按对应全外廓核算净空并至少保留 `0.05 m` 余量。
+- 整机三维外包络基准值（`[L_front, L_rear, W_half, Z_top_offset, Z_bottom_offset]`）：无人机 `uav` `[0.45, 0.45, 0.45, 0.20, 0.25] m`；轮足狗 `dog` `[0.40, 0.36, 0.22, 0.10, 0.33] m`；无人车 `car` `[2.20, 2.20, 1.00, 1.60, 0.25] m`；无人船 `boat` `[1.50, 1.50, 0.60, 0.80, 0.30] m`。受限空间动作按对应全外廓核算净空并至少保留 `0.05 m` 余量。
 - 低层 16 电机通道（`/<entity>/lowcmd`）需以 20~25 Hz 持续发布，可实现机身高度与四轮差速；停发超过 0.5 s 自动平滑交还高层步态控制。
 
 ## 当前 Profile 仿真验收台架（Profile: simu_multi_platform/unity_ecom_sitl）
