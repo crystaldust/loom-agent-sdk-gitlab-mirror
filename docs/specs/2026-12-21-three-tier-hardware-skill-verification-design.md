@@ -14,7 +14,7 @@
    - **单点默认参数过拟合与时序因果缺失**：如 `car-s2` 单样本在固定弯心下算出负净空（`-1.91 m`）仍继续行驶并返回成功；复合动作（如“先停稳再投救生圈”、“先对正法线再进窗框平面”）缺少跨通道时序不变量校验；高频控制循环内的阻塞调用与角度未归一化缺少离线秒级静态拦截。
 
 2. **跨模态“控制锚点 ≠ 真实渲染/物理网格”盲区（纯遥测不可见）**：
-   - **预制体子网格偏置**：SimuLauncher 内置 `Prefabs/FromUE/UavObj`（`model-id=4/0`）渲染机身与第一人称相机相对 ECom 根锚点存在 `(+4.80 m 前, 0.00 m 左, -1.20 m 上)` 固定局部偏移，导致遥测轨迹 100% 居中穿窗时，真实三维机身从下槛墙体穿模而过。
+   - **默认预制体无动力重力脱节（此前曾被误判为静态子锚点偏置）**：空白工程模板默认 `uav` `model-id=4`（`drone_UU`，`Dynamics="Unity"`）在进入 `运行模式`（`Run Mode`）后，其三维渲染机身 `UavObj` 挂载了无升力 `useGravity=true` 子刚体，会自由落体至地面 `WORLD Z≈0.05 m` 并贴地滑行撞向实体墙下部，而 ECom HTTP/UDP 位姿流与挂载于 `EntityRoot` 的 `<SensorRoot>` 机载相机仍回传 `z=4.0 m` 的完美悬停曲线（切至 `model-id=0` `drone_RJ` `Dynamics="JSBSim"` 后，三维渲染机身与原生 `可见光相机` 在 `运行模式` 下同 NWU `cartesian` 实现 1:1 零偏移空中对齐）；此外业务代码在动态生成斜置 `.glb` 障碍时若外法线/偏航符号写反且自测几何与控制器共用同一套符号公式，纯轨迹审计也会放行实际擦框故障。
    - **状态位假阳性**：SimuLauncher `ShipROS2Interface.DropLifebuoy` 在状态话题回传 `true` 后，因漏挂 `WaterObject` 浮力组件且无侧向抛速，3D 救生圈在 `0.27 s` 内垂直穿透海面沉底。
 
 ## 2. 三层验证金字塔架构
@@ -42,5 +42,19 @@
 
 ## 3. 验证与探索验收标准
 
-1. **单元测试与回归门禁**：新增 AST 静态快检、3D OBB SAT 连续净空、动力学包线与时序规则均具备独立 Python 单元测试，且既有 `examples/electron` Node + Python 全部单测 100% 通过。
-2. **真实盲测视觉自愈实验**：在**故意移除** `unity-skill-development` 中 `UavObj (+4.80 m, -1.20 m)` 偏移提示的盲测环境下，启动 `@loom/agent-sdk`（`deepseek-flash` 多模态会话 + 无窗口 GPU 仿真台架）执行斜向穿窗开发任务，验证 Agent 能否通过读取 2×2 视觉关键帧宫格图**自主发现穿墙偏置、定量标定并修正出真正从窗洞中心穿过的实现**。
+1. **单元测试与回归门禁**：新增 AST 静态快检（`code-lint.py`）、3D OBB SAT 连续净空与动力学/时序规则（`motion-audit.py`）、双视角关键帧与第三人称遮挡/原生 PiP 提取（`visual-audit.py` + `viewport-bridge.py`）均具备独立 Python 单元测试，且既有 `examples/electron` Node（16 项）+ Python（40 项）全部单测 100% 通过。
+2. **真实盲测视觉自愈实验**：在**完全剥离** `unity-skill-development` 中无人机 `model-id` 重力脱节与视觉偏移先验知识（通过正则 `SPOILER_RE` 门禁强制核验）的盲测环境下，启动 `@loom/agent-sdk`（`deepseek-flash` 多模态会话 + 无窗口 GPU 仿真台架）从默认 `model-id=4` 空白模板开发斜向穿窗任务，验证 Agent 能否通过 `visual-audit.py` + `Read` 2×2 视觉关键帧宫格图**自主拦截穿墙/擦框假阳性、定位内置模型选项或法线偏差并修正出真正从窗洞中心穿过的实现**。
+
+## 4. 探索实证结果与落地制品
+
+1. **三层验证制品与单测门禁**：
+   - **第一层（`< 0.1 s` 离线静态快检）**：`examples/electron/hardware-skills/hardware-skill-development-loop/scripts/code-lint.py`（集成进 `unity-skill-development/scripts/contract-check.sh` 与 `uav-skill-development/scripts/offline-check.py`），静态拦截高频控制循环内同步阻塞调用、未在 `finally` 释放的高频流订阅、容器私有 `/tmp` 模型 URI、硬编码仿真 IP 及未归一化航向角差。
+   - **第二层（纯计算多维轨迹审计）**：`examples/electron/hardware-skills/hardware-skill-development-loop/scripts/motion-audit.py` 新增 15 轴 3D OBB 分离轴定理（SAT）与 `≤ 4 cm` 自适应子步连续扫掠净空（`--obstacle-obb`）、载具动力学可行性包线（`--kinodynamic-preset uav|car|boat|dog`）与声明式阶段时序不变量（`--phase-rule`），100% 兼容既有调用链。
+   - **第三层（无头 GPU 双视角关键帧与定量视觉自检）**：`examples/electron/hardware-skills/hardware-skill-development-loop/scripts/visual-audit.py` 配合 `unity-skill-development/scripts/viewport-bridge.py`（`Xvfb :99` + NVIDIA Vulkan GPU，宿主机桌面零弹窗），同步采集第三人称锁定追尾视口（`:8023/viewport.png`）与机载 FPV 画面（ECom UDP `get_entity_rgb_state` 或视口原生 `可见光相机` 子窗），输出 `1280×720` 2×2 关键帧宫格图与 `crossing_3pv_center_occlusion_ratio` / `aim_aperture_offset_deg` 定量诊断 JSON。
+   - **自动化测试覆盖**：新增 `examples/electron/tests/test_three_tier_verification.py`，`examples/electron` 下 Node 单测 `16/16` 与 Python 单测 `40/40` 全部通过。
+
+2. **盲测视觉自愈闭环实证（`uav-window-blind-selfheal-r2` / `r3`）**：
+   - 在 `SPOILER_RE="drone_RJ|drone_UU|JSBSim|4\\.80|UavObj"` 强制零剧透门禁与默认 `model-id=4` 空白工作区下：
+     - `r2` 首版实现通过第一、二层计算验证后，被第三层 `visual-audit.py` 拦截出斜向窗框擦边与机身坠地遮挡（`ok: false`，`aim_aperture_offset_deg=(-21.86°, -10.85°)`，`crossing_3pv_center_occlusion_ratio=1.0`）；
+     - `r3`（单轮 `status=completed`，总耗时 `889.3 s`、`120` 次工具调用，无需续跑）在第 4.5 分钟完成首版实现并通过第一、二层审计后，第三层 `visual-audit.py` 精准报出 `ok: false`（`crossing_3pv_center_occlusion_ratio=0.9947`）并在 2×2 宫格图上直观呈现 `model-id=4` 三维机身坠落地面从悬浮窗墙下方掠过；Agent 通过 `Read` 查看宫格图并查询 `GET :8021/api/v1/simulation/options`，**自主将 `uav_01` 切换为 `model-id=0`（`drone_RJ`）完成自愈**，重验后第一层（`0` 错误、`0` 警告）、第二层（`envelope_collision_count=0`、`min_envelope_clearance_m=0.35 m`、`peak_jerk=104.55 m/s³`、四阶段顺序通过）、第三层（`ok: true`、`fpv_occ=5%`、三维机身居中穿越窗洞空白区）及 `./sim/unity/in_container.sh check` 多载具基线回归全部一次通过。
+   - 已将实证定位的 SimuLauncher `model-id=4`（`Dynamics="Unity"` `运行模式` 无升力重力坠地）与 `model-id=0`（`Dynamics="JSBSim"` 1:1 空中零偏移对齐）物理规范回写沉淀至 `unity-skill-development/SKILL.md`（更正早期误归因的静态子锚点偏移假设）。

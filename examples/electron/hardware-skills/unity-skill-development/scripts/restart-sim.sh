@@ -11,13 +11,13 @@ TARGET_IP="${SIMU_TARGET_IP:-172.29.10.10}"
 LAUNCHER_URL="${SIMU_LAUNCHER_URL:-http://${TARGET_IP}:8021}"
 
 SPEC="$(python3 - "$PLATFORM" <<'PY'
-import json, sys
+import json, os, sys
 platform = sys.argv[1]
 specs = {
     "uav": {
         "entity_name": "uav_01", "entity_id": 1, "entity_type": "uav",
         "control_mode": "pose", "initial_pose_kind": "geodetic",
-        "model": {"kind": "builtin", "model-id": 4},
+        "model": {"kind": "builtin", "model-id": int(os.environ.get("SIMU_UAV_MODEL_ID", "0"))},
         "position": {"longitude_deg": 120.0, "latitude_deg": 30.0, "altitude_m": 12.0},
         "orientation": {"pitch": 0, "yaw": 0, "roll": 0},
     },

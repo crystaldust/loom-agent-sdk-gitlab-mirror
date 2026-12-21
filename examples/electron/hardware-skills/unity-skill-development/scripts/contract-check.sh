@@ -31,8 +31,8 @@ fi
 cd "$WORKSPACE"
 
 SIMU_SDK_PYTHON="${SIMU_SDK_PYTHON:-/opt/simu-launcher/python}"
-python3 -B - "$WORKSPACE" "$REQUIRE_PLUGIN" <<'PY'
-import ast, json, os, py_compile, subprocess, sys
+python3 -B - "$WORKSPACE" "$REQUIRE_PLUGIN" "$SCRIPT_DIR" <<'PY'
+import ast, importlib.util, json, os, py_compile, subprocess, sys
 from pathlib import Path
 
 ws0 = Path(sys.argv[1])
@@ -41,6 +41,20 @@ for rel in ("sim/unity/executor.py", "sim/unity/dog_lowlevel.py"):
 
 ws = Path(sys.argv[1])
 require_plugin = sys.argv[2] == "1"
+script_dir = Path(sys.argv[3]).resolve()
+lint_warnings = []
+for cand in (
+    script_dir.parents[1] / "hardware-skill-development-loop" / "scripts" / "code-lint.py",
+    script_dir.parents[2] / "common" / "hardware-skill-development-loop" / "scripts" / "code-lint.py",
+):
+    if cand.is_file():
+        spec = importlib.util.spec_from_file_location("code_lint", cand)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        lint_rep = mod.lint_paths([ws / "sim/unity"])
+        assert lint_rep["error_count"] == 0, f"AST control anti-pattern error(s): {json.dumps(lint_rep['errors'], ensure_ascii=False)}"
+        lint_warnings = lint_rep["warnings"]
+        break
 manifest = json.loads((ws / "capabilities_manifest.json").read_text(encoding="utf-8"))
 caps = manifest.get("capabilities") or []
 assert manifest.get("agent_id"), "manifest missing agent_id"
@@ -119,5 +133,6 @@ print(json.dumps({
     "capabilities": len(ids),
     "handlers_checked": len(handler_ids),
     "plugins_checked": len(sos),
+    "lint_warnings": len(lint_warnings),
 }, ensure_ascii=False))
 PY

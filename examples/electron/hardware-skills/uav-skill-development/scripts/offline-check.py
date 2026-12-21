@@ -74,6 +74,22 @@ def main(root):
                 py_ok = False
                 check(f"compile_{script.name}", False, str(exc))
         check("python_syntax", py_ok)
+        here = Path(__file__).resolve().parent
+        for cand in (
+            here.parents[1] / "hardware-skill-development-loop" / "scripts" / "code-lint.py",
+            here.parents[2] / "common" / "hardware-skill-development-loop" / "scripts" / "code-lint.py",
+        ):
+            if cand.is_file():
+                lspec = importlib.util.spec_from_file_location("code_lint", cand)
+                lmod = importlib.util.module_from_spec(lspec)
+                lspec.loader.exec_module(lmod)
+                lrep = lmod.lint_paths([sim_dir])
+                check(
+                    "control_code_ast_lint",
+                    lrep["error_count"] == 0,
+                    json.dumps(lrep["errors"], ensure_ascii=False) if lrep["errors"] else "",
+                )
+                break
 
     executor = sim_dir / "qywx-executor.py"
     if not executor.is_file():

@@ -9,7 +9,9 @@ Supports two execution modes:
    works for Gazebo, Unity, PX4 SITL, Isaac, or custom simulators):
      python3 motion-audit.py /tmp/trace.jsonl [--body-extents front,rear,half_w,top_off] \
        [--obstacle-corridor s_min,s_max,d_min,d_max,h_min,h_max] \
-       [--obstacle-aabb xmin,xmax,ymin,ymax,zmin,zmax]
+       [--obstacle-aabb xmin,xmax,ymin,ymax,zmin,zmax] \
+       [--obstacle-obb cx,cy,cz,sx,sy,sz,yaw_deg[,pitch_deg,roll_deg]] \
+       [--kinodynamic-preset uav|car|boat|dog] [--phase-rule <rule>]
      (also accepts `--trace /tmp/trace.jsonl`)
 
 Audits:
@@ -19,7 +21,9 @@ Audits:
   - 6-DOF attitude impulse peaks & residual terminal tilt relative to idle baseline
   - High-frequency second-difference chatter RMS & straight-line cross-track / yaw excursion
   - Clean terminal zero-velocity settle
-  - Sub-step interpolated 3D rigid-body outer envelope vs obstacle non-intersection
+  - Sub-step interpolated 3D rigid-body outer envelope vs obstacle non-intersection (Corridor, World AABB, and 3D OBB SAT)
+  - Kinodynamic feasibility envelopes (speed, acceleration, jerk, yaw rate)
+  - Declarative temporal stage/phase ordering and within-stage motion invariants
 """
 from __future__ import annotations
 
@@ -96,9 +100,13 @@ def _extract_record(obj: dict) -> dict | None:
         )
     h_val = float(raw_h) if raw_h is not None else None
 
+    raw_stage = obj.get("stage", obj.get("step", obj.get("state", obj.get("phase"))))
+    stage_val = str(raw_stage) if raw_stage is not None else None
+
     return {
         "t": float(t),
         "phase": obj.get("phase"),
+        "stage": stage_val,
         "x": float(src["x"]),
         "y": float(src["y"]),
         "z": float(src.get("z", obj.get("z", 0.0))),
@@ -125,6 +133,7 @@ def _normalize_records(samples: list) -> list[dict]:
                 {
                     "t": float(item[0]),
                     "phase": None,
+                    "stage": None,
                     "x": float(item[1]),
                     "y": float(item[2]),
                     "z": float(item[3]),
@@ -147,16 +156,17 @@ def _collapse_zoh_duplicates(samples: list[dict], stationary_hold_s: float = 0.4
         return list(samples)
 
     def xyz_t(s: dict):
-        return s["t"], s["x"], s["y"], s["z"], s.get("h"), s.get("phase")
+        return s["t"], s["x"], s["y"], s["z"], s.get("h"), s.get("phase"), s.get("stage")
 
     dedup = [samples[0]]
     for i in range(1, len(samples)):
         cur = samples[i]
         prev_keep = dedup[-1]
-        ct, cx, cy, cz, ch, cphase = xyz_t(cur)
-        pt, px, py, pz, ph, pphase = xyz_t(prev_keep)
+        ct, cx, cy, cz, ch, cphase, cstage = xyz_t(cur)
+        pt, px, py, pz, ph, pphase, pstage = xyz_t(prev_keep)
         same_pose = (
             cphase == pphase
+            and cstage == pstage
             and abs(cx - px) <= 1e-9
             and abs(cy - py) <= 1e-9
             and abs(cz - pz) <= 1e-9
@@ -204,12 +214,125 @@ def _box_gap_or_penetration(
     return True, -penetration, penetration
 
 
+Vec3 = tuple[float, float, float]
+
+
+def _dot3(a: Vec3, b: Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _sub3(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _cross3(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _norm3(a: Vec3) -> float:
+    return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+
+
+def _rpy_axes(yaw_rad: float, pitch_rad: float = 0.0, roll_rad: float = 0.0) -> tuple[Vec3, Vec3, Vec3]:
+    """Return orthonormal body axes (ux, uy, uz) in world frame for Rz(yaw)*Ry(pitch)*Rx(roll)."""
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+    ux = (cy * cp, sy * cp, -sp)
+    uy = (cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr)
+    uz = (cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr)
+    return ux, uy, uz
+
+
+def _clamp_point_to_obb(pt: Vec3, center: Vec3, axes: tuple[Vec3, Vec3, Vec3], half: Vec3) -> Vec3:
+    d = _sub3(pt, center)
+    c0 = max(-half[0], min(half[0], _dot3(d, axes[0])))
+    c1 = max(-half[1], min(half[1], _dot3(d, axes[1])))
+    c2 = max(-half[2], min(half[2], _dot3(d, axes[2])))
+    return (
+        center[0] + c0 * axes[0][0] + c1 * axes[1][0] + c2 * axes[2][0],
+        center[1] + c0 * axes[0][1] + c1 * axes[1][1] + c2 * axes[2][1],
+        center[2] + c0 * axes[0][2] + c1 * axes[1][2] + c2 * axes[2][2],
+    )
+
+
+def _obb_gap_or_penetration(
+    c_a: Vec3,
+    axes_a: tuple[Vec3, Vec3, Vec3],
+    half_a: Vec3,
+    c_b: Vec3,
+    axes_b: tuple[Vec3, Vec3, Vec3],
+    half_b: Vec3,
+) -> tuple[bool, float, float]:
+    """Exact 3D OBB vs OBB Separating Axis Theorem (15 SAT axes + dual support witness)."""
+    t_vec = _sub3(c_b, c_a)
+
+    def axis_gap(unit_axis: Vec3) -> float:
+        ra = (
+            half_a[0] * abs(_dot3(axes_a[0], unit_axis))
+            + half_a[1] * abs(_dot3(axes_a[1], unit_axis))
+            + half_a[2] * abs(_dot3(axes_a[2], unit_axis))
+        )
+        rb = (
+            half_b[0] * abs(_dot3(axes_b[0], unit_axis))
+            + half_b[1] * abs(_dot3(axes_b[1], unit_axis))
+            + half_b[2] * abs(_dot3(axes_b[2], unit_axis))
+        )
+        return abs(_dot3(t_vec, unit_axis)) - (ra + rb)
+
+    max_gap = -float("inf")
+    for ax in (*axes_a, *axes_b):
+        g = axis_gap(ax)
+        if g > max_gap:
+            max_gap = g
+    for ua in axes_a:
+        for ub in axes_b:
+            cr = _cross3(ua, ub)
+            n = _norm3(cr)
+            if n > 1e-8:
+                g = axis_gap((cr[0] / n, cr[1] / n, cr[2] / n))
+                if g > max_gap:
+                    max_gap = g
+
+    if max_gap <= 0.0:
+        pen = -max_gap
+        return True, -pen, pen
+
+    # Disjoint OBBs: refine exact Euclidean margin via alternating convex projection + dual hyperplane gap
+    pa = _clamp_point_to_obb(c_b, c_a, axes_a, half_a)
+    pb = _clamp_point_to_obb(pa, c_b, axes_b, half_b)
+    for _ in range(10):
+        pa = _clamp_point_to_obb(pb, c_a, axes_a, half_a)
+        pb = _clamp_point_to_obb(pa, c_b, axes_b, half_b)
+    diff = _sub3(pb, pa)
+    dn = _norm3(diff)
+    if dn > 1e-9:
+        dual_gap = axis_gap((diff[0] / dn, diff[1] / dn, diff[2] / dn))
+        if dual_gap > max_gap:
+            max_gap = dual_gap
+    return False, max_gap, 0.0
+
+
+KINODYNAMIC_PRESETS: dict[str, dict[str, float]] = {
+    "uav": {"max_speed_mps": 15.0, "max_accel_mps2": 18.0, "max_jerk_mps3": 140.0, "max_yaw_rate_degps": 180.0},
+    "car": {"max_speed_mps": 18.0, "max_accel_mps2": 12.0, "max_jerk_mps3": 100.0, "max_yaw_rate_degps": 120.0},
+    "boat": {"max_speed_mps": 12.0, "max_accel_mps2": 8.0, "max_jerk_mps3": 65.0, "max_yaw_rate_degps": 95.0},
+    "dog": {"max_speed_mps": 5.0, "max_accel_mps2": 10.0, "max_jerk_mps3": 85.0, "max_yaw_rate_degps": 150.0},
+}
+
+
 def _audit_3d_envelope(
     records: list[dict],
     body_extents: tuple[float, ...],
     corridors: list[tuple[float, ...]],
     world_aabbs: list[tuple[float, ...]],
+    world_obbs: list[tuple[float, ...]] | None = None,
 ) -> dict:
+    obbs = world_obbs or []
     if len(body_extents) == 4:
         front_m, rear_m, half_w_m, top_off_m = body_extents
         bottom_off_m = None  # ground-contact vehicle: vertical box spans [0.0, ref_h + top_off_m]
@@ -233,7 +356,18 @@ def _audit_3d_envelope(
         d = rec["d"] if rec["d"] is not None else (dx * lx0 + dy * ly0)
         h = rec["h"] if rec["h"] is not None else rec["z"]
         yaw = rec["yaw"] if rec["yaw"] is not None else fallback_yaw
-        return {"t": rec["t"], "x": rec["x"], "y": rec["y"], "z": rec["z"], "s": s, "d": d, "h": h, "yaw": yaw}
+        return {
+            "t": rec["t"],
+            "x": rec["x"],
+            "y": rec["y"],
+            "z": rec["z"],
+            "s": s,
+            "d": d,
+            "h": h,
+            "yaw": yaw,
+            "pitch_rad": math.radians(rec.get("pitch_deg", 0.0)),
+            "roll_rad": math.radians(rec.get("roll_deg", 0.0)),
+        }
 
     enriched = []
     last_yaw = yaw0
@@ -251,14 +385,19 @@ def _audit_3d_envelope(
         diff = (b - a + math.pi) % (2.0 * math.pi) - math.pi
         return a + diff * u
 
-    # Sub-step interpolate between consecutive frames so discrete packets cannot skip across obstacle edges
+    # Adaptive sub-step interpolation (<=4cm spatial step) so thin walls cannot be tunneled between frames
     eval_points = []
-    sub_steps = 8
     for i, cur in enumerate(enriched):
         if i == 0:
             eval_points.append((0, cur))
             continue
         prev = enriched[i - 1]
+        seg_d = math.sqrt(
+            (cur["x"] - prev["x"]) ** 2
+            + (cur["y"] - prev["y"]) ** 2
+            + (cur["z"] - prev["z"]) ** 2
+        )
+        sub_steps = max(8, min(80, int(math.ceil(seg_d / 0.04))))
         for k in range(1, sub_steps + 1):
             u = k / sub_steps
             pt = {
@@ -270,13 +409,26 @@ def _audit_3d_envelope(
                 "d": prev["d"] + (cur["d"] - prev["d"]) * u,
                 "h": prev["h"] + (cur["h"] - prev["h"]) * u,
                 "yaw": lerp_angle(prev["yaw"], cur["yaw"], u),
+                "pitch_rad": prev["pitch_rad"] + (cur["pitch_rad"] - prev["pitch_rad"]) * u,
+                "roll_rad": prev["roll_rad"] + (cur["roll_rad"] - prev["roll_rad"]) * u,
             }
             eval_points.append((i, pt))
+
+    parsed_obbs = []
+    for ob in obbs:
+        cx, cy, cz, sx, sy, sz = ob[0], ob[1], ob[2], ob[3], ob[4], ob[5]
+        if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
+            raise ValueError(f"--obstacle-obb side lengths sx,sy,sz must be > 0, got {(sx, sy, sz)}")
+        ob_yaw = math.radians(ob[6])
+        ob_pitch = math.radians(ob[7]) if len(ob) >= 8 else 0.0
+        ob_roll = math.radians(ob[8]) if len(ob) >= 9 else 0.0
+        parsed_obbs.append(((cx, cy, cz), _rpy_axes(ob_yaw, ob_pitch, ob_roll), (0.5 * sx, 0.5 * sy, 0.5 * sz)))
 
     collision_frames = set()
     min_clearance_m = float("inf")
     max_penetration_m = 0.0
     first_collision = None
+    nearest_obstacle = None
 
     corners_local = (
         (front_m, half_w_m),
@@ -301,6 +453,7 @@ def _audit_3d_envelope(
                 hit, clr, pen = _box_gap_or_penetration(veh_min, veh_max, ob_min, ob_max)
                 if clr < min_clearance_m:
                     min_clearance_m = clr
+                    nearest_obstacle = {"kind": "corridor", "obstacle_index": ob_idx, "t": round(pt["t"], 3), "clearance_m": round(clr, 4)}
                 if hit:
                     collision_frames.add(frame_idx)
                     if pen > max_penetration_m:
@@ -335,6 +488,7 @@ def _audit_3d_envelope(
                 hit, clr, pen = _box_gap_or_penetration(veh_min_w, veh_max_w, ob_min_w, ob_max_w)
                 if clr < min_clearance_m:
                     min_clearance_m = clr
+                    nearest_obstacle = {"kind": "world_aabb", "obstacle_index": ob_idx, "t": round(pt["t"], 3), "clearance_m": round(clr, 4)}
                 if hit:
                     collision_frames.add(frame_idx)
                     if pen > max_penetration_m:
@@ -350,13 +504,248 @@ def _audit_3d_envelope(
                             "penetration_m": round(pen, 4),
                         }
 
+        if parsed_obbs:
+            veh_axes = _rpy_axes(pt["yaw"], pt["pitch_rad"], pt["roll_rad"])
+            bot = pt["h"] if bottom_off_m is None else bottom_off_m
+            off_x = 0.5 * (front_m - rear_m)
+            off_z = 0.5 * (top_off_m - bot)
+            veh_half = (0.5 * (front_m + rear_m), half_w_m, 0.5 * (top_off_m + bot))
+            veh_center = (
+                pt["x"] + off_x * veh_axes[0][0] + off_z * veh_axes[2][0],
+                pt["y"] + off_x * veh_axes[0][1] + off_z * veh_axes[2][1],
+                pt["z"] + off_x * veh_axes[0][2] + off_z * veh_axes[2][2],
+            )
+            for ob_idx, (ob_c, ob_axes, ob_half) in enumerate(parsed_obbs):
+                hit, clr, pen = _obb_gap_or_penetration(veh_center, veh_axes, veh_half, ob_c, ob_axes, ob_half)
+                if clr < min_clearance_m:
+                    min_clearance_m = clr
+                    nearest_obstacle = {"kind": "world_obb", "obstacle_index": ob_idx, "t": round(pt["t"], 3), "clearance_m": round(clr, 4)}
+                if hit:
+                    collision_frames.add(frame_idx)
+                    if pen > max_penetration_m:
+                        max_penetration_m = pen
+                    if first_collision is None:
+                        first_collision = {
+                            "kind": "world_obb",
+                            "obstacle_index": ob_idx,
+                            "t": round(pt["t"], 3),
+                            "x": round(pt["x"], 4),
+                            "y": round(pt["y"], 4),
+                            "z": round(pt["z"], 4),
+                            "penetration_m": round(pen, 4),
+                        }
+
     return {
         "envelope_checked": True,
         "envelope_collision_count": len(collision_frames),
         "min_envelope_clearance_m": round(min_clearance_m, 4) if math.isfinite(min_clearance_m) else None,
         "max_envelope_penetration_m": round(max_penetration_m, 4),
+        "nearest_obstacle": nearest_obstacle,
         "first_envelope_collision": first_collision,
     }
+
+
+def _audit_kinodynamics(
+    dedup_records: list[dict],
+    *,
+    max_speed_limit_mps: float | None = None,
+    max_accel_mps2: float | None = None,
+    max_jerk_mps3: float | None = None,
+    max_yaw_rate_degps: float | None = None,
+    min_window_s: float = 0.10,
+) -> tuple[dict, list[str]]:
+    """Compute windowed velocity, acceleration, jerk, and yaw rate to catch non-physical pose jumps."""
+    warnings: list[str] = []
+    vel_points: list[tuple[float, float, float, float]] = []
+    yaw_rates: list[float] = []
+
+    j = 1
+    n = len(dedup_records)
+    for i in range(n - 1):
+        if j <= i:
+            j = i + 1
+        while j + 1 < n and (dedup_records[j]["t"] - dedup_records[i]["t"]) < min_window_s:
+            j += 1
+        dt = dedup_records[j]["t"] - dedup_records[i]["t"]
+        if dt < 0.02:
+            continue
+        p0, p1 = dedup_records[i], dedup_records[j]
+        tm = 0.5 * (p0["t"] + p1["t"])
+        vx = (p1["x"] - p0["x"]) / dt
+        vy = (p1["y"] - p0["y"]) / dt
+        vz = (p1["z"] - p0["z"]) / dt
+        vel_points.append((tm, vx, vy, vz))
+        if p0["yaw_deg"] is not None and p1["yaw_deg"] is not None:
+            dyaw = abs(wrap_deg(p1["yaw_deg"] - p0["yaw_deg"]))
+            yaw_rates.append(dyaw / dt)
+
+    peak_speed = max((math.sqrt(vx * vx + vy * vy + vz * vz) for _, vx, vy, vz in vel_points), default=0.0)
+    acc_points: list[tuple[float, float, float, float]] = []
+    m = len(vel_points)
+    k = 1
+    for i in range(m - 1):
+        if k <= i:
+            k = i + 1
+        while k + 1 < m and (vel_points[k][0] - vel_points[i][0]) < min_window_s:
+            k += 1
+        dt = vel_points[k][0] - vel_points[i][0]
+        if dt < 0.02:
+            continue
+        t0, vx0, vy0, vz0 = vel_points[i]
+        t1, vx1, vy1, vz1 = vel_points[k]
+        acc_points.append((0.5 * (t0 + t1), (vx1 - vx0) / dt, (vy1 - vy0) / dt, (vz1 - vz0) / dt))
+
+    peak_accel = max((math.sqrt(ax * ax + ay * ay + az * az) for _, ax, ay, az in acc_points), default=0.0)
+
+    jerks: list[float] = []
+    q = 1
+    na = len(acc_points)
+    for i in range(na - 1):
+        if q <= i:
+            q = i + 1
+        while q + 1 < na and (acc_points[q][0] - acc_points[i][0]) < min_window_s:
+            q += 1
+        dt = acc_points[q][0] - acc_points[i][0]
+        if dt < 0.02:
+            continue
+        _, ax0, ay0, az0 = acc_points[i]
+        _, ax1, ay1, az1 = acc_points[q]
+        jx, jy, jz = (ax1 - ax0) / dt, (ay1 - ay0) / dt, (az1 - az0) / dt
+        jerks.append(math.sqrt(jx * jx + jy * jy + jz * jz))
+
+    peak_jerk = max(jerks, default=0.0)
+    peak_yaw_rate = max(yaw_rates, default=0.0)
+
+    if max_speed_limit_mps is not None and peak_speed > max_speed_limit_mps:
+        warnings.append(
+            f"kinodynamic_speed_exceeded: peak_speed_mps ({peak_speed:.3f}) > limit ({max_speed_limit_mps:.3f})"
+        )
+    if max_accel_mps2 is not None and peak_accel > max_accel_mps2:
+        warnings.append(
+            f"kinodynamic_accel_exceeded: peak_accel_mps2 ({peak_accel:.3f}) > limit ({max_accel_mps2:.3f}) — smooth velocity/pose transitions instead of step jumps"
+        )
+    if max_jerk_mps3 is not None and peak_jerk > max_jerk_mps3:
+        warnings.append(
+            f"kinodynamic_jerk_exceeded: peak_jerk_mps3 ({peak_jerk:.3f}) > limit ({max_jerk_mps3:.3f}) — apply continuous ease-in-out acceleration profile"
+        )
+    if max_yaw_rate_degps is not None and peak_yaw_rate > max_yaw_rate_degps:
+        warnings.append(
+            f"kinodynamic_yaw_rate_exceeded: peak_yaw_rate_degps ({peak_yaw_rate:.2f}) > limit ({max_yaw_rate_degps:.2f}) — interpolate yaw smoothly instead of snapping heading"
+        )
+
+    info = {
+        "kinodynamic_checked": any(
+            v is not None for v in (max_speed_limit_mps, max_accel_mps2, max_jerk_mps3, max_yaw_rate_degps)
+        ),
+        "peak_window_speed_mps": round(peak_speed, 4),
+        "peak_accel_mps2": round(peak_accel, 4),
+        "peak_jerk_mps3": round(peak_jerk, 4),
+        "peak_yaw_rate_degps": round(peak_yaw_rate, 2),
+    }
+    return info, warnings
+
+
+def _audit_phase_rules(raw_records: list[dict], rules: list[str]) -> tuple[dict, list[str]]:
+    """Audit temporal stage ordering (`order=a>b>c`) and per-stage invariants (`stage=align:min_dur_s=0.5,max_speed_mps=0.2`)."""
+    warnings: list[str] = []
+    by_stage: dict[str, list[dict]] = {}
+    stage_sequence: list[str] = []
+    for rec in raw_records:
+        st = rec.get("stage")
+        if st is None:
+            continue
+        by_stage.setdefault(st, []).append(rec)
+        if not stage_sequence or stage_sequence[-1] != st:
+            stage_sequence.append(st)
+
+    checked_rules = 0
+    for spec in rules:
+        spec_s = spec.strip()
+        if not spec_s:
+            continue
+        checked_rules += 1
+        if spec_s.startswith("order="):
+            expected = [s.strip() for s in spec_s[len("order="):].split(">") if s.strip()]
+            if len(expected) < 2:
+                raise ValueError(f"--phase-rule order= requires at least 2 '>' separated stages: {spec!r}")
+            missing = [s for s in expected if s not in by_stage]
+            if missing:
+                warnings.append(f"phase_rule_missing_stage: expected stage(s) {missing} not present in {stage_sequence}")
+                continue
+            first_times = [by_stage[s][0]["t"] for s in expected]
+            for idx in range(len(expected) - 1):
+                if first_times[idx] > first_times[idx + 1]:
+                    warnings.append(
+                        f"phase_rule_order_violation: stage '{expected[idx]}' (t={first_times[idx]:.3f}s) occurred after '{expected[idx + 1]}' (t={first_times[idx + 1]:.3f}s)"
+                    )
+        elif spec_s.startswith("stage="):
+            body = spec_s[len("stage="):]
+            if ":" not in body:
+                raise ValueError(f"--phase-rule stage= expects 'stage=<name>:k=v,...', got {spec!r}")
+            st_name, kv_part = body.split(":", 1)
+            st_name = st_name.strip()
+            recs = by_stage.get(st_name)
+            if not recs:
+                warnings.append(f"phase_rule_missing_stage: stage '{st_name}' not found in trajectory")
+                continue
+            dur_s = max(0.0, recs[-1]["t"] - recs[0]["t"])
+            st_speeds: list[float] = []
+            for r in recs:
+                if r.get("speed_mps") is not None:
+                    st_speeds.append(float(r["speed_mps"]))
+            for idx in range(1, len(recs)):
+                dt = recs[idx]["t"] - recs[idx - 1]["t"]
+                if dt > 1e-4:
+                    dd = math.sqrt(
+                        (recs[idx]["x"] - recs[idx - 1]["x"]) ** 2
+                        + (recs[idx]["y"] - recs[idx - 1]["y"]) ** 2
+                        + (recs[idx]["z"] - recs[idx - 1]["z"]) ** 2
+                    )
+                    st_speeds.append(dd / dt)
+            max_spd = max(st_speeds, default=0.0)
+            p0 = recs[0]
+            max_drift = max(
+                math.sqrt((r["x"] - p0["x"]) ** 2 + (r["y"] - p0["y"]) ** 2 + (r["z"] - p0["z"]) ** 2)
+                for r in recs
+            )
+            yaws = [r["yaw_deg"] for r in recs if r["yaw_deg"] is not None]
+            yaw_span = max((abs(wrap_deg(y - yaws[0])) for y in yaws), default=0.0) if yaws else 0.0
+            z_min_st = min(r["z"] for r in recs)
+            z_max_st = max(r["z"] for r in recs)
+
+            for item in kv_part.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" not in item:
+                    raise ValueError(f"Invalid key=value in --phase-rule {spec!r}: {item!r}")
+                k, v_str = [x.strip() for x in item.split("=", 1)]
+                val = float(v_str)
+                if k == "min_dur_s" and dur_s < val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' duration {dur_s:.3f}s < min_dur_s {val:.3f}s")
+                elif k == "max_dur_s" and dur_s > val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' duration {dur_s:.3f}s > max_dur_s {val:.3f}s")
+                elif k == "min_samples" and len(recs) < int(val):
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' samples {len(recs)} < min_samples {int(val)}")
+                elif k == "max_speed_mps" and max_spd > val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' max_speed_mps {max_spd:.3f} > {val:.3f}")
+                elif k == "max_drift_m" and max_drift > val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' max_drift_m {max_drift:.4f} > {val:.4f}")
+                elif k == "max_yaw_span_deg" and yaw_span > val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' max_yaw_span_deg {yaw_span:.2f} > {val:.2f}")
+                elif k == "min_z_m" and z_min_st < val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' min_z_m {z_min_st:.4f} < {val:.4f}")
+                elif k == "max_z_m" and z_max_st > val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' max_z_m {z_max_st:.4f} > {val:.4f}")
+                elif k not in {"min_dur_s", "max_dur_s", "min_samples", "max_speed_mps", "max_drift_m", "max_yaw_span_deg", "min_z_m", "max_z_m"}:
+                    raise ValueError(f"Unknown --phase-rule constraint key {k!r} in {spec!r}")
+        else:
+            raise ValueError(f"--phase-rule must start with 'order=' or 'stage=', got {spec!r}")
+
+    return {
+        "phase_rules_checked": checked_rules,
+        "stages_observed": stage_sequence,
+    }, warnings
 
 
 def analyze_samples(
@@ -380,6 +769,13 @@ def analyze_samples(
     body_extents: tuple[float, ...] | None = None,
     obstacle_corridors: list[tuple[float, ...]] | None = None,
     obstacle_aabbs: list[tuple[float, ...]] | None = None,
+    obstacle_obbs: list[tuple[float, ...]] | None = None,
+    kinodynamic_preset: str | None = None,
+    max_speed_limit_mps: float | None = None,
+    max_accel_mps2: float | None = None,
+    max_jerk_mps3: float | None = None,
+    max_yaw_rate_degps: float | None = None,
+    phase_rules: list[str] | None = None,
 ) -> dict:
     warnings: list[str] = []
     raw_records = _normalize_records(samples)
@@ -563,15 +959,37 @@ def analyze_samples(
     envelope_info: dict = {}
     corridors = obstacle_corridors or []
     aabbs = obstacle_aabbs or []
-    if corridors or aabbs:
+    obbs = obstacle_obbs or []
+    if corridors or aabbs or obbs:
         ext = body_extents if body_extents is not None else (0.0, 0.0, 0.0, 0.0)
-        envelope_info = _audit_3d_envelope(dedup_records, ext, corridors, aabbs)
+        envelope_info = _audit_3d_envelope(dedup_records, ext, corridors, aabbs, obbs)
         if envelope_info["envelope_collision_count"] > 0:
             fc = envelope_info["first_envelope_collision"]
             warnings.append(
                 f"envelope_obstacle_overlap: 3D vehicle envelope overlapped obstacle ({envelope_info['envelope_collision_count']} colliding segment(s), "
                 f"max_penetration_m={envelope_info['max_envelope_penetration_m']:.4f}, first={fc})"
             )
+
+    # Optional kinodynamic feasibility envelope check (presets + explicit overrides)
+    preset_cfg = KINODYNAMIC_PRESETS[kinodynamic_preset] if kinodynamic_preset else {}
+    eff_max_spd = max_speed_limit_mps if max_speed_limit_mps is not None else preset_cfg.get("max_speed_mps")
+    eff_max_acc = max_accel_mps2 if max_accel_mps2 is not None else preset_cfg.get("max_accel_mps2")
+    eff_max_jrk = max_jerk_mps3 if max_jerk_mps3 is not None else preset_cfg.get("max_jerk_mps3")
+    eff_max_yawr = max_yaw_rate_degps if max_yaw_rate_degps is not None else preset_cfg.get("max_yaw_rate_degps")
+    kino_info, kino_warnings = _audit_kinodynamics(
+        dedup_records,
+        max_speed_limit_mps=eff_max_spd,
+        max_accel_mps2=eff_max_acc,
+        max_jerk_mps3=eff_max_jrk,
+        max_yaw_rate_degps=eff_max_yawr,
+    )
+    warnings.extend(kino_warnings)
+
+    # Optional declarative temporal stage/phase ordering and invariant rules
+    phase_info: dict = {}
+    if phase_rules:
+        phase_info, phase_warnings = _audit_phase_rules(raw_records, phase_rules)
+        warnings.extend(phase_warnings)
 
     reported_sample_count = raw_count if has_phases else len(dedup_records)
     metrics = {
@@ -600,6 +1018,8 @@ def analyze_samples(
         "roll_peak_deg": round(roll_peak_deg, 2),
         "roll_end_deg": round(roll_end_deg, 2),
         "hf_jitter_rms_mm": round(hf_jitter_rms_mm, 3),
+        **kino_info,
+        **phase_info,
         **envelope_info,
     }
     ok = len(warnings) == 0
@@ -638,7 +1058,10 @@ def audit_trajectory(
     body_extents: tuple[float, ...] | None = None,
     obstacle_corridors: list[tuple[float, ...]] | None = None,
     obstacle_aabbs: list[tuple[float, ...]] | None = None,
+    obstacle_obbs: list[tuple[float, ...]] | None = None,
     straight_line_check: bool = False,
+    kinodynamic_preset: str | None = None,
+    phase_rules: list[str] | None = None,
 ) -> dict:
     return analyze_samples(
         samples,
@@ -652,6 +1075,9 @@ def audit_trajectory(
         body_extents=body_extents,
         obstacle_corridors=obstacle_corridors,
         obstacle_aabbs=obstacle_aabbs,
+        obstacle_obbs=obstacle_obbs,
+        kinodynamic_preset=kinodynamic_preset,
+        phase_rules=phase_rules,
     )
 
 
@@ -789,6 +1215,28 @@ def main() -> int:
         default=[],
         help="Obstacle 3D AABB in world frame: xmin,xmax,ymin,ymax,zmin,zmax (repeatable)",
     )
+    parser.add_argument(
+        "--obstacle-obb",
+        action="append",
+        default=[],
+        help="Obstacle 3D OBB in world frame: cx,cy,cz,sx,sy,sz,yaw_deg[,pitch_deg,roll_deg] (sx,sy,sz full lengths; yaw_deg CCW around +Z; repeatable)",
+    )
+    parser.add_argument(
+        "--kinodynamic-preset",
+        choices=sorted(KINODYNAMIC_PRESETS.keys()),
+        default=None,
+        help="Vehicle kinodynamic feasibility envelope preset (uav|car|boat|dog)",
+    )
+    parser.add_argument("--max-speed-limit-mps", type=float, default=None)
+    parser.add_argument("--max-accel-mps2", type=float, default=None)
+    parser.add_argument("--max-jerk-mps3", type=float, default=None)
+    parser.add_argument("--max-yaw-rate-degps", type=float, default=None)
+    parser.add_argument(
+        "--phase-rule",
+        action="append",
+        default=[],
+        help="Temporal stage rule: 'order=a>b>c' or 'stage=<name>:min_dur_s=...,max_speed_mps=...,max_drift_m=...,max_yaw_span_deg=...' (repeatable)",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit with code 2 when motion quality warnings exist")
     args = parser.parse_args()
 
@@ -801,6 +1249,7 @@ def main() -> int:
         extents = _parse_csv_floats(args.body_extents, (4, 5), "--body-extents") if args.body_extents else None
         corridors = [_parse_csv_floats(c, (6,), "--obstacle-corridor") for c in args.obstacle_corridor]
         aabbs = [_parse_csv_floats(b, (6,), "--obstacle-aabb") for b in args.obstacle_aabb]
+        obbs = [_parse_csv_floats(o, (7, 8, 9), "--obstacle-obb") for o in args.obstacle_obb]
     except ValueError as exc:
         msg = str(exc)
         print(json.dumps({"ok": False, "passed": False, "warnings": [msg], "failures": [msg]}))
@@ -828,24 +1277,36 @@ def main() -> int:
     max_rev_drift = args.max_reverse_drift_m if args.max_reverse_drift_m is not None else (0.08 if positional_mode else None)
     straight_check = args.straight_line if positional_mode else (not args.curved_path)
 
-    report = analyze_samples(
-        samples,
-        expect_3d_z=args.expect_3d_z,
-        max_idle_drift_m=args.max_idle_drift_m,
-        max_post_drift_m=args.max_post_drift_m,
-        max_tilt_peak_deg=args.max_tilt_peak_deg,
-        max_tilt_end_deg=args.max_tilt_end_deg,
-        straight_line_check=straight_check,
-        min_samples=args.min_samples,
-        min_displacement_m=args.min_displacement_m,
-        min_path_length_m=min_path_len,
-        max_reverse_drift_m=max_rev_drift,
-        max_step_jump_m=args.max_step_jump_m,
-        max_end_speed_mps=args.max_end_speed_mps,
-        body_extents=extents,
-        obstacle_corridors=corridors,
-        obstacle_aabbs=aabbs,
-    )
+    try:
+        report = analyze_samples(
+            samples,
+            expect_3d_z=args.expect_3d_z,
+            max_idle_drift_m=args.max_idle_drift_m,
+            max_post_drift_m=args.max_post_drift_m,
+            max_tilt_peak_deg=args.max_tilt_peak_deg,
+            max_tilt_end_deg=args.max_tilt_end_deg,
+            straight_line_check=straight_check,
+            min_samples=args.min_samples,
+            min_displacement_m=args.min_displacement_m,
+            min_path_length_m=min_path_len,
+            max_reverse_drift_m=max_rev_drift,
+            max_step_jump_m=args.max_step_jump_m,
+            max_end_speed_mps=args.max_end_speed_mps,
+            body_extents=extents,
+            obstacle_corridors=corridors,
+            obstacle_aabbs=aabbs,
+            obstacle_obbs=obbs,
+            kinodynamic_preset=args.kinodynamic_preset,
+            max_speed_limit_mps=args.max_speed_limit_mps,
+            max_accel_mps2=args.max_accel_mps2,
+            max_jerk_mps3=args.max_jerk_mps3,
+            max_yaw_rate_degps=args.max_yaw_rate_degps,
+            phase_rules=args.phase_rule,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        print(json.dumps({"ok": False, "passed": False, "warnings": [msg], "failures": [msg]}))
+        return 2
     report["cmd_exit_code"] = cmd_rc
     if cmd_rc != 0:
         report["ok"] = False
