@@ -57,4 +57,12 @@
    - 在 `SPOILER_RE="drone_RJ|drone_UU|JSBSim|4\\.80|UavObj"` 强制零剧透门禁与默认 `model-id=4` 空白工作区下：
      - `r2` 首版实现通过第一、二层计算验证后，被第三层 `visual-audit.py` 拦截出斜向窗框擦边与机身坠地遮挡（`ok: false`，`aim_aperture_offset_deg=(-21.86°, -10.85°)`，`crossing_3pv_center_occlusion_ratio=1.0`）；
      - `r3`（单轮 `status=completed`，总耗时 `889.3 s`、`120` 次工具调用，无需续跑）在第 4.5 分钟完成首版实现并通过第一、二层审计后，第三层 `visual-audit.py` 精准报出 `ok: false`（`crossing_3pv_center_occlusion_ratio=0.9947`）并在 2×2 宫格图上直观呈现 `model-id=4` 三维机身坠落地面从悬浮窗墙下方掠过；Agent 通过 `Read` 查看宫格图并查询 `GET :8021/api/v1/simulation/options`，**自主将 `uav_01` 切换为 `model-id=0`（`drone_RJ`）完成自愈**，重验后第一层（`0` 错误、`0` 警告）、第二层（`envelope_collision_count=0`、`min_envelope_clearance_m=0.35 m`、`peak_jerk=104.55 m/s³`、四阶段顺序通过）、第三层（`ok: true`、`fpv_occ=5%`、三维机身居中穿越窗洞空白区）及 `./sim/unity/in_container.sh check` 多载具基线回归全部一次通过。
-   - 已将实证定位的 SimuLauncher `model-id=4`（`Dynamics="Unity"` `运行模式` 无升力重力坠地）与 `model-id=0`（`Dynamics="JSBSim"` 1:1 空中零偏移对齐）物理规范回写沉淀至 `unity-skill-development/SKILL.md`（更正早期误归因的静态子锚点偏移假设）。
+   - 已将实证定位的 SimuLauncher `model-id=4`（`Dynamics="Unity"` `运行模式` 无升力重力坠地）与 `model-id=0`（`Dynamics="JSBSim"` 1:1 空中零偏移对齐）物理规范，以及不停顿连续曲线机动（`C²` 五次 Hermite 多项式样条约束过点切向速度矢量 + 微分平坦加速度耦合俯仰/横滚倾角、收尾归零水平）回写沉淀至 `unity-skill-development/SKILL.md`；同时在 `motion-audit.py` 中补充 `uav` 预设动态压弯倾角门限（`<= 28°`，终点仍严守 `<= 1.6°` 水平稳停）与 `--phase-rule stage=<name>:min_speed_mps=...` 连续不刹停门禁（Python 单测扩展至 `41/41` 通过）。
+
+3. **带无头 GPU 视觉检验的两阶段 `meta` vs `layer2`（`2 形态 × 2 模式 × 3 轮 = 12 轮`）严格对照结果**：
+   - **第一阶段（同口径分段对准斜向穿窗 + 三层视觉检验）**：
+     - `uav-window-v3-meta`（仅元 SKILL，3 轮）：均值 `1798.17 s`（中位数 `1447.22 s`，`1427.23 ~ 2520.07 s`），均值工具调用 `230.33` 次，单轮直通率 `2/3`（`r1` 被第三层视觉门禁成功阻断假阳性交付，`r2/r3` 完成视觉自愈与首版平台 SKILL 建档）；
+     - `uav-window-v3-layer2`（双层 SKILL，3 轮）：均值 **`768.68 s`**（中位数 `630.84 s`，最快 `564.10 s`），均值工具调用 **`85.67` 次**，单轮直通与视觉通过率 **`3/3`（`100%`）**——相比 `meta` **平均耗时缩短 `57.3%`（`2.34×` 提速），工具调用减少 `62.8%`**。
+   - **第二阶段（升级版 `C²` 连续光滑曲线 + 微分平坦压弯姿态 + 全程不刹停 `min_speed_mps>=0.5` 丝滑穿窗 + 三层视觉检验）**：
+     - `uav-window-smooth-meta`（仅元 SKILL，3 轮）：均值 `2084.40 s`（中位数 `2403.62 s`，`1329.43 ~ 2520.15 s`），均值工具调用 `263.67` 次，单轮一次完成 `1/3`（含续跑完成 `2/3`，`3/3` 均达成 `visual_ok=true`）；
+     - `uav-window-smooth-layer2`（双层 SKILL，3 轮）：均值 **`714.29 s`**（中位数 `721.71 s`，最快 **`476.53 s` / 7 分 56 秒**），均值工具调用 **`78.00` 次**，单轮直通与三层+视觉通过率 **`3/3`（`100%`）**——相比 `meta` **平均耗时缩短 `65.7%`（`2.92×` 提速）、中位数缩短 `70.0%`（`3.33×` 提速），工具调用减少 `70.4%`**。

@@ -246,6 +246,54 @@ class Tier2MotionAuditUpgradeTest(unittest.TestCase):
             self.assertIn("phase_rule_order_violation", joined)
             self.assertIn("phase_rule_violation", joined)
 
+    def test_uav_banking_tilt_allowance_and_nonstop_min_speed_phase_rule(self) -> None:
+        # Smooth non-stop curve with 14 deg dynamic banking roll during flight, settling level (0 deg) at end
+        samples = []
+        for i in range(41):
+            t = i * 0.05
+            u = i / 40.0
+            s = 0.5 - 0.5 * math.cos(math.pi * u)
+            roll = 14.0 * math.sin(math.pi * u) ** 2  # peaks at 14 deg mid-flight, 0 deg at start and end
+            spd = (math.pi / 2.0) * (8.0 / 2.0) * math.sin(math.pi * u)
+            stage = "cruise_cross" if 0.25 <= u <= 0.75 else ("settle" if u > 0.95 else "curve_in")
+            samples.append({
+                "t": round(t, 4),
+                "x": round(8.0 * s, 5),
+                "y": round(1.2 * math.sin(math.pi * s), 5),
+                "z": 4.0,
+                "roll_deg": round(roll, 3),
+                "pitch_deg": round(-0.5 * roll, 3),
+                "yaw_deg": 0.0,
+                "speed_mps": round(spd, 4),
+                "stage": stage,
+            })
+
+        # Ground vehicle preset ('car') must reject 14 deg roll tilt (> 5 deg default)
+        rep_car = self.audit.analyze_samples(samples, straight_line_check=False, kinodynamic_preset="car")
+        self.assertFalse(rep_car["ok"])
+        self.assertTrue(any("attitude_impulse_peak" in w for w in rep_car["warnings"]))
+
+        # UAV preset ('uav') allows smooth dynamic banking (<= 28 deg) with level terminal settle, and min_speed_mps passes
+        rep_uav = self.audit.analyze_samples(
+            samples,
+            straight_line_check=False,
+            kinodynamic_preset="uav",
+            phase_rules=["stage=cruise_cross:min_speed_mps=1.5"],
+        )
+        self.assertTrue(rep_uav["ok"], rep_uav["warnings"])
+
+        # Stopping mid-crossing must trigger min_speed_mps violation
+        stopped = [dict(r) for r in samples]
+        stopped[20]["speed_mps"] = 0.02
+        rep_stop = self.audit.analyze_samples(
+            stopped,
+            straight_line_check=False,
+            kinodynamic_preset="uav",
+            phase_rules=["stage=cruise_cross:min_speed_mps=0.5"],
+        )
+        self.assertFalse(rep_stop["ok"])
+        self.assertTrue(any("min_speed_mps" in w for w in rep_stop["warnings"]))
+
 
 try:
     import numpy as _np

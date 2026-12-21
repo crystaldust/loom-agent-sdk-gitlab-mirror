@@ -703,6 +703,7 @@ def _audit_phase_rules(raw_records: list[dict], rules: list[str]) -> tuple[dict,
                     )
                     st_speeds.append(dd / dt)
             max_spd = max(st_speeds, default=0.0)
+            min_spd = min(st_speeds, default=0.0)
             p0 = recs[0]
             max_drift = max(
                 math.sqrt((r["x"] - p0["x"]) ** 2 + (r["y"] - p0["y"]) ** 2 + (r["z"] - p0["z"]) ** 2)
@@ -729,6 +730,8 @@ def _audit_phase_rules(raw_records: list[dict], rules: list[str]) -> tuple[dict,
                     warnings.append(f"phase_rule_violation: stage '{st_name}' samples {len(recs)} < min_samples {int(val)}")
                 elif k == "max_speed_mps" and max_spd > val:
                     warnings.append(f"phase_rule_violation: stage '{st_name}' max_speed_mps {max_spd:.3f} > {val:.3f}")
+                elif k == "min_speed_mps" and min_spd < val:
+                    warnings.append(f"phase_rule_violation: stage '{st_name}' min_speed_mps {min_spd:.3f} < {val:.3f} (non-stop continuous motion required)")
                 elif k == "max_drift_m" and max_drift > val:
                     warnings.append(f"phase_rule_violation: stage '{st_name}' max_drift_m {max_drift:.4f} > {val:.4f}")
                 elif k == "max_yaw_span_deg" and yaw_span > val:
@@ -737,7 +740,7 @@ def _audit_phase_rules(raw_records: list[dict], rules: list[str]) -> tuple[dict,
                     warnings.append(f"phase_rule_violation: stage '{st_name}' min_z_m {z_min_st:.4f} < {val:.4f}")
                 elif k == "max_z_m" and z_max_st > val:
                     warnings.append(f"phase_rule_violation: stage '{st_name}' max_z_m {z_max_st:.4f} > {val:.4f}")
-                elif k not in {"min_dur_s", "max_dur_s", "min_samples", "max_speed_mps", "max_drift_m", "max_yaw_span_deg", "min_z_m", "max_z_m"}:
+                elif k not in {"min_dur_s", "max_dur_s", "min_samples", "max_speed_mps", "min_speed_mps", "max_drift_m", "max_yaw_span_deg", "min_z_m", "max_z_m"}:
                     raise ValueError(f"Unknown --phase-rule constraint key {k!r} in {spec!r}")
         else:
             raise ValueError(f"--phase-rule must start with 'order=' or 'stage=', got {spec!r}")
@@ -755,7 +758,7 @@ def analyze_samples(
     max_idle_drift_m: float = 0.030,
     max_post_drift_m: float = 0.030,
     max_terminal_speed_mps: float = 0.040,
-    max_tilt_peak_deg: float = 5.0,
+    max_tilt_peak_deg: float | None = None,
     max_tilt_end_deg: float = 1.6,
     max_cross_track_m: float = 0.080,
     max_yaw_excursion_deg: float = 5.0,
@@ -913,9 +916,14 @@ def analyze_samples(
     pitch_delta_end_deg = pitch_end_deg - base_pitch
     roll_delta_end_deg = roll_end_deg - base_roll
 
-    if abs(pitch_delta_peak_deg) > max_tilt_peak_deg or abs(roll_delta_peak_deg) > max_tilt_peak_deg:
+    eff_max_tilt_peak_deg = (
+        float(max_tilt_peak_deg)
+        if max_tilt_peak_deg is not None
+        else (28.0 if kinodynamic_preset == "uav" else 5.0)
+    )
+    if abs(pitch_delta_peak_deg) > eff_max_tilt_peak_deg or abs(roll_delta_peak_deg) > eff_max_tilt_peak_deg:
         warnings.append(
-            f"attitude_impulse_peak: delta pitch={pitch_delta_peak_deg:+.2f}deg (raw {pitch_peak_deg:+.2f}deg), delta roll={roll_delta_peak_deg:+.2f}deg exceeded {max_tilt_peak_deg:.1f}deg from idle baseline — ramp posture/actuator changes in small closed-loop increments instead of single-step jumps"
+            f"attitude_impulse_peak: delta pitch={pitch_delta_peak_deg:+.2f}deg (raw {pitch_peak_deg:+.2f}deg), delta roll={roll_delta_peak_deg:+.2f}deg exceeded {eff_max_tilt_peak_deg:.1f}deg from idle baseline — ramp posture/actuator changes in small closed-loop increments instead of single-step jumps"
         )
     if abs(pitch_delta_end_deg) > max_tilt_end_deg or abs(roll_delta_end_deg) > max_tilt_end_deg:
         warnings.append(
@@ -1189,7 +1197,7 @@ def main() -> int:
     parser.add_argument("--straight-line", action="store_true", help="Enable straight-line cross-track/yaw check in positional trajectory mode")
     parser.add_argument("--max-idle-drift-m", type=float, default=0.030)
     parser.add_argument("--max-post-drift-m", type=float, default=0.030)
-    parser.add_argument("--max-tilt-peak-deg", type=float, default=5.0)
+    parser.add_argument("--max-tilt-peak-deg", type=float, default=None)
     parser.add_argument("--max-tilt-end-deg", type=float, default=1.6)
     parser.add_argument("--min-samples", type=int, default=5)
     parser.add_argument("--min-displacement-m", type=float, default=0.0)
