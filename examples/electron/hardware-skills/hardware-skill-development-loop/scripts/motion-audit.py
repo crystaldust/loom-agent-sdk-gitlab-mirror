@@ -385,7 +385,7 @@ def _audit_3d_envelope(
         diff = (b - a + math.pi) % (2.0 * math.pi) - math.pi
         return a + diff * u
 
-    # Adaptive sub-step interpolation (<=4cm spatial step) so thin walls cannot be tunneled between frames
+    # Adaptive sub-step interpolation (<=4cm spatial step) so thin walls cannot be skipped between frames
     eval_points = []
     for i, cur in enumerate(enriched):
         if i == 0:
